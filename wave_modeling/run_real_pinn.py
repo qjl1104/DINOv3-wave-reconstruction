@@ -146,15 +146,12 @@ def _regrid_uniform(fr, et, max_interp_gap=4):
     return grid, out
 
 
-def prepare_data(pkl_path=PKL, min_len=20, verbose=True):
+def prepare_data(pkl_path=PKL, min_len=20, verbose=True, basis=None):
     """加载轨迹 → PCA 主平面坐标 → MAD 法向离群剔除 → 逐片段 debias → 跨片段去重。
-    返回 (series, allpts, meta)：series 为逐片段 [u,v,eta,t(s)]（未去重），
-    allpts 为去重后的合并点云，meta = (plane_centroid, plane_normal)。
-    供诊断脚本（diag_hovmoller_xcorr.py / final_visualize.py / verify_results.py）
-    共用，保证预处理唯一出处。注意：本函数在【全量】数据上拟合预处理，
-    留出评估请用 prepare_data_split（只在训练片段上拟合）。"""
+    basis=(c0, vt) 给定时直接复用指定 PCA 基底（例如训练侧 checkpoint 的基底），
+    避免全量 PCA 与训练 PCA 面内旋转 ~4° 引起的叠加错位。"""
     trajs = load_trajectories(pkl_path, min_len)
-    series, c0, n, _ = pca_plane_coords(trajs)
+    series, c0, n, vt = pca_plane_coords(trajs, basis=basis)
     n_traj = len(series)
     n_raw = sum(len(s) for s in series)
     series, _, _ = _mad_filter(series)
@@ -208,58 +205,21 @@ def prepare_data_split(pkl_path=PKL, min_len=20, test_frac=0.2, seed=0,
               f"test η std = {dedup_te[:, 2].std():.2f} mm")
     return {"series_tr": series_tr, "series_te": series_te,
             "dedup_tr": dedup_tr, "dedup_te": dedup_te,
-            "tr_idx": tr_idx, "te_idx": te_idx, "c0": c0, "n": n}
+            "tr_idx": tr_idx, "te_idx": te_idx, "c0": c0, "n": n, "vt": vt}
 
 
 def measure_direction(series):
-    """互谱相位法测传播方向（与 diag_hovmoller_xcorr.py 同款两遍去模糊拟合；
-    带通 [0.5,1.2] Hz 与之一致，final_visualize.py 波成分提取用 [0.6,1.0]）。
-    τ 换算沿用 _phase_pair 默认 f0=0.79Hz：此处只求方向，~1% 频偏对
-    方向角影响可忽略。返回 (n_u, n_v) 单位向量（指向波的下游），
-    片段对不足时返回 None。"""
-    from diag_hovmoller_xcorr import T_WAVE, _phase_pair, fit_cn
-    frags = []
-    for s in series:
-        if len(s) < 30:
-            continue
-        fr = np.round(s[:, 3] * FPS).astype(int)
-        order = np.argsort(fr)
-        fr, et = fr[order], s[order, 2]
-        _, uniq = np.unique(fr, return_index=True)
-        fr, et = _regrid_uniform(fr[uniq], et[uniq])   # 缺帧 → 均匀帧时间基
-        if len(fr) >= 64:
-            E = np.fft.rfft(et - et.mean())
-            fq = np.fft.rfftfreq(len(et), 1 / FPS)
-            E[(fq < 0.5) | (fq > 1.2)] = 0.0
-            et = np.fft.irfft(E, len(et))
-        frags.append((fr, et, (np.median(s[:, 0]), np.median(s[:, 1]))))
-    raw = []
-    for i in range(len(frags)):
-        for j in range(i + 1, len(frags)):
-            fr_i, et_i, pi = frags[i]
-            fr_j, et_j, pj = frags[j]
-            du, dv = pj[0] - pi[0], pj[1] - pi[1]
-            sep = np.hypot(du, dv)
-            if sep < 300.0:
-                continue
-            out = _phase_pair(fr_i, et_i, fr_j, et_j)
-            if out is None:
-                continue
-            tau, amp_min, n_win = out
-            raw.append((tau, du, dv, amp_min * np.sqrt(n_win), sep))
-    if len(raw) < 6:
+    """复用统一物理引擎 compute_cross_spectral 测传播方向与欧拉相速 c_E
+    （重叠窗口内平均位置 + 拉格朗日/欧拉参考系分离）。片段对不足时返回 None。"""
+    from diag_hovmoller_xcorr import compute_cross_spectral
+    cs = compute_cross_spectral(series)
+    if not cs["ok"]:
         return None
-    near = [p for p in raw if p[4] < 1000.0]
-    c1, n1, _ = fit_cn(near if len(near) >= 3 else raw)
-    unw = []
-    for tau, du, dv, w, sep in raw:
-        pred = (du * n1[0] + dv * n1[1]) / c1
-        cands = [tau + k * T_WAVE for k in range(-3, 4)]
-        unw.append((min(cands, key=lambda x: abs(x - pred)), du, dv, w))
-    c2, n2, _ = fit_cn(unw)
-    print(f"[方向] 互谱相位法: c = {c2:.0f} mm/s, 方向 ({n2[0]:.3f}, {n2[1]:.3f}), "
-          f"{len(raw)} 对")
-    return c2, n2
+    c_e, n2 = cs["c_E"], cs["n"]
+    print(f"[方向] 互谱相位法(窗口位置/欧拉): c_E = {c_e:.0f} mm/s (λ={cs['lam']:.0f}mm, "
+          f"f_E={cs['euler']['f_E']:.4f}Hz), 方向 ({n2[0]:.3f}, {n2[1]:.3f}), "
+          f"{len(cs['pairs']['I'])} 对")
+    return c_e, n2
 
 
 def main():
@@ -269,7 +229,9 @@ def main():
     ap.add_argument("pkl", nargs="?", default=PKL,
                     help=f"轨迹 pkl（默认 canonical: {os.path.basename(PKL)}）")
     ap.add_argument("--c", type=float, default=None, metavar="MM_S",
-                    help="覆盖 c 先验（mm/s），默认互谱实测")
+                    help="若指定则固定相速 c（mm/s，不参与训练）；默认 learn_c=True 由 PINN 自主反演")
+    ap.add_argument("--c-init", type=float, default=1500.0, metavar="MM_S",
+                    help="learn_c=True 时的相速初值（默认 1500 mm/s，不依赖互谱/理论先验）")
     ap.add_argument("--tag", default="",
                     help="输出加 _xxx 后缀（field_comparison_xxx.png / pinn_real_xxx.pt），"
                          "不覆盖生产产物")
@@ -280,7 +242,7 @@ def main():
     print(f"[输入] {pkl}")
     # 片段级划分 + 仅训练片段拟合预处理（防泄漏，见文件头与 prepare_data_split）
     d = prepare_data_split(pkl)
-    c0, n = d["c0"], d["n"]
+    c0, n, vt = d["c0"], d["n"], d["vt"]
     # 传播方向先验：把 (u,v) 旋转到传播坐标系（x'=ξ 沿传播，y'=ζ 垂直），
     # 波场退化为准一维行波 η(ξ,t)，各向异性 Fourier 特征更好分配。
     # 方向/c 先验只用 train 片段估计（2026-12-08 去泄漏；审计显示对 R² 无影响）。
@@ -305,28 +267,24 @@ def main():
     xyt_te = torch.tensor(pts_te[:, [0, 1, 3]], dtype=torch.float32)
     eta_te = torch.tensor(pts_te[:, 2:3], dtype=torch.float32)
 
-    # c 固定为互谱相位法实测值（可 --c 覆盖；生产用 --c 1992）。
-    # 2026-12-08 v3 数据重测：c 可学习时多初值收敛到 1988–1991，与互谱一致
-    # （见 run_real_pinn_learnc.py / real_run/pinn_learnc.json）。旧"反演被拖到
-    # 772"结论得自匹配修复前的幻影几何，已作废。
+    # 生产默认 learn_c=True（2026-12-08 升级）：相速 c 未知，由 PINN 从通用初值
+    # 自主反演，不再硬固定互谱测得值；仅当显式传 --c 时切换为固定 c 模式。
     if c_override is not None:
-        c_prior = c_override
-        c_src = f"--c 指定"
-    elif c_meas is not None:
-        c_prior = c_meas
-        c_src = "互谱实测"
+        c_init = c_override
+        learn_c = False
+        c_src = f"--c 固定 ({c_override:.0f})"
     else:
-        c_prior = C_THEORY
-        c_src = "深水理论（互谱测速失败，慎用）"
-    print(f"[c 先验] {c_prior:.0f} mm/s（{c_src}，固定不参与训练）")
-    # 传播坐标系下各向异性 sigma（归一化坐标 v∈[-1,1]，全域周期数 ≈ 2σ，
-    # sigma 位置与输入维 (ξ, ζ, t) 一一对应，见 FourierFeatures）：
-    #   σ_ξ=0.5：ξ 跨度 ~921mm ≈ 0.98λ(λ≈935mm)，全域约 1 个波动周期 → 2σ≈1；
+        c_init = args.c_init
+        learn_c = True
+        c_src = f"PINN 自主反演（初值 {c_init:.0f}）"
+    print(f"[c 策略] {c_src} | 互谱欧拉参考 c_E = {c_meas:.0f} mm/s"
+          if c_meas is not None else f"[c 策略] {c_src}")
+    # 传播坐标系下各向异性 sigma（归一化坐标 v∈[-1,1]，全域周期数 ≈ 2σ）：
+    #   σ_ξ=0.5：ξ 跨度 ~2.8m ≈ 1.1λ(λ≈2.53m)，全域约 1.1 个波动周期 → 2σ≈1；
     #   σ_ζ=0.3：ζ 向变化缓慢；
-    #   σ_t=8.0：t 跨度 19.98s × 0.78Hz ≈ 15.6 周期 → 2σ≈16，原值 1.0
-    #   欠覆盖时间谱 ~8×。B 可学习，初始化贴近目标谱即可（pinn_v2 教训一）。
+    #   σ_t=8.0：t 跨度 19.98s × 0.79Hz ≈ 15.8 周期 → 2σ≈16；B 可学习。
     sigmas = (0.5, 0.3, 8.0) if rotated else (0.5, 0.5, 8.0)
-    model = PINNWaveV2(bounds, c_init=c_prior, learn_c=False, sigmas=sigmas)
+    model = PINNWaveV2(bounds, c_init=c_init, learn_c=learn_c, sigmas=sigmas)
     model = train_pinn(model, xyt, eta_t, bounds, epochs=2500,
                        lambda_phys=1.0, n_colloc=2048, log_every=500,
                        device=DEVICE)
@@ -337,12 +295,12 @@ def main():
         pred_te = torch.cat([model.predict(xyt_te[i:i + 4096].to(DEVICE))
                              for i in range(0, len(xyt_te), 4096)]).cpu()
     mse = torch.mean((pred_te - eta_te) ** 2).item()
+    rmse = float(np.sqrt(mse))
     r2 = 1.0 - mse / eta_te.var().item()
     c_rec = model.c.item()
-    # 片段级留出：整段轨迹未参与训练与预处理拟合，是泛化技能而非插值技能
-    print(f"\n[结果] 留出片段 R² = {r2:.3f}（整段留出 + 预处理仅 train 拟合；"
-          f">0 才比均值基线强，>0.5 较好）")
-    print(f"[结果] c = {c_rec:.0f} mm/s（固定值={c_src}）")
+    print(f"\n[结果] 留出片段 R² = {r2:.4f}, RMSE = {rmse:.2f} mm"
+          f"（整段留出 + 预处理仅 train 拟合；同时段时空插值技能）")
+    print(f"[结果] PINN c = {c_rec:.1f} mm/s（{c_src}）")
 
     # 可视化：t=中值帧的预测波面 + 数据散点
     import matplotlib
@@ -398,7 +356,8 @@ def main():
     png = os.path.join(OUT, f"field_comparison{tag}.png")
     fig.savefig(png, dpi=150)
     torch.save({"model": model.state_dict(), "bounds": bounds,
-                "plane_centroid": c0, "plane_normal": n,
+                "plane_centroid": c0, "plane_normal": n, "pca_vt": vt,
+                "learn_c": learn_c, "c_rec": c_rec, "r2_test": r2, "rmse_test": rmse,
                 # 传播坐标系旋转矩阵（未旋转时为单位阵）：预测前需先把
                 # 原始 (u,v) 右乘 rot.T 变换到 ξ-ζ 坐标
                 "rot": R if rotated else np.eye(2)},

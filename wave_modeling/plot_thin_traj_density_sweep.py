@@ -26,16 +26,38 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CSV_PATH = os.path.join(HERE, "real_run", "thin_traj_density_sweep_results.csv")
+VIS_CSV_PATH = os.path.join(HERE, "real_run", "thin_density_sweep_results.csv")
 OUT_PNG = os.path.join(HERE, "real_run", "thin_traj_density_sweep.png")
 
-BASE = dict(q=1.0, seg=975, pts=292039, eta=29.00, peak=94,
-            c=1992, lo=1982, hi=2002)
-# 可见性模型（逐帧抽稀）已知点，x=p_vis²
-VIS = [
-    dict(q=1.0, seg=975, peak=94, c=1992, lo=1982, hi=2002, eta=29.00),
-    dict(q=0.25, seg=54, peak=60, c=2007, lo=1933, hi=2104, eta=29.56),
-    dict(q=0.0625, seg=0, peak=None, c=None, lo=None, hi=None, eta=None),
-]
+BASE = dict(q=1.0, seg=936, pts=374018, eta=28.80, peak=100,
+            c=1996, lo=1993, hi=1998)
+
+
+def load_vis_points():
+    """从逐帧抽稀 CSV 动态读取可见性模型点（x = p_vis²），不再硬编码。"""
+    pts = [dict(q=1.0, seg=BASE["seg"], peak=BASE["peak"], c=BASE["c"],
+                lo=BASE["lo"], hi=BASE["hi"], eta=BASE["eta"])]
+    zero_qs = []
+    if not os.path.exists(VIS_CSV_PATH):
+        return pts, zero_qs
+    by_p = {}
+    with open(VIS_CSV_PATH, newline="", encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            p = float(r["p"])
+            by_p.setdefault(p, []).append(r)
+    for p in sorted(by_p.keys(), reverse=True):
+        q = p * p
+        rs = by_p[p]
+        oks = [r for r in rs if r["status"] == "ok" and not np.isnan(fnum(r, "n_3d_seg")) and fnum(r, "n_3d_seg") > 0]
+        if not oks:
+            zero_qs.append(q)
+            continue
+        def m(k):
+            vs = [fnum(r, k) for r in oks if not np.isnan(fnum(r, k))]
+            return float(np.mean(vs)) if vs else None
+        pts.append(dict(q=q, seg=m("n_3d_seg"), peak=m("peak_rate_pct"),
+                        c=m("c_mm_s"), lo=m("ci_lo"), hi=m("ci_hi"), eta=m("eta_std_mm")))
+    return pts, zero_qs
 
 
 def load_rows():
@@ -56,6 +78,7 @@ def fnum(r, k):
 def main():
     rows = [r for r in load_rows() if r["status"] == "ok"]
     qs = sorted({float(r["q"]) for r in rows})
+    VIS, vis_zeros = load_vis_points()
 
     def series(key):
         xs = np.array([float(r["q"]) for r in rows if not np.isnan(fnum(r, key))])
@@ -91,21 +114,21 @@ def main():
         if vx:
             ax.plot(vx, vy, "s--", c="tab:orange", alpha=0.85,
                     label="visibility model")
-        if vis_zero_q is not None:
-            ax.scatter([vis_zero_q], [0], marker="x", s=90, c="tab:orange",
-                       zorder=6, label="visibility: zero output")
+        if vis_zero_q is not None and len(vis_zero_q):
+            ax.scatter(vis_zero_q, [0] * len(vis_zero_q), marker="x", s=90,
+                       c="tab:orange", zorder=6, label="visibility: zero output")
         ax.legend(fontsize=8, loc="best")
 
     # (a) 3D 段数
     ax = axes[0, 0]
-    draw(ax, "n_3d_seg", BASE["seg"], vis_key="seg", vis_zero_q=0.0625)
+    draw(ax, "n_3d_seg", BASE["seg"], vis_key="seg", vis_zero_q=vis_zeros[:1])
     style(ax, "3D segments (eval >=30f)")
     ax.set_title("(a) 3D segment count")
 
     # (b) 主峰率
     ax = axes[0, 1]
     draw(ax, "peak_rate_pct", BASE["peak"], vis_key="peak")
-    ax.axhline(94, ls="--", c="tab:red", lw=0.8, alpha=0.5)
+    ax.axhline(100, ls="--", c="tab:red", lw=0.8, alpha=0.5)
     style(ax, "main-peak rate (%)")
     ax.set_title("(b) fraction of >=100f segments peaking at 0.79Hz")
 
@@ -126,18 +149,24 @@ def main():
     ax.errorbar([BASE["q"]], [BASE["c"]],
                 yerr=[[BASE["c"] - BASE["lo"]], [BASE["hi"] - BASE["c"]]],
                 fmt="*", ms=16, c="tab:red", capsize=4, zorder=5)
-    v = VIS[1]
-    ax.errorbar([v["q"]], [v["c"]], yerr=[[v["c"] - v["lo"]], [v["hi"] - v["c"]]],
-                fmt="s", ms=8, c="tab:orange", capsize=3, alpha=0.85)
-    ax.axhline(1993, ls=":", c="k", lw=1, label="linear deep-water @0.783Hz")
+    for v in VIS:
+        if v["q"] != 1.0 and v.get("c") is not None:
+            if v.get("lo") is not None and v.get("hi") is not None:
+                ax.errorbar([v["q"]], [v["c"]],
+                            yerr=[[v["c"] - v["lo"]], [v["hi"] - v["c"]]],
+                            fmt="s", ms=8, c="tab:orange", capsize=3, alpha=0.85)
+            else:
+                ax.scatter([v["q"]], [v["c"]], marker="s", s=50, c="tab:orange", alpha=0.85)
+    ax.axhline(1997, ls=":", c="k", lw=1, label="3rd Stokes deep-water (1997)")
+    ax.axhline(1977, ls="-.", c="gray", lw=0.8, alpha=0.7, label="linear deep-water (1977)")
     ax.legend(fontsize=8)
-    style(ax, "c (mm/s)")
-    ax.set_title("(c) wave speed c with segment-level CI")
+    style(ax, "Euler c_E (mm/s)")
+    ax.set_title("(c) Euler wave speed c_E with segment-level CI")
 
     # (d) η std
     ax = axes[1, 1]
     draw(ax, "eta_std_mm", BASE["eta"], vis_key="eta")
-    ax.axhline(40, ls=":", c="k", lw=1, label="theory amplitude 40mm")
+    ax.axhline(28.3, ls=":", c="k", lw=1, label="theory sine std A/sqrt(2)=28.3mm")
     ax.legend(fontsize=8)
     style(ax, "eta std (mm)")
     ax.set_title("(d) debiased eta std")

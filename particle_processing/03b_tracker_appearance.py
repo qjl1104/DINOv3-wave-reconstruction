@@ -45,8 +45,10 @@ import rematch_rectified as rr  # noqa: E402
 CALIB = os.path.join(ROOT, "camera_calibration/params/stereo_calib_params_from_matlab_full.npz")
 PATCH = 21           # 模板 patch 边长（泡沫 ~16px）
 DEDUP_PX = 6.0       # 新生轨迹与活跃轨迹去重半径
-Q_PROC = 2.0         # 过程噪声(速度随机游走) px/帧
-R_MEAS = 1.0         # 观测噪声 px
+Q_PROC = 0.2         # 过程噪声(速度方差) px²/帧²（真实轨道加速度方差 0.18²≈0.032，留 ~6× 余量）
+R_MEAS = 0.5         # 观测噪声方差 px²（亚像素质心噪声 ~0.15-0.3px，保守留余量）
+V_MAX_PX = 2.5       # 像面单帧物理位移上界 px/帧（深水轨道 ωA≈2.2px/帧 + 余量）
+A_CURV_PX = 0.12     # 断档圆轨道曲率误差系数 px/帧²（0.5·a_max≈0.09 + 余量）
 
 
 class Tracker:
@@ -177,23 +179,36 @@ def track_side(side, det_pkl, out_pkl, args):
             matched_t.add(gapless[si])
             used_d.add(di)
 
-        # 二级：断档轨迹重捕，NCC 验证
+        # 二级：断档轨迹重捕（物理自适应门 + 距离与 NCC 联合代价）
         gapped = [i for i, t in enumerate(tracks) if t.misses > 0 and i not in matched_t]
         if gapped and cur_img is not None:
             sub = [tracks[i] for i in gapped]
             dets_rem = [d for j, d in enumerate(dets) if j not in used_d]
             rem_idx = [j for j in range(len(dets)) if j not in used_d]
+            max_gap = args.max_age + 1
+            search_r = min(args.gate_far, 2.0 * max_gap + 3.0 + A_CURV_PX * max_gap * max_gap)
 
-            def cost(ti, di, _sub=sub, _dets=dets_rem):
-                d = np.linalg.norm(_sub[ti].x[:2] - _dets[di])
-                if d > args.gate_far:
+            def cost(ti, di, _sub=sub, _dets=dets_rem, _fi=fi):
+                t_i = _sub[ti]
+                det = _dets[di]
+                gap = _fi - t_i.last_seen
+                # 双重物理门：相对上次实测位置不可超最大速度位移；相对 EKF 预测计入轨道曲率
+                obs_gate = min(args.gate_far, V_MAX_PX * gap + 3.0)
+                last_p = t_i.points[t_i.last_seen]
+                d_obs = float(np.hypot(det[0] - last_p[0], det[1] - last_p[1]))
+                if d_obs > obs_gate:
                     return None
-                s = ncc(_sub[ti].template, extract_patch(cur_img, *_dets[di]))
+                pred_gate = min(args.gate_far, 2.0 * gap + 3.0 + A_CURV_PX * gap * gap)
+                d_pred = float(np.linalg.norm(t_i.x[:2] - det))
+                if d_pred > pred_gate:
+                    return None
+                s = ncc(t_i.template, extract_patch(cur_img, *det))
                 if s < args.ncc_thr:
                     return None
-                return 1.0 - s
+                # 联合代价：外观不相似度 + 归一化预测距离（避免远处巧合白斑击败近处真点）
+                return (1.0 - s) + 0.3 * (d_pred / max(pred_gate, 1e-6))
 
-            m2, um2, used2 = sparse_match(sub, dets_rem, args.gate_far, extra_cost=cost)
+            m2, um2, used2 = sparse_match(sub, dets_rem, search_r, extra_cost=cost)
             for si, di in m2:
                 t = sub[si]
                 pos = dets_rem[di]
@@ -255,7 +270,7 @@ def main():
     ap.add_argument("out_r")
     ap.add_argument("--max-frames", type=int, default=None)
     ap.add_argument("--max-age", type=int, default=8)
-    ap.add_argument("--gate-near", type=float, default=12.0)
+    ap.add_argument("--gate-near", type=float, default=5.0)
     ap.add_argument("--gate-far", type=float, default=50.0)
     ap.add_argument("--ncc-thr", type=float, default=0.55)
     ap.add_argument("--no-foam", action="store_true",

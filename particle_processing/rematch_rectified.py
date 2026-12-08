@@ -54,13 +54,17 @@ OUT_PNG = os.path.join(ROOT, "data/trajectories/rematch_diagnostic.png")
 
 # 匹配阈值（矫正坐标系，像素）
 MIN_OVERLAP = 20        # 最少共同帧数
-MAX_MED_DY = 3.0        # 矫正后纵向偏差中位数上限
+MAX_MED_DY = 1.5        # 去极线漂移 dy0(t) 后的纵向偏差中位数上限（真匹配 σ≈0.3px，5σ 门）
+COARSE_DY = 6.0         # 第一步估计极线漂移 dy0(t) 的粗纵向门 px
+COARSE_PLANE_TOL = 5.0  # 估计 dy0(t) 用的高置信视差平面容差 px
+DY0_BIN_FRAMES = 50     # 时变极线漂移 dy0(t) 分箱宽度（帧，50fps=1s）
+DY0_ADAPTIVE = True     # True：自适应估计 dy0(t)；False：退回 dy0=0（对照用）
 DISP_RANGE = (300, 1100)  # 视差合理范围（FoundationStereo 实测 413–1001 余量放宽）
 MAX_DISP_STD = 30.0     # 视差波动上限（波幅小 → 深度近似不变 → 视差近恒定）
 MIN_TRAJ_LEN = 30       # 参与匹配的最短轨迹
 DEPTH_RANGE = (2500, 10000)  # 三角化后中位深度合理范围 mm（FS 实测 3.7–9m 加余量）
 MAX_EXTENT_UV = 1500.0  # 单条轨迹水平跨度上限 mm（防 ID 串接）
-ACCEPT_MED_DY = 3.0     # 片段级接受的矫正 |dy| 中位数上限 px（矫正噪声 ~1-2px，仍很严格）
+ACCEPT_MED_DY = 1.5     # 片段级接受的去漂移 |dy| 中位数上限 px
 # 视差平面先验（位置相关）：d_pred = a·x + b·y + c，在片段对的左图矫正坐标均值处评估。
 # 长峰波沿波峰（≈极线）方向 dy≈0/视差恒定对错配同样成立，几何门欠约束，用该先验消歧；
 # None 关闭。下方系数已经交叉验证确定（详见模块 docstring；重拟合用 fit_disp_plane.py）。
@@ -141,50 +145,145 @@ def rectify_traj(traj, K, D, R_rect, P_rect):
     return frames, pts
 
 
+def _estimate_dy0_curve(coarse_items, max_frame):
+    """由粗候选中筛高置信 1-to-1 对，按时间分箱稳健估计极线垂直漂移 dy0(frame)。
+    物理背景：标定残余/热漂造成整场均匀且缓变的垂直偏移（如 ~1mrad 俯仰对应
+    dy0 ≈ −3.3→−2.5px），若门限与代价以 dy=0 为中心会截断早期真匹配并偏向
+    邻近错配。稀疏工况自动退化到全局常数中位或 0。"""
+    zeros = np.zeros(max_frame + 1, dtype=np.float64)
+    if not DY0_ADAPTIVE or not coarse_items:
+        return zeros
+
+    # 选高置信种子对：视差紧贴平面、波动小、优先长重叠，做 1-to-1 去重
+    seeds = [c for c in coarse_items
+             if c["plane_err"] <= COARSE_PLANE_TOL and c["std_disp"] <= 15.0]
+    long_seeds = [c for c in seeds if len(c["frames"]) >= 50]
+    if len(long_seeds) >= 10:
+        seeds = long_seeds
+    if len(seeds) < 3:
+        print(f"[极线漂移] 高置信种子不足 ({len(seeds)} 对)，dy0(t)=0")
+        return zeros
+
+    # 粗 1-to-1（按视差平面残差排序贪心去重，防同极线多候选混入）
+    seeds.sort(key=lambda c: (c["plane_err"], -len(c["frames"])))
+    used_l, used_r, uniq_seeds = set(), set(), []
+    for c in seeds:
+        if c["i"] in used_l or c["j"] in used_r:
+            continue
+        used_l.add(c["i"]); used_r.add(c["j"])
+        uniq_seeds.append(c)
+
+    if len(uniq_seeds) < 3:
+        print(f"[极线漂移] 1-to-1 种子不足 ({len(uniq_seeds)} 对)，dy0(t)=0")
+        return zeros
+
+    all_f = np.concatenate([c["frames"] for c in uniq_seeds])
+    all_dy = np.concatenate([c["dy"] for c in uniq_seeds])
+    # 二次 MAD 剔除残余离群，保证 dy0 估自真匹配核
+    med0 = float(np.median(all_dy))
+    mad0 = max(1.4826 * float(np.median(np.abs(all_dy - med0))), 0.25)
+    inlier = np.abs(all_dy - med0) <= 3.5 * mad0
+    all_f, all_dy = all_f[inlier], all_dy[inlier]
+    if len(all_f) < 100 or len(uniq_seeds) < 8:
+        val = float(np.median(all_dy)) if len(all_dy) else med0
+        print(f"[极线漂移] 稀疏模式（种子 {len(uniq_seeds)} 对 / {len(all_f)} 点）：常数 dy0 = {val:+.2f} px")
+        return np.full(max_frame + 1, val, dtype=np.float64)
+
+    # 按时间分箱求中位数，箱间线性插值 + 3 箱滑动均值轻平滑
+    n_bins = max(1, (max_frame + DY0_BIN_FRAMES) // DY0_BIN_FRAMES)
+    bx, by = [], []
+    for b in range(n_bins):
+        f0, f1 = b * DY0_BIN_FRAMES, (b + 1) * DY0_BIN_FRAMES
+        m = (all_f >= f0) & (all_f < f1)
+        if m.sum() >= 20:
+            bx.append(float(np.median(all_f[m])))
+            by.append(float(np.median(all_dy[m])))
+    if len(bx) < 2:
+        val = float(np.median(all_dy))
+        print(f"[极线漂移] 有效时间箱不足，常数 dy0 = {val:+.2f} px")
+        return np.full(max_frame + 1, val, dtype=np.float64)
+
+    bx = np.array(bx, dtype=np.float64)
+    by = np.array(by, dtype=np.float64)
+    if len(by) >= 3:
+        by_s = by.copy()
+        by_s[1:-1] = 0.25 * by[:-2] + 0.5 * by[1:-1] + 0.25 * by[2:]
+        by = by_s
+    curve = np.interp(np.arange(max_frame + 1, dtype=np.float64), bx, by)
+    print(f"[极线漂移] 时变 dy0(t)（种子 {len(uniq_seeds)} 对 / {len(all_f)} 点，"
+          f"{len(bx)} 时间箱）：首={curve[0]:+.2f}, 中={curve[max_frame // 2]:+.2f}, "
+          f"末={curve[-1]:+.2f} px（全局中位 {np.median(all_dy):+.2f} px）")
+    return curve
+
+
 def match_pairs(rect_left, rect_right):
     """rect_*: list of (frames, pts[N,2])。返回 [(iL, jR, stats)]。
-    成本 = 共同帧上 |dy| 的中位数；硬过滤：视差范围与波动；
-    DISP_PLANE 设置时再按位置相关视差平面先验过滤（消波峰方向欠约束）。"""
+    两阶段匹配（2026-12-08 升级）：
+    1. 粗筛并由高置信对自适应估计时变极线垂直偏移 dy0(t)；
+    2. 按去漂移残差 |dy − dy0(t)| ≤ MAX_MED_DY 精筛并做匈牙利 1-to-1 指派。"""
     nL, nR = len(rect_left), len(rect_right)
     pos_l = [{f: k for k, f in enumerate(fl)} for fl, _ in rect_left]
     pos_r = [{f: k for k, f in enumerate(fr)} for fr, _ in rect_right]
-    cost = np.full((nL, nR), np.inf)
-    stats_grid = {}
+    max_frame = 0
+    for fl, _ in rect_left:
+        if fl:
+            max_frame = max(max_frame, int(fl[-1]))
+    for fr, _ in rect_right:
+        if fr:
+            max_frame = max(max_frame, int(fr[-1]))
+
+    coarse_gate = max(COARSE_DY, MAX_MED_DY) if DY0_ADAPTIVE else MAX_MED_DY
+    coarse_items = []
     n_plane_rej = 0
     for i, (fl, pl) in enumerate(rect_left):
         fset_l = set(fl)
         for j, (fr, pr) in enumerate(rect_right):
-            common = fset_l & set(fr)
+            common = sorted(fset_l & set(fr))
             if len(common) < MIN_OVERLAP:
                 continue
             il = [pos_l[i][f] for f in common]
             ir = [pos_r[j][f] for f in common]
             dy = pl[il, 1] - pr[ir, 1]
-            disp = pl[il, 0] - pr[ir, 0]
-            med_dy, med_disp, std_disp = np.median(np.abs(dy)), np.median(disp), disp.std()
-            if med_dy > MAX_MED_DY:
+            if float(np.median(np.abs(dy))) > coarse_gate:
                 continue
+            disp = pl[il, 0] - pr[ir, 0]
+            med_disp, std_disp = float(np.median(disp)), float(disp.std())
             if not (DISP_RANGE[0] <= med_disp <= DISP_RANGE[1]):
                 continue
             if std_disp > MAX_DISP_STD:
                 continue
+            plane_err = 0.0
             if DISP_PLANE is not None:
-                # 视差平面先验：取左片段矫正坐标均值处预测视差，超容差拒绝
-                mx, my = pl[il, 0].mean(), pl[il, 1].mean()
+                mx, my = float(pl[il, 0].mean()), float(pl[il, 1].mean())
                 d_pred = DISP_PLANE[0] * mx + DISP_PLANE[1] * my + DISP_PLANE[2]
-                if abs(med_disp - d_pred) > DISP_PLANE_TOL:
+                plane_err = abs(med_disp - d_pred)
+                if plane_err > DISP_PLANE_TOL:
                     n_plane_rej += 1
                     continue
-            cost[i, j] = med_dy + 0.05 * std_disp
-            stats_grid[(i, j)] = (len(common), med_dy, med_disp, std_disp)
+            coarse_items.append({
+                "i": i, "j": j,
+                "frames": np.asarray(common, dtype=int),
+                "dy": dy, "med_disp": med_disp, "std_disp": std_disp,
+                "plane_err": plane_err,
+            })
+
     if DISP_PLANE is not None:
         print(f"[视差平面] d = {DISP_PLANE[0]:.3e}·x {DISP_PLANE[1]:+.3e}·y "
               f"{DISP_PLANE[2]:+.1f}，TOL={DISP_PLANE_TOL:.0f}px：拒绝 {n_plane_rej} 对")
-    # 用大数代替 inf 再做指派（inf 在"两行只有一个共同可行列"时会判 infeasible），
-    # 指派后按真实成本阈值过滤。
-    # 注意：匈牙利 1-to-1 结果仅用于日志对照，不参与接受决策——
-    # 实际接受走下方 candidates（片段级，故意允许多对多：
-    # 同一粒子断成的多个片段对各自给出独立 3D 采样，重复点由下游按帧去重）。
+
+    dy0_curve = _estimate_dy0_curve(coarse_items, max_frame)
+
+    cost = np.full((nL, nR), np.inf)
+    stats_grid = {}
+    for c in coarse_items:
+        dy_corr = c["dy"] - dy0_curve[c["frames"]]
+        med_dy = float(np.median(np.abs(dy_corr)))
+        if med_dy > MAX_MED_DY:
+            continue
+        i, j = c["i"], c["j"]
+        cost[i, j] = med_dy + 0.05 * c["std_disp"]
+        stats_grid[(i, j)] = (len(c["frames"]), med_dy, c["med_disp"], c["std_disp"], c["plane_err"])
+
     BIG = 1e4
     ok_r = np.isfinite(cost).any(axis=1)
     ok_c = np.isfinite(cost).any(axis=0)
@@ -194,10 +293,16 @@ def match_pairs(rect_left, rect_right):
         sub = np.where(np.isfinite(sub), sub, BIG)
         rr, cc = linear_sum_assignment(sub)
         ridx, cidx = np.where(ok_r)[0], np.where(ok_c)[0]
-        for r, c in zip(rr, cc):
-            if sub[r, c] < BIG:
-                i, j = ridx[r], cidx[c]
+        for r, col in zip(rr, cc):
+            if sub[r, col] < BIG:
+                i, j = ridx[r], cidx[col]
                 hungarian.append((i, j, stats_grid[(i, j)]))
+    if hungarian:
+        pe = np.array([st[4] for _, _, st in hungarian])
+        md = np.array([st[1] for _, _, st in hungarian])
+        print(f"[精配] 匈牙利 {len(hungarian)} 对 | 去漂移|dy| 中位 {np.median(md):.2f}px "
+              f"p90 {np.percentile(md, 90):.2f}px | 视差平面残差 中位 {np.median(pe):.2f}px "
+              f"p90 {np.percentile(pe, 90):.2f}px (>5px 占 {np.mean(pe > 5.0):.1%})")
     # 全部通过硬过滤的候选对（片段级，未经 1-to-1 约束）
     candidates = [(i, j, st) for (i, j), st in stats_grid.items()]
     return hungarian, candidates

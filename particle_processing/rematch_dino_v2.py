@@ -44,30 +44,43 @@ OUT_PKL = os.path.join(ROOT, "data/trajectories/trajectories_3d_v2_dino.pkl")
 
 
 def main():
-    # 可选路径覆盖: rematch_dino_v2.py [traj_l traj_r desc_l desc_r out_pkl] [--hung-only]
-    # --hung-only: 只做匈牙利一对一匹配（最严口径，生产 canonical 用）
+    # 可选路径覆盖:
+    #   5 参：rematch_dino_v2.py traj_l traj_r desc_l desc_r out_pkl [--hung-only]
+    #   3 参（仅 --hung-only）：rematch_dino_v2.py traj_l traj_r out_pkl --hung-only
+    # --hung-only: 只做几何匈牙利一对一匹配（生产口径），不读取也不依赖 DINO 描述子
     pos = [a for a in sys.argv[1:] if not a.startswith("--")]
     hung_only = "--hung-only" in sys.argv
-    traj_l = pos[0] if len(pos) > 0 else rr.TRAJ_L
-    traj_r = pos[1] if len(pos) > 1 else rr.TRAJ_R
-    desc_l = pos[2] if len(pos) > 2 else os.path.join(ROOT, "DINOv3/desc_v2tracks_left.pkl")
-    desc_r = pos[3] if len(pos) > 3 else os.path.join(ROOT, "DINOv3/desc_v2tracks_right.pkl")
-    out_pkl = pos[4] if len(pos) > 4 else OUT_PKL
+    if hung_only and len(pos) == 3:
+        traj_l, traj_r, out_pkl = pos[0], pos[1], pos[2]
+        desc_l = desc_r = None
+    else:
+        traj_l = pos[0] if len(pos) > 0 else rr.TRAJ_L
+        traj_r = pos[1] if len(pos) > 1 else rr.TRAJ_R
+        desc_l = pos[2] if len(pos) > 2 else os.path.join(ROOT, "DINOv3/desc_v2tracks_left.pkl")
+        desc_r = pos[3] if len(pos) > 3 else os.path.join(ROOT, "DINOv3/desc_v2tracks_right.pkl")
+        out_pkl = pos[4] if len(pos) > 4 else OUT_PKL
     raw_left = pickle.load(open(traj_l, "rb"))
     raw_right = pickle.load(open(traj_r, "rb"))
-    td_l = pickle.load(open(desc_l, "rb"))
-    td_r = pickle.load(open(desc_r, "rb"))
     calib = np.load(CALIB)
     KL, DL = calib["K_left"], calib["D_left"].ravel()
     KR, DR = calib["K_right"], calib["D_right"].ravel()
     R1, R2, P1, P2 = calib["R1"], calib["R2"], calib["P1"], calib["P2"]
     rr.KL, rr.DL, rr.KR, rr.DR = KL, DL, KR, DR
     rr.R1, rr.R2 = R1, R2  # triangulate_pairs 矫正三角化用
-    # 轨迹与描述子按同一顺序联合过滤（MIN_TRAJ_LEN），保持索引对齐
-    pl_ = [(t, d) for t, d in zip(raw_left, td_l) if len(t.points) >= rr.MIN_TRAJ_LEN]
-    raw_left, td_l = [t for t, _ in pl_], [d for _, d in pl_]
-    pr_ = [(t, d) for t, d in zip(raw_right, td_r) if len(t.points) >= rr.MIN_TRAJ_LEN]
-    raw_right, td_r = [t for t, _ in pr_], [d for _, d in pr_]
+    if hung_only:
+        raw_left = [t for t in raw_left if len(t.points) >= rr.MIN_TRAJ_LEN]
+        raw_right = [t for t in raw_right if len(t.points) >= rr.MIN_TRAJ_LEN]
+        td_l = td_r = None
+    else:
+        td_l = pickle.load(open(desc_l, "rb"))
+        td_r = pickle.load(open(desc_r, "rb"))
+        assert len(raw_left) == len(td_l) and len(raw_right) == len(td_r), (
+            f"轨迹与描述子数量不一致: L {len(raw_left)}/{len(td_l)}, R {len(raw_right)}/{len(td_r)}")
+        # 轨迹与描述子按同一顺序联合过滤（MIN_TRAJ_LEN），保持索引对齐
+        pl_ = [(t, d) for t, d in zip(raw_left, td_l) if len(t.points) >= rr.MIN_TRAJ_LEN]
+        raw_left, td_l = [t for t, _ in pl_], [d for _, d in pl_]
+        pr_ = [(t, d) for t, d in zip(raw_right, td_r) if len(t.points) >= rr.MIN_TRAJ_LEN]
+        raw_right, td_r = [t for t, _ in pr_], [d for _, d in pr_]
     print(f"参与匹配：左 {len(raw_left)} 条，右 {len(raw_right)} 条")
     rect_left = [rr.rectify_traj(t, KL, DL, R1, P1) for t in raw_left]
     rect_right = [rr.rectify_traj(t, KR, DR, R2, P2) for t in raw_right]

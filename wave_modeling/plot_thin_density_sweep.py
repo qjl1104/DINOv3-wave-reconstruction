@@ -25,9 +25,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CSV_PATH = os.path.join(HERE, "real_run", "thin_density_sweep_results.csv")
 OUT_PNG = os.path.join(HERE, "real_run", "thin_density_sweep.png")
 
-# canonical 基线（2026-08-04 口径修正后，AGENTS.md）
-BASE = dict(p=1.0, n_3d_seg=975, n_3d_pts=292039, eta_std_mm=29.00,
-            peak_rate_pct=94, c_mm_s=1992, ci_lo=1982, ci_hi=2002)
+# canonical 基线（2026-12-08 物理修复 + 欧拉口径）
+BASE = dict(p=1.0, n_3d_seg=936, n_3d_pts=374018, eta_std_mm=28.80,
+            peak_rate_pct=100, c_mm_s=1996, ci_lo=1993, ci_hi=1998)
 
 
 def load_rows():
@@ -82,9 +82,9 @@ def main():
     ax.plot(pm, mm, "o-", c="tab:blue", label="mean")
     ax.scatter([BASE["p"]], [BASE["n_3d_seg"]], marker="*", s=180,
                c="tab:red", zorder=5, label="canonical p=1.0")
-    for r in bad:
-        ax.scatter([float(r["p"])], [ax.get_ylim()[0] + 1], marker="x",
-                   c="red", s=60, zorder=6)
+    if bad:
+        ax.scatter([float(r["p"]) for r in bad], [0] * len(bad), marker="x",
+                   c="red", s=60, zorder=6, label="zero 3D output")
     ax.legend(fontsize=8)
     style(ax, "3D segments")
     ax.set_title("(a) 3D segment count")
@@ -96,7 +96,7 @@ def main():
     ax.plot(pm, mm, "o-", c="tab:blue")
     ax.scatter([BASE["p"]], [BASE["peak_rate_pct"]], marker="*", s=180,
                c="tab:red", zorder=5)
-    ax.axhline(94, ls="--", c="tab:red", lw=0.8, alpha=0.5)
+    ax.axhline(100, ls="--", c="tab:red", lw=0.8, alpha=0.5)
     style(ax, "main-peak rate (%)")
     ax.set_title("(b) fraction of >=100f segments peaking at 0.79Hz")
 
@@ -117,10 +117,11 @@ def main():
                 yerr=[[BASE["c_mm_s"] - BASE["ci_lo"]],
                       [BASE["ci_hi"] - BASE["c_mm_s"]]],
                 fmt="*", ms=16, c="tab:red", capsize=4, zorder=5)
-    ax.axhline(1993, ls=":", c="k", lw=1, label="linear deep-water @0.783Hz")
+    ax.axhline(1997, ls=":", c="k", lw=1, label="3rd Stokes deep-water (1997)")
+    ax.axhline(1977, ls="-.", c="gray", lw=0.8, alpha=0.7, label="linear deep-water (1977)")
     ax.legend(fontsize=8)
-    style(ax, "c (mm/s)")
-    ax.set_title("(c) wave speed c with segment-level CI")
+    style(ax, "Euler c_E (mm/s)")
+    ax.set_title("(c) Euler wave speed c_E with segment-level CI")
 
     # (d) η std
     ax = axes[1, 1]
@@ -129,7 +130,7 @@ def main():
     ax.plot(pm, mm, "o-", c="tab:blue")
     ax.scatter([BASE["p"]], [BASE["eta_std_mm"]], marker="*", s=180,
                c="tab:red", zorder=5)
-    ax.axhline(40, ls=":", c="k", lw=1, label="theory amplitude 40mm")
+    ax.axhline(28.3, ls=":", c="k", lw=1, label="theory sine std A/sqrt(2)=28.3mm")
     ax.legend(fontsize=8)
     style(ax, "eta std (mm)")
     ax.set_title("(d) debiased eta std")

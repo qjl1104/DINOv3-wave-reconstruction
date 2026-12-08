@@ -186,29 +186,225 @@ def _regrid_uniform(fr, et, max_interp_gap=4):
     return grid, out
 
 
-def _frag_series(series):
-    """每条片段 → (帧号数组, η 数组, (u_med, v_med))，帧号整数。
-    ≥64 帧的片段做 [0.5,1.2] Hz 带通（压制残余偏差趋势与高频噪声，
-    突出 0.79 Hz 波峰的相位信息）；更短的片段频率分辨率不足，保持原样。
-    注意：同款带通同源复制于 run_real_pinn.measure_direction（[0.5,1.2]），
-    final_visualize.py 波成分提取用 [0.6,1.0]——改动任一处请对照其余两处。"""
+def _frag_series_xy(series):
+    """每条片段 → dict(fr, et, fr_raw, u_raw, v_raw, pos_med)。
+    保留逐帧观测坐标 (fr_raw, u_raw, v_raw)，以便在片段对的重叠窗口内
+    计算平均位置差 Δx（消除全时段中位位置带来的 U·Δt̄ 漂移偏差），
+    并估计沿传播向漂移速度 U 与欧拉频率 f_E。
+    ≥64 帧的片段做 [0.5,1.2] Hz 带通（与旧 _frag_series 一致）。"""
     out = []
     for s in series:
         if len(s) < 30:
             continue
-        fr = np.round(s[:, 3] * FPS).astype(int)
-        order = np.argsort(fr)
-        fr, et = fr[order], s[order, 2]
-        _, uniq = np.unique(fr, return_index=True)
-        fr, et = fr[uniq], et[uniq]
-        fr, et = _regrid_uniform(fr, et)   # 缺帧 → 均匀帧时间基
+        fr_r = np.round(s[:, 3] * FPS).astype(int)
+        order = np.argsort(fr_r)
+        fr_r = fr_r[order]
+        u_r, v_r, et_r = s[order, 0], s[order, 1], s[order, 2]
+        _, uniq = np.unique(fr_r, return_index=True)
+        fr_r, u_r, v_r, et_r = fr_r[uniq], u_r[uniq], v_r[uniq], et_r[uniq]
+        fr, et = _regrid_uniform(fr_r, et_r)   # 缺帧 → 均匀帧时间基
         if len(fr) >= 64:
             E = np.fft.rfft(et - et.mean())
             fq = np.fft.rfftfreq(len(et), 1 / FPS)
             E[(fq < 0.5) | (fq > 1.2)] = 0.0
             et = np.fft.irfft(E, len(et))
-        out.append((fr, et, (np.median(s[:, 0]), np.median(s[:, 1]))))
+        out.append({
+            "fr": fr, "et": et,
+            "fr_raw": fr_r, "u_raw": u_r, "v_raw": v_r,
+            "pos_med": (float(np.median(u_r)), float(np.median(v_r))),
+        })
     return out
+
+
+def _frag_series(series):
+    """兼容旧接口：返回 [(fr, et, pos_med)]。"""
+    return [(d["fr"], d["et"], d["pos_med"]) for d in _frag_series_xy(series)]
+
+
+def window_pair_sep(fi_raw, ui_raw, vi_raw, fj_raw, uj_raw, vj_raw, w0, w1):
+    """重叠窗口 [w0, w1]（含端点）内两片段实测观测点的平均位置差 (du, dv)。
+    两粒子共同漂移 U·t 在同窗平均位置差中抵消，避免全片段中位时刻差引入 U·Δt̄。"""
+    i0 = int(np.searchsorted(fi_raw, w0, side="left"))
+    i1 = int(np.searchsorted(fi_raw, w1, side="right"))
+    j0 = int(np.searchsorted(fj_raw, w0, side="left"))
+    j1 = int(np.searchsorted(fj_raw, w1, side="right"))
+    if i1 <= i0 or j1 <= j0:
+        return None
+    du = float(uj_raw[j0:j1].mean() - ui_raw[i0:i1].mean())
+    dv = float(vj_raw[j0:j1].mean() - vi_raw[i0:i1].mean())
+    return du, dv
+
+
+def estimate_euler_freq(frags_xy, k_val, nvec, f_L):
+    """基于已知波数 k[rad/mm] 与传播方向 nvec，由长片段估计：
+    - U_drift [mm/s]：沿传播方向平均漂移速度中位（Stokes 漂移量级）
+    - f_E_doppler [Hz]：f_L + k·U/(2π)（拉格朗日多普勒反推欧拉频率）
+    - f_E_hilbert [Hz]：对带通 η(t) 求 Hilbert 解析相位 φ_a(t)，
+      加回粒子瞬时位移项 k·ξ_p(t) 后拟合斜率 d(φ_a + k·ξ)/dt / (2π)
+    优先返回 f_E_hilbert（直接消去瞬时轨道+漂移）；长片段不足时退回 f_E_doppler。"""
+    from scipy.signal import hilbert
+
+    n_u, n_v = float(nvec[0]), float(nvec[1])
+    drifts, f_hilb = [], []
+    # 优先 ≥200 帧（>3 个波周期，轨道振荡在漂移线性拟合中充分平均），不足时逐档放宽
+    for min_n in (200, 120, 64):
+        drifts.clear()
+        f_hilb.clear()
+        for d in frags_xy:
+            fr_r = d["fr_raw"]
+            if len(fr_r) < min_n:
+                continue
+            xi_r = d["u_raw"] * n_u + d["v_raw"] * n_v
+            t_r = fr_r / FPS
+            drifts.append(float(np.polyfit(t_r, xi_r, 1)[0]))
+
+            fr, et = d["fr"], d["et"]
+            if len(fr) >= max(min_n, 100):
+                # 把实测 ξ 插值到均匀帧网（仅用于相位修正，短段边缘各裁 10% 防 Hilbert 振铃）
+                xi_g = np.interp(fr, fr_r, xi_r)
+                phi = np.unwrap(np.angle(hilbert(et - et.mean())))
+                phi_e = phi + k_val * xi_g
+                m = max(10, int(0.1 * len(fr)))
+                if len(fr) - 2 * m >= 30:
+                    slope = float(np.polyfit(fr[m:-m] / FPS, phi_e[m:-m], 1)[0])
+                    f_e = slope / (2.0 * np.pi)
+                    if 0.5 <= f_e <= 1.2:
+                        f_hilb.append(f_e)
+        if len(drifts) >= 5:
+            break
+
+    u_med = float(np.median(drifts)) if drifts else 0.0
+    u_iqr = (float(np.percentile(drifts, 25)), float(np.percentile(drifts, 75))) if drifts else (0.0, 0.0)
+    f_e_dop = float(f_L + k_val * u_med / (2.0 * np.pi))
+    f_e_h = float(np.median(f_hilb)) if f_hilb else None
+    f_e_iqr = (float(np.percentile(f_hilb, 25)), float(np.percentile(f_hilb, 75))) if f_hilb else (f_e_dop, f_e_dop)
+    f_e = f_e_h if f_e_h is not None else f_e_dop
+    return {
+        "U_drift": u_med, "U_iqr": u_iqr, "n_drift": len(drifts),
+        "f_E": f_e, "f_E_hilbert": f_e_h, "f_E_iqr": f_e_iqr,
+        "f_E_doppler": f_e_dop, "n_hilbert": len(f_hilb),
+    }
+
+
+def stokes_deep_water(f_E, amp_mm, g_mm=9810.0):
+    """欧拉频率 f_E 与振幅 amp_mm 下的线性及三阶深水 Stokes 理论参考。
+    ω_E² = g·k·(1 + (ka)²) ⇒ c_lin = g/ω_E, c_stokes = c_lin·(1 + (ka)²)。"""
+    w = 2.0 * np.pi * f_E
+    c_lin = g_mm / w
+    lam_lin = c_lin / f_E
+    ka = (w * w / g_mm) * amp_mm
+    fac = 1.0 + ka * ka
+    return {
+        "c_lin": float(c_lin), "lam_lin": float(lam_lin),
+        "ka": float(ka),
+        "c_stokes": float(c_lin * fac), "lam_stokes": float(lam_lin * fac),
+    }
+
+
+def compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP):
+    """统一物理自洽的互谱波速/波长/欧拉频率核心引擎（2026-12-08 参考系修）：
+    1. 重叠窗口内取两片段实测位置均值差 Δx（消除全片段中位位置引入的 U·Δt̄ 偏差）；
+    2. 在带通拉格朗日主频 f_L 处取互谱相位差 Δφ，两遍解缠绕拟合波数向量 k、波长 λ 与拉格朗日相速 c_L；
+    3. 沿传播方向估平均漂移 U 与欧拉频率 f_E（Hilbert 相位修正 + 多普勒双核），
+       导出欧拉相速 c_E = λ·f_E 及欧拉等效时滞 tau_u_E = tau_u_L·(f_L/f_E)。"""
+    frags = _frag_series_xy(series)
+    pk_bp, pk_a = [], []
+    for d in frags:
+        fr, et = d["fr"], d["et"]
+        if len(fr) < 100:
+            continue
+        e = et - et.mean()
+        w = np.hanning(len(e))
+        sp = np.abs(np.fft.rfft(e * w, 8192))
+        fq = np.fft.rfftfreq(8192, 1 / FPS)
+        band = np.flatnonzero((fq >= 0.5) & (fq <= 1.2))
+        k = band[np.argmax(sp[band])]
+        pk_bp.append(peak_freq_interp(sp, fq, k))
+        pk_a.append(float(2.0 * sp[k] / w.sum()))
+    f_L = float(np.median(pk_bp)) if pk_bp else F_WAVE
+    amp_med = float(np.median(pk_a)) if pk_a else 40.0
+
+    min_ov = int(MIN_OVERLAP_S * FPS)
+    I, J, TAU_L, DU, DV, W, SEP, AMP = [], [], [], [], [], [], [], []
+    n_f = len(frags)
+    for i in range(n_f):
+        di = frags[i]
+        fr_i, et_i = di["fr"], di["et"]
+        fi0, fi1 = int(fr_i[0]), int(fr_i[-1])
+        for j in range(i + 1, n_f):
+            dj = frags[j]
+            fr_j, et_j = dj["fr"], dj["et"]
+            w0 = fi0 if fi0 >= int(fr_j[0]) else int(fr_j[0])
+            w1 = fi1 if fi1 <= int(fr_j[-1]) else int(fr_j[-1])
+            if w1 - w0 + 1 < min_ov:
+                continue
+            dxy = window_pair_sep(di["fr_raw"], di["u_raw"], di["v_raw"],
+                                  dj["fr_raw"], dj["u_raw"], dj["v_raw"], w0, w1)
+            if dxy is None:
+                continue
+            du, dv = dxy
+            sep = float(np.hypot(du, dv))
+            if sep < min_sep:
+                continue
+            out = _phase_pair(fr_i, et_i, fr_j, et_j, f0=f_L)
+            if out is None:
+                continue
+            tau_l, amp_min, n_win = out
+            I.append(i); J.append(j)
+            TAU_L.append(tau_l); DU.append(du); DV.append(dv)
+            W.append(amp_min * np.sqrt(n_win)); SEP.append(sep); AMP.append(amp_min)
+
+    pairs = {
+        "I": np.array(I, dtype=int), "J": np.array(J, dtype=int),
+        "TAU_L": np.array(TAU_L, dtype=float),
+        "DU": np.array(DU, dtype=float), "DV": np.array(DV, dtype=float),
+        "W": np.array(W, dtype=float), "SEP": np.array(SEP, dtype=float),
+        "AMP": np.array(AMP, dtype=float),
+    }
+    res_dict = {
+        "frags": frags, "pairs": pairs,
+        "f_L": f_L, "pk_bp": np.array(pk_bp), "amp_med": amp_med,
+        "ok": len(I) >= 6,
+    }
+    if len(I) < 6:
+        return res_dict
+
+    near = pairs["SEP"] < near_sep
+    src_mask = near if near.sum() >= 3 else np.ones(len(I), dtype=bool)
+    c1_L, n1, _ = fit_cn(list(zip(pairs["TAU_L"][src_mask], pairs["DU"][src_mask],
+                                  pairs["DV"][src_mask], pairs["W"][src_mask])))
+    T_L = 1.0 / f_L
+    tau_u_L = np.empty_like(pairs["TAU_L"])
+    for idx in range(len(I)):
+        pred = (pairs["DU"][idx] * n1[0] + pairs["DV"][idx] * n1[1]) / c1_L
+        tau = pairs["TAU_L"][idx]
+        cands = [tau + kk * T_L for kk in range(-3, 4)]
+        tau_u_L[idx] = min(cands, key=lambda x: abs(x - pred))
+    c_L, n2, res_L = fit_cn(list(zip(tau_u_L, pairs["DU"], pairs["DV"], pairs["W"])))
+    lam = c_L / f_L
+    k_val = 2.0 * np.pi / lam
+
+    eul = estimate_euler_freq(frags, k_val, n2, f_L)
+    f_E = eul["f_E"]
+    ratio = f_L / f_E
+    # 欧拉等效时滞 tau_E = Δφ/(2π f_E) = tau_L * (f_L / f_E) ⇒ fit_cn 得 c_E = λ·f_E
+    tau_u_E = tau_u_L * ratio
+    c_E = c_L / ratio
+    res_E = res_L * ratio
+    ref = stokes_deep_water(f_E, amp_med)
+
+    pairs["TAU"] = pairs["TAU_L"] * ratio
+    res_dict.update({
+        "c1_L": float(c1_L), "n1": n1,
+        "c_L": float(c_L), "c_E": float(c_E),
+        "lam": float(lam), "k": float(k_val), "n": n2,
+        "tau_u_L": tau_u_L, "tau_u_E": tau_u_E,
+        "res_rms_L_ms": float(np.sqrt(np.mean(res_L ** 2)) * 1000.0),
+        "res_rms_E_ms": float(np.sqrt(np.mean(res_E ** 2)) * 1000.0),
+        "res_phi_rad": float(np.sqrt(np.mean((res_L * 2.0 * np.pi * f_L) ** 2))),
+        "euler": eul, "ref": ref,
+    })
+    return res_dict
 
 
 def _phase_pair(fr_i, et_i, fr_j, et_j, f0=F_WAVE):
@@ -264,125 +460,83 @@ def diag_xcorr(series):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    frags = _frag_series(series)
+    cs_out = compute_cross_spectral(series)
+    frags = cs_out["frags"]
+    pairs = cs_out["pairs"]
+    f_L = cs_out["f_L"]
+    pk_f = cs_out["pk_bp"]
     print(f"[xcorr] 片段 {len(frags)} 条（≥30 帧）")
-
-    # 每条片段 FFT：确认 0.79 Hz 主峰普遍存在（只用 ≥100 帧的片段；
-    # 零填充 8192 精细定位峰频——短片段未零填充的 df 达 0.5Hz，
-    # 直接 argmax 测到的只是粗 bin 中心而非音调）
-    pk_f, pk_a = [], []
-    for fr, et, _ in frags:
-        if len(fr) < 100:
-            continue
-        e = et - et.mean()
-        w = np.hanning(len(e))
-        sp = np.abs(np.fft.rfft(e * w, 8192))
-        fq = np.fft.rfftfreq(8192, 1 / FPS)
-        k = np.argmax(sp[1:]) + 1
-        pk_f.append(peak_freq_interp(sp, fq, k))  # 抛物线插值去栅格量化偏差
-        pk_a.append(2 * sp[k] / w.sum())  # 窗增益修正：幅值 = 2|X|/Σw（Hann 即 4|X|/N）
-    pk_f, pk_a = np.array(pk_f), np.array(pk_a)
-    # τ = Δφ/(2π·f) 用实测主峰中位（本数据 ≈0.781Hz），写死论文值 0.79
-    # 会引入 ~1% 的 c 系统偏差；长片段不足时退回论文值 F_WAVE
-    f_meas = float(np.median(pk_f)) if len(pk_f) else F_WAVE
     if len(pk_f):
-        print(f"[xcorr] ≥100 帧片段 {len(pk_f)} 条 | FFT 主峰频率中位 "
-              f"{f_meas:.3f} Hz（IQR {np.percentile(pk_f, 25):.3f}–"
-              f"{np.percentile(pk_f, 75):.3f}）| 振幅中位 {np.median(pk_a):.1f} mm")
+        print(f"[xcorr] ≥100 帧片段 {len(pk_f)} 条 | 拉格朗日主频 f_L 中位 "
+              f"{f_L:.4f} Hz（IQR {np.percentile(pk_f, 25):.4f}–"
+              f"{np.percentile(pk_f, 75):.4f}）| 振幅中位 {cs_out['amp_med']:.1f} mm")
     else:
-        print(f"[xcorr] 无 ≥100 帧片段，τ 换算退回论文值 {F_WAVE} Hz")
+        print(f"[xcorr] 无 ≥100 帧片段，退回论文值 {F_WAVE} Hz")
 
-    raw = []
-    for i in range(len(frags)):
-        for j in range(i + 1, len(frags)):
-            fr_i, et_i, pi = frags[i]
-            fr_j, et_j, pj = frags[j]
-            du = pj[0] - pi[0]
-            dv = pj[1] - pi[1]
-            sep = np.hypot(du, dv)
-            if sep < MIN_SEP:
-                continue
-            out = _phase_pair(fr_i, et_i, fr_j, et_j, f0=f_meas)
-            if out is None:
-                continue
-            tau, amp_min, n_win = out
-            w = amp_min * np.sqrt(n_win)
-            raw.append((tau, du, dv, w, sep, amp_min))
-    print(f"[phase] 有效轨迹对 {len(raw)} 个（{f_meas:.3f}Hz 幅值≥4mm, "
+    n_pairs = len(pairs["I"])
+    print(f"[phase] 有效轨迹对 {n_pairs} 个（窗口内位置，f_L={f_L:.4f}Hz 幅值≥4mm, "
           f"间距≥{MIN_SEP:.0f}mm）")
-    if len(raw) < 6:
+    if not cs_out["ok"]:
         print("[xcorr] 有效对太少，无法拟合 c。")
         return
 
-    # 第一遍：近距对（|τ|<T/2 无周期模糊）拟合初值
-    # （两遍去模糊拟合同源复制于 run_real_pinn.measure_direction 与
-    #  eval_tracks.evaluate，带通均 [0.5,1.2]Hz；final_visualize 用 [0.6,1.0]）
-    near = [p for p in raw if p[4] < NEAR_SEP]
-    if near:
-        print(f"[phase] 近距对（<{NEAR_SEP:.0f}mm）{len(near)} 个 | "
-              f"时滞中位 {np.median([abs(p[0]) for p in near]):.3f} s")
-    else:
-        print(f"[phase] 近距对（<{NEAR_SEP:.0f}mm）0 个，第一遍用全部对兜底")
-    if len(near) >= 3:
-        c1, n1, _ = fit_cn(near)
-    else:  # 近距对不足时用全部对兜底
-        c1, n1, _ = fit_cn(raw)
-    print(f"[phase] 第一遍: c = {c1:.0f} mm/s = {c1 / 1000:.3f} m/s, "
-          f"方向 ({n1[0]:.2f}, {n1[1]:.2f})")
-
-    # 第二遍：全体对按 τ±kT 展开（选离第一遍预测最近的候选）后重拟合
-    unwrapped = []
-    for tau, du, dv, w, sep, r in raw:
-        pred = (du * n1[0] + dv * n1[1]) / c1   # s
-        cands = [tau + k * (1.0 / f_meas) for k in range(-3, 4)]  # 候选周期用实测频率（口径修正，见 real_run/diag_c_bias_budget_results.txt §4）
-        tau_u = min(cands, key=lambda x: abs(x - pred))
-        unwrapped.append((tau_u, du, dv, w))
-    c2, n2, res = fit_cn(unwrapped)
+    c_E, c_L, lam, n2 = cs_out["c_E"], cs_out["c_L"], cs_out["lam"], cs_out["n"]
+    eul, ref = cs_out["euler"], cs_out["ref"]
     theta = np.degrees(np.arctan2(n2[1], n2[0]))
-    print(f"[phase] 第二遍（全对展开）: c = {c2:.0f} mm/s = "
-          f"{c2 / 1000:.3f} m/s | 方向角 {theta:.1f}°（PCA u-v 面内）| "
-          f"时滞残差 RMS {np.sqrt(np.mean(res ** 2)) * 1000:.0f} ms")
-    c_theory_f = 9.81e3 / (2 * np.pi * f_meas)  # 线性深水色散@实测频率
-    print(f"[phase] 线性深水@实测{f_meas:.3f}Hz {c_theory_f:.0f} mm/s | 偏差 "
-          f"{abs(c2 - c_theory_f) / c_theory_f:.1%}（名义理论 {C_THEORY:.0f} "
-          f"偏差 {abs(c2 - C_THEORY) / C_THEORY:.1%}）")
+    print(f"[phase] 波长 λ = {lam:.1f} mm | 方向角 {theta:.1f}° ({n2[0]:.3f}, {n2[1]:.3f}) | "
+          f"残差 RMS {cs_out['res_rms_E_ms']:.1f} ms ({cs_out['res_phi_rad']:.3f} rad)")
+    print(f"[参考系] 沿波漂移 U = {eul['U_drift']:.1f} mm/s "
+          f"(IQR [{eul['U_iqr'][0]:.1f},{eul['U_iqr'][1]:.1f}], n={eul['n_drift']}) | "
+          f"f_L = {f_L:.4f} Hz → 欧拉 f_E = {eul['f_E']:.4f} Hz "
+          f"(Hilbert={eul['f_E_hilbert']:.4f} / Doppler={eul['f_E_doppler']:.4f})"
+          if eul["f_E_hilbert"] is not None else
+          f"[参考系] 沿波漂移 U = {eul['U_drift']:.1f} mm/s | "
+          f"f_L = {f_L:.4f} Hz → 欧拉 f_E = {eul['f_E']:.4f} Hz (Doppler)")
+    print(f"[phase] 欧拉相速 c_E = {c_E:.0f} mm/s（线性深水 {ref['c_lin']:.0f} 偏 "
+          f"{(c_E - ref['c_lin']) / ref['c_lin']:+.2%}；"
+          f"三阶 Stokes(ka={ref['ka']:.3f}) {ref['c_stokes']:.0f} 偏 "
+          f"{(c_E - ref['c_stokes']) / ref['c_stokes']:+.2%}）| 拉格朗日 c_L = {c_L:.0f} mm/s")
 
-    # 自助法（重采样轨迹对）估计 c 的不确定度
+    tau_u_E = cs_out["tau_u_E"]
+    unwrapped = list(zip(tau_u_E, pairs["DU"], pairs["DV"], pairs["W"]))
     rng = np.random.default_rng(1)
     cs = np.array([fit_cn([unwrapped[k] for k in
                            rng.integers(len(unwrapped), size=len(unwrapped))])[0]
                    for _ in range(200)])
-    print(f"[phase] bootstrap c 95% CI: [{np.percentile(cs, 2.5):.0f}, "
-          f"{np.percentile(cs, 97.5):.0f}] mm/s（中位 {np.median(cs):.0f}）")
+    print(f"[phase] 对级 bootstrap c_E 95% CI: [{np.percentile(cs, 2.5):.0f}, "
+          f"{np.percentile(cs, 97.5):.0f}] mm/s（统计下界，诚实 CI 见 eval_c_block_bootstrap.py）")
 
     # 图：片段分布 / τ-投影距离散点 / 近距对时滞与主峰频率分布
     fig, ax = plt.subplots(1, 3, figsize=(18, 5))
-    pos = np.array([f[2] for f in frags])
+    pos = np.array([d["pos_med"] for d in frags])
     ax[0].scatter(pos[:, 0] / 1000, pos[:, 1] / 1000, s=30)
     ax[0].quiver(pos[:, 0].mean() / 1000, pos[:, 1].mean() / 1000,
                  n2[0], n2[1], angles="xy", scale_units="xy", scale=0.5,
                  color="r", width=0.008)
     ax[0].set_title(f"fragments & wave dir {theta:.0f} deg")
     ax[0].set_xlabel("u (m)"); ax[0].set_ylabel("v (m)"); ax[0].set_aspect("equal")
-    proj = np.array([(p[1] * n2[0] + p[2] * n2[1]) / 1000 for p in unwrapped])
-    taus = np.array([p[0] for p in unwrapped])
-    ax[1].scatter(proj, taus, s=25, alpha=0.7)
+    proj = (pairs["DU"] * n2[0] + pairs["DV"] * n2[1]) / 1000.0
+    ax[1].scatter(proj, tau_u_E, s=12, alpha=0.4)
     xs = np.linspace(proj.min(), proj.max(), 10)
-    ax[1].plot(xs, xs * 1000 / c2, "r-", label=f"fit c={c2:.0f} mm/s")
-    ax[1].plot(xs, xs / (C_THEORY / 1000), "g--", label=f"deep-water theory {C_THEORY:.0f} mm/s")
-    ax[1].set_xlabel("projected separation (m)"); ax[1].set_ylabel("lag tau (s)")
-    ax[1].legend(); ax[1].set_title("lag vs separation along wave dir")
-    if len(near):
-        ax[2].hist([p[0] for p in near], bins=20, alpha=0.7, label="near-pair tau")
-        ax[2].axvline(np.median([p[0] for p in near]), color="r", ls="-")
-        ax[2].set_xlabel("near-pair lag tau (s)")
+    ax[1].plot(xs, xs * 1000 / c_E, "r-", label=f"fit c_E={c_E:.0f} mm/s")
+    ax[1].plot(xs, xs * 1000 / ref["c_stokes"], "g--",
+               label=f"3rd Stokes {ref['c_stokes']:.0f} mm/s")
+    ax[1].plot(xs, xs * 1000 / ref["c_lin"], "k:",
+               label=f"linear {ref['c_lin']:.0f} mm/s")
+    ax[1].set_xlabel("projected separation (m)"); ax[1].set_ylabel("Euler lag tau (s)")
+    ax[1].legend(); ax[1].set_title("lag vs window-mean separation along wave dir")
+    near_m = pairs["SEP"] < NEAR_SEP
+    if near_m.any():
+        ax[2].hist(pairs["TAU"][near_m], bins=20, alpha=0.7, label="near-pair tau_E")
+        ax[2].axvline(np.median(pairs["TAU"][near_m]), color="r", ls="-")
+        ax[2].set_xlabel("near-pair lag tau_E (s)")
         ax[2].set_ylabel("pair count")
     ax2 = ax[2].twinx()
     if len(pk_f):
-        ax2.hist(pk_f, bins=20, alpha=0.4, color="g", label="frag peak f")
-        ax2.axvline(F_WAVE, color="g", ls="--")
+        ax2.hist(pk_f, bins=20, alpha=0.4, color="g", label="frag f_L")
+        ax2.axvline(eul["f_E"], color="g", ls="--")
         ax2.set_ylabel("frag count")
-    ax[2].set_title("near-pair lags & peak-frequency dist")
+    ax[2].set_title("near-pair lags & f_L dist (dashed=f_E)")
     fig.tight_layout()
     png = os.path.join(OUT, "diag_xcorr.png")
     fig.savefig(png, dpi=140)
@@ -391,7 +545,14 @@ def diag_xcorr(series):
 
 def main():
     os.makedirs(OUT, exist_ok=True)
-    series, allpts, _ = prepare_data()
+    basis = None
+    ckpt_path = os.path.join(OUT, "pinn_real.pt")
+    if os.path.exists(ckpt_path):
+        import torch
+        ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if "pca_vt" in ck:
+            basis = (ck["plane_centroid"], ck["pca_vt"])
+    series, allpts, _ = prepare_data(basis=basis)
     diag_hovmoller(series, allpts)
     diag_xcorr(series)
 

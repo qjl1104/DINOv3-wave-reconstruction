@@ -254,23 +254,11 @@ def run_combo(p, seed):
     else:
         print(f"[{tag}/jumpcut] 已缓存且未过期，跳过", flush=True)
 
-    # [4] DINO 描述子（双侧，DINOv3 目录下跑）
-    for s in ("left", "right"):
-        if stale([desc[s]], [t2djc[s]]):
-            ok, _ = run_stage(f"{tag}/desc-{s}",
-                              [PY, "compute_desc_tracks.py", s,
-                               t2djc[s], desc[s]], DINO_DIR)
-            if not ok:
-                return fail(f"desc-{s}")
-        else:
-            print(f"[{tag}/desc-{s}] 已缓存且未过期，跳过", flush=True)
-
-    # [5] 匈牙利一对一匹配（particle_processing 目录下跑）
-    if stale([t3d], list(t2djc.values()) + list(desc.values())):
+    # [4] 匈牙利一对一匹配（--hung-only 生产口径不依赖 DINO 描述子）
+    if stale([t3d], list(t2djc.values())):
         ok, _ = run_stage(f"{tag}/match",
                           [PY, "rematch_dino_v2.py",
-                           t2djc["left"], t2djc["right"],
-                           desc["left"], desc["right"], t3d, "--hung-only"], HERE)
+                           t2djc["left"], t2djc["right"], t3d, "--hung-only"], HERE)
         if not ok:
             return fail("match")
     else:

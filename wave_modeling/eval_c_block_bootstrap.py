@@ -30,8 +30,8 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from diag_hovmoller_xcorr import F_WAVE, _phase_pair, fit_cn, peak_freq_interp  # noqa: E402
-from eval_tracks import load_series, _regrid_uniform  # noqa: E402
+from diag_hovmoller_xcorr import compute_cross_spectral, fit_cn  # noqa: E402
+from eval_tracks import load_series  # noqa: E402
 from run_real_pinn import FPS, C_THEORY, PKL, OUT  # noqa: E402
 
 MIN_SEP = 300.0    # 同 eval_tracks
@@ -45,13 +45,9 @@ SEED_SEG = 20260730
 SEED_BLK = 20260731
 
 
-def build_pairs(pkl_path):
-    """eval_tracks.evaluate 数据通路同源复制：load_series → MAD 剔除 →
-    逐片段 debias → 带通片段 → 实测主峰频率 → 相位对（保留片段索引）。
-    返回 (frags, pairs)，pairs 为 dict 的等长数组：I, J, TAU, DU, DV, W, SEP。"""
+def build_pairs_full(pkl_path):
+    """统一复用 compute_cross_spectral（窗口内平均位置 + 欧拉参考系）。"""
     series = load_series(pkl_path)
-
-    # ---- 同源复制 eval_tracks.evaluate: MAD 离群剔除 + 逐片段 debias ----
     allpts = np.vstack(series)
     eta = allpts[:, 2]
     mad = 1.4826 * np.median(np.abs(eta - np.median(eta)))
@@ -62,62 +58,15 @@ def build_pairs(pkl_path):
         raise RuntimeError("MAD 剔除后无剩余片段")
     for s in series:
         s[:, 2] -= np.median(s[:, 2])
+    return compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP)
 
-    # ---- 同源复制 eval_tracks.evaluate: 带通片段构建（[0.5,1.2]Hz）----
-    frags = []
-    for s in series:
-        if len(s) < 30:
-            continue
-        fr = np.round(s[:, 3] * FPS).astype(int)
-        order = np.argsort(fr)
-        fr, et = fr[order], s[order, 2]
-        _, uniq = np.unique(fr, return_index=True)
-        fr, et = _regrid_uniform(fr[uniq], et[uniq])
-        if len(fr) >= 64:
-            E = np.fft.rfft(et - et.mean())
-            fq = np.fft.rfftfreq(len(et), 1 / FPS)
-            E[(fq < 0.5) | (fq > 1.2)] = 0.0
-            et = np.fft.irfft(E, len(et))
-        frags.append((fr, et, (np.median(s[:, 0]), np.median(s[:, 1]))))
 
-    # ---- 同源复制 eval_tracks.evaluate: 实测主峰中位（带通后、零填充 8192
-    # + 抛物线插值去栅格量化偏差）----
-    pk_bp = []
-    for fr, et, _ in frags:
-        if len(fr) < 100:
-            continue
-        e = et - et.mean()
-        sp = np.abs(np.fft.rfft(e * np.hanning(len(e)), 8192))
-        fq = np.fft.rfftfreq(8192, 1 / FPS)
-        band = np.flatnonzero((fq >= 0.5) & (fq <= 1.2))
-        k = band[np.argmax(sp[band])]
-        pk_bp.append(peak_freq_interp(sp, fq, k))
-    f_meas = float(np.median(pk_bp)) if pk_bp else F_WAVE
-
-    # ---- 同源复制 eval_tracks.evaluate: 相位对枚举（多记片段索引 I,J）----
-    I, J, TAU, DU, DV, W, SEP = [], [], [], [], [], [], []
-    for i in range(len(frags)):
-        for j in range(i + 1, len(frags)):
-            fr_i, et_i, pi = frags[i]
-            fr_j, et_j, pj = frags[j]
-            du, dv = pj[0] - pi[0], pj[1] - pi[1]
-            if np.hypot(du, dv) < MIN_SEP:
-                continue
-            out = _phase_pair(fr_i, et_i, fr_j, et_j, f0=f_meas)
-            if out is None:
-                continue
-            tau, amp_min, n_win = out
-            I.append(i)
-            J.append(j)
-            TAU.append(tau)
-            DU.append(du)
-            DV.append(dv)
-            W.append(amp_min * np.sqrt(n_win))
-            SEP.append(np.hypot(du, dv))
-    pairs = dict(I=np.array(I), J=np.array(J), TAU=np.array(TAU),
-                 DU=np.array(DU), DV=np.array(DV), W=np.array(W),
-                 SEP=np.array(SEP))
-    return frags, pairs, f_meas
+def build_pairs(pkl_path):
+    """兼容旧接口：返回 (frags_compat, pairs, f_E)。"""
+    cs_out = build_pairs_full(pkl_path)
+    frags_c = [(d["fr"], d["et"], d["pos_med"]) for d in cs_out["frags"]]
+    f_ref = cs_out["euler"]["f_E"] if cs_out["ok"] else cs_out["f_L"]
+    return frags_c, cs_out["pairs"], f_ref
 
 
 def two_pass_unwrap(pairs, f_meas):
@@ -200,11 +149,18 @@ def _ci(cs):
 def main():
     pkl = sys.argv[1] if len(sys.argv) > 1 else PKL
     print(f"[输入] {pkl}")
-    frags, pairs, f_meas = build_pairs(pkl)
+    cs_out = build_pairs_full(pkl)
+    frags = cs_out["frags"]
+    pairs = cs_out["pairs"]
+    if not cs_out["ok"]:
+        raise RuntimeError(f"有效片段对不足（{len(pairs['I'])} 个），无法做 bootstrap")
+    f_L = cs_out["f_L"]
+    eul, ref = cs_out["euler"], cs_out["ref"]
+    f_E = eul["f_E"]
     n_seg = len(frags)
     P = len(pairs["I"])
     print(f"[数据] 片段 {n_seg} 条（≥30 帧）| 有效片段对 {P} 个"
-          f"（{f_meas:.3f}Hz 幅值≥4mm, 间距≥{MIN_SEP:.0f}mm）")
+          f"（窗口内位置，f_L={f_L:.4f}Hz → 欧拉 f_E={f_E:.4f}Hz, 漂移 U={eul['U_drift']:.1f} mm/s）")
 
     # ---- 诊断 1：每片段参与多少个对（对间相关的直接证据）----
     deg = np.bincount(np.r_[pairs["I"], pairs["J"]], minlength=n_seg)
@@ -213,28 +169,32 @@ def main():
           f"参与≥50 个对的片段 {(deg >= 50).sum()}/{n_seg}")
 
     # ---- 诊断 2：片段的时间聚簇（决定是否值得做时间块变体）----
-    f_med = np.array([np.median(fr) for fr, _, _ in frags])
+    f_med = np.array([np.median(d["fr"]) for d in frags])
     f_lo, f_hi = int(f_med.min()), int(f_med.max())
     print(f"[时间] 片段中位帧范围 [{f_lo}, {f_hi}]（跨度 "
-          f"{(f_hi - f_lo) / FPS:.1f}s ≈ {(f_hi - f_lo) / (FPS / f_meas):.0f} 周期）")
+          f"{(f_hi - f_lo) / FPS:.1f}s ≈ {(f_hi - f_lo) / (FPS / f_E):.0f} 周期）")
     edges = np.linspace(f_lo, f_hi + 1, 21)
     cnt_t, _ = np.histogram(f_med, bins=edges)
     for k in range(20):
         bar = "#" * int(60 * cnt_t[k] / max(cnt_t.max(), 1))
         print(f"       {edges[k]:7.0f}-{edges[k + 1]:7.0f} | {cnt_t[k]:4d} {bar}")
 
-    # ---- 点估计（应复现基线 c≈2008）----
-    c2, n2, res_ms, tau_u = two_pass_unwrap(pairs, f_meas)
-    print(f"[拟合] 两遍去模糊 c = {c2:.0f} mm/s（深水理论 {C_THEORY:.0f}，"
-          f"偏差 {abs(c2 - C_THEORY) / C_THEORY:.1%}）| 方向 "
-          f"({n2[0]:.2f},{n2[1]:.2f}) | 时滞残差 RMS {res_ms:.0f} ms")
+    # ---- 点估计（欧拉相速 c_E = λ·f_E）----
+    c2 = cs_out["c_E"]
+    n2 = cs_out["n"]
+    res_ms = cs_out["res_rms_E_ms"]
+    tau_u = cs_out["tau_u_E"]
+    print(f"[拟合] 欧拉相速 c_E = {c2:.0f} mm/s（λ={cs_out['lam']:.0f}mm；"
+          f"三阶Stokes {ref['c_stokes']:.0f} 偏 {(c2 - ref['c_stokes']) / ref['c_stokes']:+.2%}，"
+          f"线性深水 {ref['c_lin']:.0f} 偏 {(c2 - ref['c_lin']) / ref['c_lin']:+.2%}；"
+          f"拉格朗日 c_L={cs_out['c_L']:.0f}）| 方向 "
+          f"({n2[0]:.3f},{n2[1]:.3f}) | 时滞残差 RMS {res_ms:.1f} ms")
 
-    # ---- 三种 bootstrap ----
+    # ---- 三种 bootstrap（统计不确定度；f_E/解缠绕固定，系统项另计）----
     cs_pair = bootstrap_pair(tau_u, pairs, N_BOOT_PAIR, SEED_PAIR)
     cs_seg = bootstrap_segment(tau_u, pairs, n_seg, N_BOOT_SEG, SEED_SEG)
 
-    # 时间块：按片段中位帧分块，块长 = round(2 个波动周期)
-    period_fr = FPS / f_meas
+    period_fr = FPS / f_E
     rows = []
     cs_blk_main = None
     for mult_T in (1, 2, 4):
@@ -252,7 +212,7 @@ def main():
     lo_s, hi_s = _ci(cs_seg)
 
     # ---- 对比表 ----
-    print("\n========== c 的 95% CI 对比 ==========")
+    print("\n========== 欧拉相速 c_E 的 95% 统计 CI 对比 ==========")
     print(f"{'方法':<34s} | {'次数':>4s} | {'中位':>5s} | "
           f"{'CI 下':>5s} | {'CI 上':>5s} | {'宽度':>4s}")
     print("-" * 74)
@@ -270,11 +230,10 @@ def main():
     print(f"[设计效应] 片段级/对级 CI 宽度比 "
           f"{(hi_s - lo_s) / max(hi_p - lo_p, 1e-9):.1f}× "
           f"⇒ 对级把有效样本量高估约 {deff:.0f} 倍")
-    print(f"[结论] c 的诚实不确定度 ≈ ±{(hi_s - lo_s) / 4:.0f} mm/s"
-          f"（片段级 95% CI 半宽 {(hi_s - lo_s) / 2:.0f}，"
-          f"±1σ≈{(hi_s - lo_s) / 4:.0f}）")
+    print(f"[结论] c_E 统计不确定度 ≈ ±{(hi_s - lo_s) / 4:.0f} mm/s"
+          f"（片段级 95% CI [{lo_s:.0f}, {hi_s:.0f}]，半宽 {(hi_s - lo_s) / 2:.0f}；系统误差另计）")
 
-    # ---- 图（新文件名，不覆盖 real_run/ 现有文件）----
+    # ---- 图 ----
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -282,19 +241,21 @@ def main():
     bins = np.linspace(min(cs_pair.min(), cs_seg.min()) - 5,
                        max(cs_pair.max(), cs_seg.max()) + 5, 60)
     ax.hist(cs_pair, bins=bins, alpha=0.6, density=True,
-            label=f"pair-level (orig) CI [{lo_p:.0f},{hi_p:.0f}]")
+            label=f"pair-level CI [{lo_p:.0f},{hi_p:.0f}]")
     ax.hist(cs_seg, bins=bins, alpha=0.6, density=True,
             label=f"segment cluster CI [{lo_s:.0f},{hi_s:.0f}]")
     if cs_blk_main is not None:
         lo_b, hi_b = _ci(cs_blk_main)
         ax.hist(cs_blk_main, bins=bins, alpha=0.45, density=True,
                 label=f"time-block (2T) CI [{lo_b:.0f},{hi_b:.0f}]")
-    ax.axvline(c2, color="k", lw=1.5, label=f"point estimate {c2:.0f}")
-    ax.axvline(C_THEORY, color="g", ls="--", lw=1.2,
-               label=f"deep-water theory {C_THEORY:.0f}")
-    ax.set_xlabel("c (mm/s)")
+    ax.axvline(c2, color="k", lw=1.5, label=f"Euler c_E={c2:.0f}")
+    ax.axvline(ref["c_stokes"], color="g", ls="--", lw=1.2,
+               label=f"3rd Stokes {ref['c_stokes']:.0f}")
+    ax.axvline(ref["c_lin"], color="b", ls=":", lw=1.2,
+               label=f"linear {ref['c_lin']:.0f}")
+    ax.set_xlabel("Euler phase speed c_E (mm/s)")
     ax.set_ylabel("density")
-    ax.set_title("bootstrap distributions of cross-spectral wave speed c")
+    ax.set_title("bootstrap distributions of Euler cross-spectral c_E")
     ax.legend()
     fig.tight_layout()
     png = os.path.join(OUT, "eval_c_block_bootstrap.png")

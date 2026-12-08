@@ -37,12 +37,13 @@ for _n in ["Track", "UltraTrack", "WaveParticleTrack", "StrictTrack",
 __main__.RobustKalmanFilter = type(
     "RobustKalmanFilter", (rr.SimpleKalmanFilter,), {})
 
-STEP_ABS = 12.0        # 单帧步长硬上限 px（波轨道 ~2px/帧，留足余量）
-STEP_PER_FRAME = 4.0   # 断档跨帧时按间隔放宽的每帧上限 px/帧
+STEP_ABS = 5.0         # 单帧步长硬上限 px（深水轨道上限 ~2.2px/帧 + 噪声，~2.3× 余量）
+STEP_PER_FRAME = 2.5   # 断档跨帧按间隔放宽的每帧上限 px/帧（与跟踪器 V_MAX_PX 对齐）
+STEP_GAP_PAD = 2.0     # 跨断档允许的额外噪声缓冲 px（gap=2 → 7px，gap=5 → 14.5px）
 MIN_SEG = 20           # 切后段长下限（与 rematch 的 MIN_OVERLAP 对齐）
 
 
-def clean_side(side, src=None, dst=None):
+def clean_side(side, src=None, dst=None, step_abs=STEP_ABS, step_per_frame=STEP_PER_FRAME):
     if src is None:
         src = os.path.join(ROOT, f"data/trajectories/trajectories_2d_{side}_optimized.pkl")
     if dst is None:
@@ -59,7 +60,7 @@ def clean_side(side, src=None, dst=None):
             a, b = fr[k - 1], fr[k]
             d = np.hypot(t.points[b][0] - t.points[a][0],
                          t.points[b][1] - t.points[a][1])
-            if d > max(STEP_ABS, STEP_PER_FRAME * (b - a)):
+            if d > max(step_abs, step_per_frame * (b - a) + STEP_GAP_PAD):
                 segs.append(fr[start:k])
                 start = k
                 n_cut += 1
@@ -74,7 +75,7 @@ def clean_side(side, src=None, dst=None):
 
     with open(dst, "wb") as f:
         pickle.dump(out, f)
-    lens = np.array([len(t.points) for t in out])
+    lens = np.array([len(t.points) for t in out]) if out else np.array([0])
     print(f"[{side}] {len(tracks)} 条 → 跳切 {n_cut} 刀 → {len(out)} 段"
           f"（丢弃 <{MIN_SEG} 帧碎段 {n_drop} 个）")
     print(f"      段长：中位 {np.median(lens):.0f} | p90 "
@@ -85,19 +86,30 @@ def clean_side(side, src=None, dst=None):
 def main():
     # 用法 A（原样）: clean_tracks_jumpcut.py [left|right|both]
     # 用法 B（自定义路径）: clean_tracks_jumpcut.py --src SRC_L SRC_R --dst DST_L DST_R
-    if "--src" in sys.argv:
-        i = sys.argv.index("--src")
-        srcs = sys.argv[i + 1:i + 3]
-        j = sys.argv.index("--dst")
-        dsts = sys.argv[j + 1:j + 3]
+    # 可选参数：--step-abs V  --step-per-frame V
+    argv = list(sys.argv[1:])
+    step_abs, step_pf = STEP_ABS, STEP_PER_FRAME
+    if "--step-abs" in argv:
+        k = argv.index("--step-abs")
+        step_abs = float(argv[k + 1])
+        del argv[k:k + 2]
+    if "--step-per-frame" in argv:
+        k = argv.index("--step-per-frame")
+        step_pf = float(argv[k + 1])
+        del argv[k:k + 2]
+    if "--src" in argv:
+        i = argv.index("--src")
+        srcs = argv[i + 1:i + 3]
+        j = argv.index("--dst")
+        dsts = argv[j + 1:j + 3]
         for side, src, dst in zip(["left", "right"], srcs, dsts):
-            clean_side(side, src, dst)
+            clean_side(side, src, dst, step_abs=step_abs, step_per_frame=step_pf)
         return
-    sides = sys.argv[1:] if len(sys.argv) > 1 else ["left", "right"]
+    sides = argv if argv else ["left", "right"]
     if sides == ["both"]:
         sides = ["left", "right"]
     for side in sides:
-        clean_side(side)
+        clean_side(side, step_abs=step_abs, step_per_frame=step_pf)
 
 
 if __name__ == "__main__":

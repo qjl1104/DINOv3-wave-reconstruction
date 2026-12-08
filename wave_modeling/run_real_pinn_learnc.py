@@ -36,12 +36,11 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import run_real_pinn as rrp                          # noqa: E402 只读复用
+from diag_hovmoller_xcorr import compute_cross_spectral, stokes_deep_water  # noqa: E402
 from pinn_v2 import PINNWaveV2, sample_collocation   # noqa: E402
 
 DEVICE = rrp.DEVICE
 OUT = rrp.OUT
-C_XSPEC = 1992.0                       # 互谱相位法（生产口径）
-C_DISP = 9810.0 / (2 * np.pi * 0.7833)  # 线性深水色散 @ 实测主频，mm/s
 
 
 def train_record(model, xyt, eta, bounds, epochs, lr=1e-3, lr_c=None,
@@ -105,10 +104,13 @@ def main():
 
     t0 = time.time()
     d = rrp.prepare_data_split(rrp.PKL, seed=0)
-    md = rrp.measure_direction(d["series_tr"])          # 只用 train 片段
-    if md is None:
+    cs_tr = compute_cross_spectral(d["series_tr"])          # 只用 train 片段
+    if not cs_tr["ok"]:
         raise SystemExit("train 片段互谱对不足，无法测向")
-    _, n_dir = md
+    c_xspec = cs_tr["c_E"]
+    c_stokes = cs_tr["ref"]["c_stokes"]
+    c_lin = cs_tr["ref"]["c_lin"]
+    n_dir = cs_tr["n"]
     R = np.array([[n_dir[0], n_dir[1]], [-n_dir[1], n_dir[0]]])
     pts_tr, pts_te = d["dedup_tr"].copy(), d["dedup_te"].copy()
     pts_tr[:, :2] = pts_tr[:, :2] @ R.T
@@ -118,9 +120,10 @@ def main():
     eta = torch.tensor(pts_tr[:, 2:3], dtype=torch.float32)
     xyt_te = torch.tensor(pts_te[:, [0, 1, 3]], dtype=torch.float32)
     eta_te = torch.tensor(pts_te[:, 2:3], dtype=torch.float32)
-    print(f"[参考] 互谱 c={C_XSPEC:.0f}，深水色散@0.7833Hz c={C_DISP:.0f} mm/s")
+    print(f"[参考] 互谱欧拉 c_E={c_xspec:.1f}, 三阶Stokes={c_stokes:.1f}, "
+          f"线性深水={c_lin:.1f} mm/s (f_E={cs_tr['euler']['f_E']:.4f}Hz)")
 
-    runs = [] if args.no_control else [("fixed", C_XSPEC, False)]
+    runs = [] if args.no_control else [("fixed", c_xspec, False)]
     runs += [("learn", c0, True) for c0 in args.inits]
     results = []
     for kind, c0, learn in runs:
@@ -144,11 +147,11 @@ def main():
 
     print("\n" + "=" * 78)
     print(f"[汇总] epochs={args.epochs}, lr_c={args.lr_c or 1e-3}, seed={args.seed}"
-          f" | 参考: 互谱 {C_XSPEC:.0f} / 色散 {C_DISP:.0f} mm/s")
-    print(f"{'组别':<8}{'c_init':>8}{'c_final':>10}{'vs互谱':>9}"
+          f" | 参考: 欧拉互谱 {c_xspec:.0f} / 3阶Stokes {c_stokes:.0f} / 线性 {c_lin:.0f} mm/s")
+    print(f"{'组别':<8}{'c_init':>8}{'c_final':>10}{'vsStokes':>9}"
           f"{'末段漂移':>10}{'R²':>9}{'RMSE':>8}")
     for r in results:
-        dev = (r["c_final"] / C_XSPEC - 1) * 100
+        dev = (r["c_final"] / c_stokes - 1) * 100
         print(f"{r['kind']:<8}{r['c_init']:>8.0f}{r['c_final']:>10.1f}"
               f"{dev:>8.2f}%{r['tail_drift']:>10.1f}{r['r2']:>9.4f}"
               f"{r['rmse']:>8.2f}")
@@ -157,7 +160,7 @@ def main():
     js = os.path.join(OUT, f"pinn_learnc{tag}.json")
     with open(js, "w", encoding="utf-8") as f:
         json.dump({"args": vars(args), "direction": list(map(float, n_dir)),
-                   "c_xspec": C_XSPEC, "c_disp": C_DISP,
+                   "c_xspec_euler": c_xspec, "c_stokes": c_stokes, "c_lin": c_lin,
                    "results": results}, f, ensure_ascii=False, indent=1)
 
     import matplotlib
@@ -169,10 +172,10 @@ def main():
         ls = "--" if r["kind"] == "fixed" else "-"
         ax.plot(h[:, 0], h[:, 1], ls,
                 label=f"{r['kind']} init {r['c_init']:.0f} → {r['c_final']:.0f}")
-    ax.axhline(C_XSPEC, color="k", lw=0.8, label="cross-spectrum 1992")
-    ax.axhspan(1982, 2002, color="k", alpha=0.1, label="segment-level 95% CI")
+    ax.axhline(c_stokes, color="g", lw=0.9, ls="--", label=f"3rd Stokes {c_stokes:.0f}")
+    ax.axhline(c_xspec, color="k", lw=0.8, label=f"Euler xspec {c_xspec:.0f}")
     ax.set_xlabel("epoch"); ax.set_ylabel("c (mm/s)")
-    ax.set_title("PINN learnable c: multi-init inversion (v3 data)")
+    ax.set_title("PINN learnable c: multi-init inversion (fixed v3 data)")
     ax.legend(fontsize=8)
     fig.tight_layout()
     png = os.path.join(OUT, f"pinn_learnc{tag}.png")

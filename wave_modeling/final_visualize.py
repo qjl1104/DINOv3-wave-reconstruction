@@ -18,8 +18,9 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from diag_hovmoller_xcorr import peak_freq_interp, stokes_deep_water  # noqa: E402
 from pinn_v2 import PINNWaveV2  # noqa: E402
-from run_real_pinn import C_THEORY, FPS, OUT, prepare_data  # noqa: E402
+from run_real_pinn import C_THEORY, FPS, OUT, PKL, prepare_data  # noqa: E402
 
 F_WAVE_PAPER = 0.79   # 论文规则波频率 Hz
 
@@ -53,11 +54,12 @@ def main():
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    traj_pkl = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
-        os.path.dirname(OUT), "..", "data/trajectories/trajectories_3d_v2_dino.pkl")
+    traj_pkl = sys.argv[1] if len(sys.argv) > 1 else PKL
     model, ck = load_model()
     rot = ck.get("rot", np.eye(2))
-    series, allpts, _ = prepare_data(traj_pkl)
+    # 优先复用训练侧 checkpoint 的 PCA 基底 (c0, vt)，消除全量 PCA 面内 ~4° 旋转错位
+    basis = (ck["plane_centroid"], ck["pca_vt"]) if "pca_vt" in ck else None
+    series, allpts, _ = prepare_data(traj_pkl, basis=basis)
     allpts = allpts.copy()
     allpts[:, :2] = allpts[:, :2] @ rot.T   # 与训练一致的传播坐标系
     b = ck["bounds"]
@@ -86,34 +88,40 @@ def main():
     dist, _ = tree.query(np.c_[gx.ravel(), gz.ravel()])
     cov = (dist.reshape(gx.shape) < 400.0)
 
-    # ---- 从波成分场提取波浪参数 ----
+    # ---- 从波成分场提取欧拉波浪参数（零填充 8192 + 抛物线插值精测主频，
+    # 再用最小二乘二阶正弦拟合提取一/二阶振幅，消除 Hann 窗 scalloping 偏低）----
     cx, cy = len(xi) // 2, len(zeta) // 2
     sig = eta_w[cx, cy]
     w_ts = np.hanning(len(sig))
     sp = np.abs(np.fft.rfft(sig * w_ts))
     fq = np.fft.rfftfreq(len(sig), dt)
-    k_dom = np.argmax(sp[1:]) + 1
-    f_dom = fq[k_dom]
-    amp_ts = 2 * sp[k_dom] / w_ts.sum()  # 窗增益修正：幅值 = 2|X|/Σw（Hann 即 4|X|/N）
+    sp_z = np.abs(np.fft.rfft((sig - sig.mean()) * w_ts, 8192))
+    fq_z = np.fft.rfftfreq(8192, dt)
+    band = np.flatnonzero((fq_z >= 0.6) & (fq_z <= 1.0))
+    k_z = int(band[np.argmax(sp_z[band])])
+    f_dom = peak_freq_interp(sp_z, fq_z, k_z)
+    # 最小二乘正弦拟合（在原始场中心点同步测 A1, A2，带通场测一阶振幅）
+    ph = 2.0 * np.pi * f_dom * ts
+    A_ls = np.c_[np.cos(ph), np.sin(ph), np.ones_like(ts)]
+    c_w = np.linalg.lstsq(A_ls, sig, rcond=None)[0]
+    amp_ts = float(np.hypot(c_w[0], c_w[1]))
     mid = len(ts) // 2
-    # 波长用 λ = c/f 换算，不再读空间 FFT：ξ 向孔径 < 1λ，
-    # 空间谱首峰（1/(N·dx)）只是孔径窗伪影，曾误当波长 headline。
-    # c 取 checkpoint 中 PINN 固定的 c（互谱实测值，见 run_real_pinn.py），
-    # f 取本场实测主频。
-    lam_cf = model.c.item() / f_dom
+    c_mod = model.c.item()
+    lam_cf = c_mod / f_dom
+    ref = stokes_deep_water(f_dom, amp_ts)
     sigx = eta_w[:, cy, mid] - eta_w[:, cy, mid].mean()
     spx = np.abs(np.fft.rfft(sigx * np.hanning(len(sigx))))
     kx = np.fft.rfftfreq(len(sigx), xi[1] - xi[0])
     lam_fft = 1.0 / kx[np.argmax(spx[1:]) + 1]
     xi_span = b["x"][1] - b["x"][0]
-    print(f"[参数] 波成分场：主频 {f_dom:.3f} Hz（理论 {F_WAVE_PAPER}）| "
-          f"中心点振幅 {amp_ts:.1f} mm（理论 40）| "
-          f"波长 λ=c/f = {lam_cf:.0f} mm（c={model.c.item():.0f} mm/s 互谱实测 × "
-          f"实测主频；深水理论 2502 已被数据排除）| "
-          f"原始场 rms {eta_g.std():.1f} mm（含慢变/边缘伪结构）| "
+    print(f"[参数] 欧拉波成分场：主频 f_E = {f_dom:.4f} Hz（浪高仪 0.7899 / 名义 {F_WAVE_PAPER}）| "
+          f"中心点振幅(最小二乘) {amp_ts:.1f} mm（理论 40）| "
+          f"波长 λ=c/f_E = {lam_cf:.0f} mm（PINN c={c_mod:.0f} mm/s；"
+          f"三阶Stokes {ref['lam_stokes']:.0f}mm, 线性深水 {ref['lam_lin']:.0f}mm）| "
+          f"原始场 rms {eta_g.std():.1f} mm（含边缘慢变）| "
           f"波成分 rms {eta_w[cov].std():.1f} mm（覆盖区内）")
     print(f"[参数] 空间 FFT 主峰对应 {lam_fft:.0f} mm —— 仅定性参考：ξ 孔径 "
-          f"{xi_span:.0f} mm < 1λ，空间谱无法分辨波长（首峰 = 孔径窗伪影）")
+          f"{xi_span:.0f} mm ≈ {xi_span / lam_cf:.2f}λ，空间谱频率分辨率受限")
 
     # ---- 图 ----
     fig, ax = plt.subplots(2, 3, figsize=(19, 9))

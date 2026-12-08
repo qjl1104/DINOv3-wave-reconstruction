@@ -18,7 +18,9 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from diag_hovmoller_xcorr import F_WAVE, _phase_pair, fit_cn, peak_freq_interp  # noqa: E402
+from diag_hovmoller_xcorr import (  # noqa: E402
+    F_WAVE, compute_cross_spectral, fit_cn, peak_freq_interp,
+)
 from run_real_pinn import FPS, C_THEORY  # noqa: E402
 
 MIN_SEP = 300.0
@@ -70,16 +72,35 @@ def evaluate(pkl_path, label):
         print(f"\n=== {label} ===\n[质] MAD 剔除后无剩余片段，跳过评估")
         return
     # 逐片段 debias（每片段减自身中位数：一个常数，不跨片段共享信息）
+    offsets = np.array([np.median(s[:, 2]) for s in series])
     for s in series:
         s[:, 2] -= np.median(s[:, 2])
     allpts = np.vstack(series)
+    # 3D 连续帧非物理跳变诊断（深水轨道上限 ωA ≈ 3.9 mm/帧，>15 mm/帧为异常跳变）
+    n_step1, n_jump15, n_seg_jump = 0, 0, 0
+    for s in series:
+        fr = np.round(s[:, 3] * FPS).astype(int)
+        o = np.argsort(fr)
+        s_o = s[o]
+        df = np.diff(fr[o])
+        m1 = df == 1
+        if m1.any():
+            d3 = np.linalg.norm(np.diff(s_o[:, :3], axis=0)[m1], axis=1)
+            n_step1 += len(d3)
+            nj = int((d3 > 15.0).sum())
+            n_jump15 += nj
+            if nj > 0:
+                n_seg_jump += 1
     print(f"\n=== {label} ===")
     print(f"[量] 片段 {len(series)} 条（≥30 帧）| 总点 {len(allpts)} | "
           f"片段长 中位 {np.median(lens):.0f} p90 {np.percentile(lens, 90):.0f} "
           f"max {lens.max()}")
-    print(f"[质] 去偏后 η std = {allpts[:, 2].std():.2f} mm（波幅 ~40mm 为锚）")
+    print(f"[质] 去偏后 η std = {allpts[:, 2].std():.2f} mm（正弦理论 A/√2≈28.3）| "
+          f"轨迹间偏移 std = {offsets.std():.1f} mm | "
+          f"单帧>15mm 跳变 {n_jump15}/{n_step1} ({n_jump15 / max(n_step1, 1):.2%}, "
+          f"含跳变段 {n_seg_jump}/{len(series)})")
 
-    # FFT 主峰（先把缺帧片段插回均匀帧时间基，否则 0.79Hz 锚点本身失真）
+    # FFT 主峰（均匀重网格 + 零填充 8192 + 抛物线插值，消除短段粗 bin 量化盲区）
     pk_f = []
     for s in series:
         fr = np.round(s[:, 3] * FPS).astype(int)
@@ -90,84 +111,41 @@ def evaluate(pkl_path, label):
         if len(fr) < 100:
             continue
         e = et - et.mean()
-        sp = np.abs(np.fft.rfft(e * np.hanning(len(e))))
-        fq = np.fft.rfftfreq(len(e), 1 / FPS)
-        pk_f.append(fq[np.argmax(sp[1:]) + 1])
+        sp = np.abs(np.fft.rfft(e * np.hanning(len(e)), 8192))
+        fq = np.fft.rfftfreq(8192, 1 / FPS)
+        k = int(np.argmax(sp[1:]) + 1)
+        pk_f.append(peak_freq_interp(sp, fq, k))
     pk_f = np.array(pk_f)
     if len(pk_f):
         frac = np.mean(np.abs(pk_f - F_WAVE) < 0.1)
         print(f"[频] ≥100帧片段 {len(pk_f)} 条 | 主峰 0.79±0.1Hz 比例 {frac:.0%} | "
-              f"频率中位 {np.median(pk_f):.3f} Hz")
-    # 相位测速（带通 [0.5,1.2]Hz，与 diag_hovmoller_xcorr._frag_series 同款）
-    frags = []
-    for s in series:
-        if len(s) < 30:
-            continue
-        fr = np.round(s[:, 3] * FPS).astype(int)
-        order = np.argsort(fr)
-        fr, et = fr[order], s[order, 2]
-        _, uniq = np.unique(fr, return_index=True)
-        fr, et = _regrid_uniform(fr[uniq], et[uniq])
-        if len(fr) >= 64:
-            E = np.fft.rfft(et - et.mean())
-            fq = np.fft.rfftfreq(len(et), 1 / FPS)
-            E[(fq < 0.5) | (fq > 1.2)] = 0.0
-            et = np.fft.irfft(E, len(et))
-        frags.append((fr, et, (np.median(s[:, 0]), np.median(s[:, 1]))))
+              f"拉格朗日 f_L 中位 {np.median(pk_f):.4f} Hz")
 
-    # τ 换算用实测主峰中位：必须在【带通后】的片段上测（原始谱常被低频
-    # 漂移主导，上方 [频] 指标即此现象），且零填充到 8192 精细定位峰频
-    # （短片段未零填充的 df 达 0.5Hz，测到的只是粗bin中心），峰频再做
-    # 抛物线插值（8192 栅格 argmax 有 ~0.3% 量化偏差）；长片段不足时退回
-    # 论文值 F_WAVE
-    pk_bp = []
-    for fr, et, _ in frags:
-        if len(fr) < 100:
-            continue
-        e = et - et.mean()
-        sp = np.abs(np.fft.rfft(e * np.hanning(len(e)), 8192))
-        fq = np.fft.rfftfreq(8192, 1 / FPS)
-        band = np.flatnonzero((fq >= 0.5) & (fq <= 1.2))
-        k = band[np.argmax(sp[band])]
-        pk_bp.append(peak_freq_interp(sp, fq, k))
-    f_meas = float(np.median(pk_bp)) if pk_bp else F_WAVE
-    raw = []
-    for i in range(len(frags)):
-        for j in range(i + 1, len(frags)):
-            fr_i, et_i, pi = frags[i]
-            fr_j, et_j, pj = frags[j]
-            du, dv = pj[0] - pi[0], pj[1] - pi[1]
-            if np.hypot(du, dv) < MIN_SEP:
-                continue
-            out = _phase_pair(fr_i, et_i, fr_j, et_j, f0=f_meas)
-            if out is None:
-                continue
-            tau, amp_min, n_win = out
-            raw.append((tau, du, dv, amp_min * np.sqrt(n_win),
-                        np.hypot(du, dv), amp_min))
-    print(f"[相] 有效片段对 {len(raw)} 个（{f_meas:.3f}Hz 幅值≥4mm）")
-    if len(raw) >= 6:
-        # 两遍去模糊拟合（同源复制：diag_hovmoller_xcorr.diag_xcorr、
-        # run_real_pinn.measure_direction，带通均 [0.5,1.2]Hz；
-        # final_visualize 波成分提取用 [0.6,1.0]）
-        near = [p for p in raw if p[4] < NEAR_SEP]
-        c1, n1, _ = fit_cn(near if len(near) >= 3 else raw)
-        unwrapped = []
-        for tau, du, dv, w, sep, r in raw:
-            pred = (du * n1[0] + dv * n1[1]) / c1
-            cands = [tau + k * (1.0 / f_meas) for k in range(-3, 4)]  # 候选周期用实测频率（口径修正，见 real_run/diag_c_bias_budget_results.txt §4）
-            unwrapped.append((min(cands, key=lambda x: abs(x - pred)), du, dv, w))
-        c2, n2, res = fit_cn(unwrapped)
+    # 相位测速（重叠窗口内平均位置 + 欧拉/拉格朗日参考系分离）
+    cs_out = compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP)
+    pairs = cs_out["pairs"]
+    f_L = cs_out["f_L"]
+    print(f"[相] 有效片段对 {len(pairs['I'])} 个（窗口内位置，f_L={f_L:.4f}Hz 幅值≥4mm）")
+    if cs_out["ok"]:
+        c_E, c_L, lam, n2 = cs_out["c_E"], cs_out["c_L"], cs_out["lam"], cs_out["n"]
+        eul, ref = cs_out["euler"], cs_out["ref"]
+        tau_u_E = cs_out["tau_u_E"]
+        unwrapped = list(zip(tau_u_E, pairs["DU"], pairs["DV"], pairs["W"]))
         rng = np.random.default_rng(1)
         cs = np.array([fit_cn([unwrapped[k] for k in
                                rng.integers(len(unwrapped), size=len(unwrapped))])[0]
                        for _ in range(200)])
-        c_theory_f = 9.81e3 / (2 * np.pi * f_meas)  # 线性深水色散@实测频率 mm/s
-        print(f"[相] c = {c2:.0f} mm/s（线性深水@实测{f_meas:.3f}Hz "
-              f"{c_theory_f:.0f}，偏差 {abs(c2 - c_theory_f) / c_theory_f:.1%}；"
-              f"名义理论 {C_THEORY:.0f} 偏差 {abs(c2 - C_THEORY) / C_THEORY:.1%}）"
-              f"| 残差 RMS {np.sqrt(np.mean(res ** 2)) * 1000:.0f} ms | 95% CI "
+        print(f"[相] c = {c_E:.0f} mm/s（欧拉 c_E=λ·f_E；三阶Stokes {ref['c_stokes']:.0f} "
+              f"偏 {(c_E - ref['c_stokes']) / ref['c_stokes']:+.1%}，"
+              f"线性深水 {ref['c_lin']:.0f} 偏 {(c_E - ref['c_lin']) / ref['c_lin']:+.1%}）"
+              f"| λ = {lam:.0f} mm（Stokes {ref['lam_stokes']:.0f}）"
+              f"| 残差 RMS {cs_out['res_rms_E_ms']:.1f} ms | 对级 95% CI "
               f"[{np.percentile(cs, 2.5):.0f}, {np.percentile(cs, 97.5):.0f}]")
+        fh_s = f"{eul['f_E_hilbert']:.4f}" if eul["f_E_hilbert"] is not None else "N/A"
+        print(f"[系] 欧拉 f_E = {eul['f_E']:.4f} Hz（Hilbert={fh_s}, Doppler={eul['f_E_doppler']:.4f}；"
+              f"浪高仪 0.7899）| 漂移 U = {eul['U_drift']:.1f} mm/s | "
+              f"拉格朗日 f_L = {f_L:.4f} Hz, c_L = {c_L:.0f} mm/s | "
+              f"方向 ({n2[0]:.3f}, {n2[1]:.3f})")
     else:
         print("[相] 有效对不足，无法测 c")
 

@@ -35,7 +35,8 @@ import sys
 
 import cv2
 import numpy as np
-from scipy.ndimage import gaussian_filter, label as ndlabel, maximum_filter
+from scipy.ndimage import find_objects, gaussian_filter, label as ndlabel, maximum_filter
+from skimage.segmentation import watershed
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -44,7 +45,7 @@ CALIB = os.path.join(ROOT, "camera_calibration/params/stereo_calib_params_from_m
 
 TOPHAT_K = 31        # 白顶帽核（> 泡沫直径 ~16px，< 背景结构尺度）
 SIGMA = 1.2          # 平滑核
-MIN_DIST = 6         # 峰间最小距离 px
+PEAK_RADIUS = 6      # 圆形局部极大值半径 px（保证两峰最小欧氏距 ≥7px，匹配远端圆片短轴 ~8.4px 下限，消除单粒双高光误拆）
 THR_FLOOR = 12.0     # 顶帽响应阈值下限（顶帽后噪声底 ~0-2）
 THR_K = 8.0
 MIN_AREA = 12        # 盆地面积下限 px²
@@ -60,6 +61,8 @@ GNB_MARKER = ([4.414, 52.128], [5.84, 27.695])   # (mu, sd) n=29
 GNB_FOAM = ([26.538, 52.904], [15.771, 14.469])  # (mu, sd) n=13
 
 _KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (TOPHAT_K, TOPHAT_K))
+_yy, _xx = np.ogrid[-PEAK_RADIUS:PEAK_RADIUS + 1, -PEAK_RADIUS:PEAK_RADIUS + 1]
+_PEAK_DISK = ((_xx * _xx + _yy * _yy) <= PEAK_RADIUS * PEAK_RADIUS).astype(np.uint8)
 
 
 def band_is_foam(n_peaks, edge_grad):
@@ -80,7 +83,8 @@ def detect_frame(img):
     thr = max(THR_FLOOR, med + THR_K * mad)
 
     sm = gaussian_filter(th, SIGMA)
-    peaks = (sm == maximum_filter(sm, size=MIN_DIST)) & (sm > thr)
+    # cv2.dilate 与 scipy maximum_filter(footprint=disk) 逐位等价，快 ~60×
+    peaks = (sm == cv2.dilate(sm, _PEAK_DISK)) & (sm > thr)
     plab, n_pk = ndlabel(peaks)
     if n_pk == 0:
         return np.zeros((0, 2)), np.zeros((0, 4))
@@ -90,10 +94,12 @@ def detect_frame(img):
     comp_of_peak = clab[plab > 0]
     n_per_comp = np.bincount(comp_of_peak, minlength=n_comp + 1)
     comp_area = np.bincount(clab.ravel(), minlength=n_comp + 1)
+    slices = find_objects(clab)
     # 边缘梯度图（中间带外观分类用，与训练同口径：顶帽图未平滑）
     gx = cv2.Sobel(th, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(th, cv2.CV_32F, 0, 1, ksize=3)
     gmag = np.sqrt(gx ** 2 + gy ** 2)
+    H, W = img.shape
 
     pts, meta = [], []
 
@@ -103,51 +109,56 @@ def detect_frame(img):
         cx = float((xs * w).sum() / w.sum())
         cy = float((ys * w).sum() / w.sum())
         peak = float(sm[ys, xs].max())
-        contrast = peak - float(np.median(sm[max(0, ys.min()-8):ys.max()+9,
-                                             max(0, xs.min()-8):xs.max()+9]))
+        contrast = peak - float(np.median(sm[max(0, ys.min() - 8):ys.max() + 9,
+                                             max(0, xs.min() - 8):xs.max() + 9]))
         pts.append((cx, cy))
         meta.append((area, peak, contrast, big))
 
-    # 单峰连通域：直接质心
-    single_comps = np.where(n_per_comp[1:] == 1)[0] + 1
-    if len(single_comps):
-        single_mask = np.isin(clab, single_comps)
-        lab_s = clab[single_mask]
-        ys, xs = np.where(single_mask)
-        w = np.clip(sm[ys, xs] - thr * 0.5, 0, None)
-        areas = np.bincount(lab_s, minlength=n_comp + 1)
-        for cid in single_comps:
-            sel = lab_s == cid
-            emit(ys[sel], xs[sel], w[sel], int(areas[cid]),
-                 1 if comp_area[cid] > BIG_COMP else 0)
+    # 单峰连通域：直接按 slice 取像素求质心
+    for cid in np.where(n_per_comp[1:] == 1)[0] + 1:
+        sl = slices[cid - 1]
+        if sl is None:
+            continue
+        sy, sx = sl
+        bys, bxs = np.where(clab[sy, sx] == cid)
+        gys, gxs = bys + sy.start, bxs + sx.start
+        w = np.clip(sm[gys, gxs] - thr * 0.5, 0, None)
+        emit(gys, gxs, w, len(bys), 1 if comp_area[cid] > BIG_COMP else 0)
 
-    # 多峰连通域：bbox 内分水岭
+    # 多峰连通域：bbox 内按强度图 -sm 与本域掩膜分水岭（2026-12-08 修复三缺陷：
+    # 1) 只保留本连通域峰，消灭 foreign peak 重复点；2) mask=sub_in 限制在亮掩膜内，
+    # 消除背景膨胀与 bbox 外圈 -1 丢边；3) 输入浮点 -sm 沿强度谷切分，消除质心偏置）
     for cid in np.where(n_per_comp[1:] > 1)[0] + 1:
-        ys, xs = np.where(clab == cid)
-        y1, y2 = ys.min(), ys.max() + 1
-        x1, x2 = xs.min(), xs.max() + 1
+        sl = slices[cid - 1]
+        if sl is None:
+            continue
+        sy, sx = sl
+        y1, y2, x1, x2 = sy.start, sy.stop, sx.start, sx.stop
+        sub_in = (clab[y1:y2, x1:x2] == cid)
         # 面积标记 + 中间带外观分类（big=2 为带内水沫）
         if comp_area[cid] > BIG_COMP:
             big = 1
         elif comp_area[cid] >= BAND_LO:
-            # 特征与训练时同口径：顶帽图(未平滑)上域内局部极大值(>0.5*域峰)数 + 边缘梯度
-            pix_c = clab == cid
-            vals = th[pix_c]
-            sub = np.where(pix_c, th, 0)
+            # 在带 8px padding 的局部窗口内算特征，与全图严格等价且快 ~20×
+            py1, py2 = max(0, y1 - 8), min(H, y2 + 8)
+            px1, px2 = max(0, x1 - 8), min(W, x2 + 8)
+            pix_c = (clab[py1:py2, px1:px2] == cid)
+            th_loc = th[py1:py2, px1:px2]
+            vals = th_loc[pix_c]
+            sub = np.where(pix_c, th_loc, 0.0)
             mf_c = maximum_filter(sub, size=6)
             pk_c = (sub == mf_c) & (sub > 0.5 * vals.max()) & pix_c
             _, n_strong = ndlabel(pk_c)
             dil = cv2.dilate(pix_c.astype(np.uint8), np.ones((6, 6), np.uint8)).astype(bool)
             ring = dil & ~pix_c
-            edge_g = float(gmag[ring].mean()) if ring.any() else 0.0
+            edge_g = float(gmag[py1:py2, px1:px2][ring].mean()) if ring.any() else 0.0
             big = 2 if band_is_foam(float(n_strong), edge_g) else 0
         else:
             big = 0
-        sub_markers = plab[y1:y2, x1:x2].astype(np.int32)
-        sub_mask = ((clab[y1:y2, x1:x2] == cid) * 255).astype(np.uint8)
-        cv2.watershed(cv2.cvtColor(sub_mask, cv2.COLOR_GRAY2BGR), sub_markers)
-        for pk in np.unique(sub_markers[sub_markers > 0]):
-            bys, bxs = np.where(sub_markers == pk)
+        sub_markers = np.where(sub_in, plab[y1:y2, x1:x2], 0).astype(np.int32)
+        ws = watershed(-sm[y1:y2, x1:x2], markers=sub_markers, mask=sub_in)
+        for pk in np.unique(ws[ws > 0]):
+            bys, bxs = np.where(ws == pk)
             if len(bys) == 0:
                 continue
             gys, gxs = bys + y1, bxs + x1
@@ -157,7 +168,7 @@ def detect_frame(img):
     return np.array(pts).reshape(-1, 2), np.array(meta).reshape(-1, 4)
 
 
-def run_side(side, max_frames=None):
+def run_side(side, max_frames=None, out_tag="v3"):
     import glob
     calib = np.load(CALIB)
     map1, map2 = calib[f"map1_{side}"], calib[f"map2_{side}"]
@@ -195,16 +206,21 @@ def run_side(side, max_frames=None):
 
     counts = np.array([len(d) for d in dets])
     print(f"{side}: mean={counts.mean():.0f} min={counts.min()} max={counts.max()}")
-    out = os.path.join(ROOT, f"data/detections/detections_{side}_v3.pkl")
+    out = os.path.join(ROOT, f"data/detections/detections_{side}_{out_tag}.pkl")
     with open(out, "wb") as fp:
         pickle.dump(dets, fp)
-    with open(out.replace("_v3.pkl", "_v3_meta.pkl"), "wb") as fp:
+    with open(out.replace(f"_{out_tag}.pkl", f"_{out_tag}_meta.pkl"), "wb") as fp:
         pickle.dump(metas, fp)
     print(f"saved {out}")
 
 
 if __name__ == "__main__":
-    sides = sys.argv[1] if len(sys.argv) > 1 else "both"
-    maxf = int(sys.argv[2]) if len(sys.argv) > 2 else None
+    pos = [a for a in sys.argv[1:] if not a.startswith("--")]
+    tag = "v3"
+    for a in sys.argv[1:]:
+        if a.startswith("--tag="):
+            tag = a.split("=", 1)[1]
+    sides = pos[0] if len(pos) > 0 else "both"
+    maxf = int(pos[1]) if len(pos) > 1 else None
     for s in (["left", "right"] if sides == "both" else [sides]):
-        run_side(s, maxf)
+        run_side(s, maxf, out_tag=tag)

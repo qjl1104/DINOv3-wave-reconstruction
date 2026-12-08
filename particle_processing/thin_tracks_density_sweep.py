@@ -66,8 +66,8 @@ LOG_PATH = os.path.join(ROOT, "wave_modeling", "real_run",
 ALL_COMBOS = [(1.0, [1]), (0.5, [1]), (0.25, [1]), (0.1, [1]),
               (0.05, [1, 2, 3]), (0.01, [1, 2, 3])]
 
-# canonical 基线（eval 口径），p=1.0 校验锚
-CANON_SEG, CANON_PTS, CANON_C = 975, 292039, 1992
+# canonical 基线（2026-12-08 物理修复后 eval 口径），p=1.0 校验锚
+CANON_SEG, CANON_PTS, CANON_C = 936, 374018, 1996
 
 CSV_FIELDS = ["p", "q", "seed", "n_traj_left", "n_traj_right",
               "n_3d_seg", "n_3d_pts", "eta_std_mm", "peak_rate_pct", "n_ge100",
@@ -95,7 +95,7 @@ def paths(p, seed):
 
 
 def load_canonical():
-    """加载 canonical 轨迹 + 描述子（类桩模式，与生产链各脚本一致）。"""
+    """加载 canonical 2D 轨迹（--hung-only 生产口径不依赖 DINO 描述子）。"""
     sys.path.insert(0, HERE)
     import rematch_rectified as rr  # noqa: E402
     import __main__  # noqa: E402
@@ -112,11 +112,8 @@ def load_canonical():
             continue
         with open(CANON_TRAJ[s], "rb") as f:
             trajs = pickle.load(f)
-        with open(CANON_DESC[s], "rb") as f:
-            desc = pickle.load(f)
-        assert len(trajs) == len(desc), f"{s}: 轨迹/desc 条数不一致"
-        _cache[s] = (trajs, desc)
-        print(f"[加载] {s}: {len(trajs)} 条轨迹 + desc", flush=True)
+        _cache[s] = trajs
+        print(f"[加载] {s}: {len(trajs)} 条轨迹", flush=True)
 
 
 def newest_mtime(ps):
@@ -222,14 +219,14 @@ def run_combo(p, seed):
 
     # [1] 轨迹级抽稀子集（p=1.0 直接用 canonical 输入，不落盘）
     if p >= 1.0:
-        in_traj, in_desc = dict(CANON_TRAJ), dict(CANON_DESC)
-        row["n_traj_left"] = len(_cache["left"][0])
-        row["n_traj_right"] = len(_cache["right"][0])
+        in_traj = dict(CANON_TRAJ)
+        row["n_traj_left"] = len(_cache["left"])
+        row["n_traj_right"] = len(_cache["right"])
     else:
-        in_traj, in_desc = traj, desc
+        in_traj = traj
         for si, s in enumerate(("left", "right")):
-            if stale([traj[s], desc[s]], [CANON_TRAJ[s], CANON_DESC[s]]):
-                trajs, dscs = _cache[s]
+            if stale([traj[s]], [CANON_TRAJ[s]]):
+                trajs = _cache[s]
                 # 同 seed、两侧独立随机流：逐轨迹 Bernoulli(p)
                 rng = np.random.default_rng([seed, si])
                 mask = rng.random(len(trajs)) < p
@@ -237,22 +234,18 @@ def run_combo(p, seed):
                 os.makedirs(THIN_DIR, exist_ok=True)
                 with open(traj[s], "wb") as f:
                     pickle.dump([trajs[i] for i in idx], f)
-                with open(desc[s], "wb") as f:
-                    pickle.dump([dscs[i] for i in idx], f)
                 print(f"[{tag}/subset] {s}: {len(trajs)} → {len(idx)} 条"
                       f"（{len(idx) / len(trajs):.3f}）", flush=True)
             else:
                 print(f"[{tag}/subset-{s}] 已缓存且未过期，跳过", flush=True)
-            # 轨迹数：desc 列表与轨迹列表 1:1，读 desc 长度即可（缓存命中亦适用）
-            with open(desc[s], "rb") as f:
+            with open(traj[s], "rb") as f:
                 row[f"n_traj_{s}"] = len(pickle.load(f))
 
-    # [2] 匈牙利一对一匹配（particle_processing 目录下跑）
-    if stale([t3d], list(in_traj.values()) + list(in_desc.values())):
+    # [2] 匈牙利一对一匹配（3 参 --hung-only，不依赖 DINO 描述子）
+    if stale([t3d], list(in_traj.values())):
         ok, _ = run_stage(f"{tag}/match",
                           [PY, "rematch_dino_v2.py",
                            in_traj["left"], in_traj["right"],
-                           in_desc["left"], in_desc["right"],
                            t3d, "--hung-only"], HERE)
         if not ok:
             return fail("match")

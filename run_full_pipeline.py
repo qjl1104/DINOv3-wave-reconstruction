@@ -116,41 +116,34 @@ def main():
     else:
         print("[阶段 2/7] 跳切清洗已缓存且未过期，跳过")
 
-    # [3] DINO 描述子
-    for s in ("left", "right"):
-        if stale([DESC[s]], [TRAJ2D_JC[s]]):
-            run(f"3/7 DINO 描述子（{s}）",
-                [PY, "compute_desc_tracks.py", s, TRAJ2D_JC[s], DESC[s]],
-                cwd=os.path.join(ROOT, "DINOv3"))
-        else:
-            print(f"[阶段 3/7] 描述子（{s}）已缓存且未过期，跳过")
-
-    # [4] DINO 匹配（匈牙利一对一）
-    if stale([TRAJ_3D], list(TRAJ2D_JC.values()) + list(DESC.values())):
-        run("4/7 DINO 辅助跨相机匹配（--hung-only）",
+    # [3] 跨相机几何匹配（匈牙利一对一，不依赖 DINO 描述子；DINO 消融对比见 rematch_dino_v2.py 不加 --hung-only）
+    if stale([TRAJ_3D], list(TRAJ2D_JC.values())):
+        run("3/6 跨相机匹配（极线漂移校正 + 视差平面 + 匈牙利 1-to-1）",
             [PY, "rematch_dino_v2.py", TRAJ2D_JC["left"], TRAJ2D_JC["right"],
-             DESC["left"], DESC["right"], TRAJ_3D, "--hung-only"],
+             TRAJ_3D, "--hung-only"],
             cwd=os.path.join(ROOT, "particle_processing"))
     else:
-        print("[阶段 4/7] 3D 轨迹已缓存且未过期，跳过")
+        print("[阶段 3/6] 3D 轨迹已缓存且未过期，跳过")
 
-    # [5] 相干性评估（每次必跑，是裁判）
-    run("5/7 相干性评估",
-        [PY, "wave_modeling/eval_tracks.py", TRAJ_3D, "生产链 v3+外观跟踪"])
+    # [4] 相干性与基线评估（每次必跑，是裁判）
+    run("4/6 相干性评估（欧拉/拉格朗日参考系）",
+        [PY, "wave_modeling/eval_tracks.py", TRAJ_3D, "生产链 v3+物理修复"])
+    run("4b/6 欧拉平面波留出基线",
+        [PY, "wave_modeling/eval_planewave_baseline.py", TRAJ_3D])
 
-    # [6] PINN
+    # [5] PINN（默认 learn_c=True 自主反演相速）
     if stale([PINN_PT], [TRAJ_3D]):
-        run("6/7 方向先验 PINN",
+        run("5/6 方向先验 PINN（learn_c=True）",
             [PY, "wave_modeling/run_real_pinn.py", TRAJ_3D])
     else:
-        print("[阶段 6/7] PINN 已缓存且未过期，跳过")
+        print("[阶段 5/6] PINN 已缓存且未过期，跳过")
 
-    # [7] 最终可视化
+    # [6] 最终可视化
     if stale([FINAL_PNG, FINAL_NPZ], [PINN_PT, TRAJ_3D]):
-        run("7/7 最终可视化",
+        run("6/6 最终可视化",
             [PY, "wave_modeling/final_visualize.py", TRAJ_3D])
     else:
-        print("[阶段 7/7] 最终可视化已缓存且未过期，跳过")
+        print("[阶段 6/6] 最终可视化已缓存且未过期，跳过")
 
     print(f"\n全链路完成，总用时 {(time.time() - t_start) / 60:.1f} 分钟。"
           f"成果：{FINAL_PNG}, {FINAL_NPZ}")
