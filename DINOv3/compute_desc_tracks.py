@@ -19,7 +19,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from match_descriptor_nn import sample_desc  # noqa: E402
-from utils import pad_to_patch_size  # noqa: E402
+from utils import normalize_dino_rgb, pad_to_patch_size  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -84,7 +84,7 @@ def main():
         t = pad_to_patch_size(t, patch_size=PATCH)[0]
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16,
                                                  enabled=(device.type == "cuda")):
-            hs = dino(t.to(device)).last_hidden_state
+            hs = dino(normalize_dino_rgb(t.to(device))).last_hidden_state
         B, _, H, W = t.shape
         nh, nw = H // PATCH, W // PATCH
         feat = hs[:, -(nh * nw):].transpose(1, 2).reshape(1, -1, nh, nw)[0].cpu()

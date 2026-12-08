@@ -172,7 +172,13 @@ def run_side(side, max_frames=None, out_tag="v3"):
     import glob
     calib = np.load(CALIB)
     map1, map2 = calib[f"map1_{side}"], calib[f"map2_{side}"]
-    files = sorted(glob.glob(os.path.join(ROOT, f"data/{side}_images/*.bmp")))
+    files = []
+    for ext in ("*.bmp", "*.png", "*.jpg"):
+        files = sorted(glob.glob(os.path.join(ROOT, f"data/{side}_images/{ext}")))
+        if files:
+            break
+    if not files:
+        sys.exit(f"[错误] data/{side}_images/ 中未找到 .bmp/.png/.jpg 图像")
     if max_frames:
         files = files[:max_frames]
     dets, metas = [], []
@@ -207,9 +213,11 @@ def run_side(side, max_frames=None, out_tag="v3"):
     counts = np.array([len(d) for d in dets])
     print(f"{side}: mean={counts.mean():.0f} min={counts.min()} max={counts.max()}")
     out = os.path.join(ROOT, f"data/detections/detections_{side}_{out_tag}.pkl")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, "wb") as fp:
         pickle.dump(dets, fp)
-    with open(out.replace(f"_{out_tag}.pkl", f"_{out_tag}_meta.pkl"), "wb") as fp:
+    meta_out = os.path.join(ROOT, f"data/detections/detections_{side}_{out_tag}_meta.pkl")
+    with open(meta_out, "wb") as fp:
         pickle.dump(metas, fp)
     print(f"saved {out}")
 

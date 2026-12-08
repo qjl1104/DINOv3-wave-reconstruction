@@ -43,14 +43,16 @@ def extended_candidates(rect_left, rect_right, td_l, td_r):
     （match_pairs 的 stats_grid 拿不到被 std 门拒的对，这里直接重算）。
     与 match_pairs 共用 rr.DISP_PLANE 视差平面先验——否则串号错配会从放宽窗口重新混入。"""
     ext = []
+    pos_l = [{f: k for k, f in enumerate(fl)} for fl, _ in rect_left]
+    pos_r = [{f: k for k, f in enumerate(fr)} for fr, _ in rect_right]
     for i, (fl, pl) in enumerate(rect_left):
         fset_l = set(fl)
         for j, (fr, pr) in enumerate(rect_right):
             common = sorted(fset_l & set(fr))
             if len(common) < rr.MIN_OVERLAP:
                 continue
-            il = [fl.index(f) for f in common]
-            ir = [fr.index(f) for f in common]
+            il = [pos_l[i][f] for f in common]
+            ir = [pos_r[j][f] for f in common]
             dy = pl[il, 1] - pr[ir, 1]
             if getattr(rr, "LAST_DY0_CURVE", None) is not None:
                 c_arr = np.asarray(common, dtype=int)

@@ -10,6 +10,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from utils import normalize_dino_rgb
+
 try:
     from transformers import AutoModel
 except ImportError:
@@ -81,9 +83,10 @@ class DINOv3FeatureExtractor(nn.Module):
         print(f"[DINO] Feature extractor ready: dim={self.feat_dim}, patch={self.patch}", flush=True)
 
     def forward_dense(self, img):
+        img_norm = normalize_dino_rgb(img)
         with torch.no_grad():
-            with torch.amp.autocast('cuda', dtype=torch.bfloat16):
-                out = self.dino(img).last_hidden_state
+            with torch.amp.autocast('cuda', dtype=torch.bfloat16, enabled=img.is_cuda):
+                out = self.dino(img_norm).last_hidden_state
         B, _, H, W = img.shape
         n_h = H // self.patch
         n_w = W // self.patch
@@ -192,7 +195,7 @@ class CorrMatchingStereoModel(nn.Module):
         return P
 
     def compute_geo_fingerprint_at_positions(self, query_positions, all_keypoints, K,
-                                             self_indices=None):
+                                             self_indices=None, img_diag=None):
         """
         为一组查询位置计算几何指纹（K 近邻的相对位置向量，按角度排序）。
 
@@ -244,13 +247,15 @@ class CorrMatchingStereoModel(nn.Module):
         neighbors_sorted = neighbors[torch.arange(Q).unsqueeze(1), sorted_idx]  # [Q, K, 2]
 
         # 归一化到 [-1, 1]：除以图像对角线长度，与 DINO 特征处于同一量级
-        # 避免梯度爆炸（原始像素坐标可达数百，远超 DINO 特征的 ~[-0.5, 0.5]）
+        # 避免梯度爆炸；当 cfg.IMAGE_WIDTH/HEIGHT 未初始化（默认 0）时使用 img_diag 兜底防除零 NaN
         diag = (self.cfg.IMAGE_WIDTH ** 2 + self.cfg.IMAGE_HEIGHT ** 2) ** 0.5
+        if diag <= 1e-6:
+            diag = float(img_diag) if (img_diag is not None and img_diag > 1e-6) else 1.0
         neighbors_sorted = neighbors_sorted / diag
 
         return neighbors_sorted.reshape(Q, -1)  # [Q, 2*K]
 
-    def compute_geo_fingerprint_row(self, all_keypoints, row_idx, Wf, patch_size, K):
+    def compute_geo_fingerprint_row(self, all_keypoints, row_idx, Wf, patch_size, K, img_diag=None):
         """
         为右图某一行所有列位置计算几何指纹。
 
@@ -272,7 +277,9 @@ class CorrMatchingStereoModel(nn.Module):
         row_y = torch.full((Wf,), row_idx * patch_size + patch_size / 2, device=all_keypoints.device)
         query_positions = torch.stack([cols, row_y], dim=-1)  # [Wf, 2]
 
-        return self.compute_geo_fingerprint_at_positions(query_positions, all_keypoints, K)
+        return self.compute_geo_fingerprint_at_positions(
+            query_positions, all_keypoints, K, img_diag=img_diag
+        )
 
     def compute_correlation_at_keypoints(self, feat_l, feat_r, keypoints_l, keypoints_r,
                                          reverse=False):
@@ -299,6 +306,7 @@ class CorrMatchingStereoModel(nn.Module):
         """
         B, C, Hf, Wf = feat_l.shape
         patch_size = self.ext.patch
+        img_diag = ((Wf * patch_size) ** 2 + (Hf * patch_size) ** 2) ** 0.5
         N = keypoints_l.shape[1]
         K = self.cfg.GEO_KNN_K
 
@@ -345,12 +353,12 @@ class CorrMatchingStereoModel(nn.Module):
                 query_positions_l = kps_l[valid_kp][kp_indices_in_valid]  # [n_kp, 2]
                 geo_fp_l = self.compute_geo_fingerprint_at_positions(
                     query_positions_l, kps_l[valid_kp], K,
-                    self_indices=kp_indices_in_valid
+                    self_indices=kp_indices_in_valid, img_diag=img_diag
                 )  # [n_kp, 2K]
 
                 # 右图：该行所有列位置的几何指纹
                 geo_fp_r = self.compute_geo_fingerprint_row(
-                    kps_r_valid, row_idx, Wf, patch_size, K
+                    kps_r_valid, row_idx, Wf, patch_size, K, img_diag=img_diag
                 )  # [Wf, 2K]
 
                 # --- DINO + 几何融合 ---

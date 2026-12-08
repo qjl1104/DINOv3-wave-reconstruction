@@ -89,8 +89,12 @@ def main():
     cov = (dist.reshape(gx.shape) < 400.0)
 
     # ---- 从波成分场提取欧拉波浪参数（零填充 8192 + 抛物线插值精测主频，
-    # 再用最小二乘二阶正弦拟合提取一/二阶振幅，消除 Hann 窗 scalloping 偏低）----
+    # 再用最小二乘正弦拟合提取一阶振幅，消除 Hann 窗 scalloping 偏低）----
     cx, cy = len(xi) // 2, len(zeta) // 2
+    if not cov[cx, cy] and cov.any():
+        ci, cj = np.where(cov)
+        k_near = int(np.argmin((ci - cx) ** 2 + (cj - cy) ** 2))
+        cx, cy = int(ci[k_near]), int(cj[k_near])
     sig = eta_w[cx, cy]
     w_ts = np.hanning(len(sig))
     sp = np.abs(np.fft.rfft(sig * w_ts))
@@ -100,7 +104,7 @@ def main():
     band = np.flatnonzero((fq_z >= 0.6) & (fq_z <= 1.0))
     k_z = int(band[np.argmax(sp_z[band])])
     f_dom = peak_freq_interp(sp_z, fq_z, k_z)
-    # 最小二乘正弦拟合（在原始场中心点同步测 A1, A2，带通场测一阶振幅）
+    # 最小二乘正弦拟合（在带通场中心点测一阶振幅）
     ph = 2.0 * np.pi * f_dom * ts
     A_ls = np.c_[np.cos(ph), np.sin(ph), np.ones_like(ts)]
     c_w = np.linalg.lstsq(A_ls, sig, rcond=None)[0]
@@ -109,11 +113,18 @@ def main():
     c_mod = model.c.item()
     lam_cf = c_mod / f_dom
     ref = stokes_deep_water(f_dom, amp_ts)
-    sigx = eta_w[:, cy, mid] - eta_w[:, cy, mid].mean()
+    # 空间 FFT 仅在有效覆盖区 cov[:, cy] 内做，避免把边缘外推区伪波算入空间谱
+    cov_x = np.flatnonzero(cov[:, cy])
+    if len(cov_x) >= 16:
+        ix0, ix1 = int(cov_x[0]), int(cov_x[-1]) + 1
+        sigx = eta_w[ix0:ix1, cy, mid] - eta_w[ix0:ix1, cy, mid].mean()
+        xi_span = float(xi[ix1 - 1] - xi[ix0])
+    else:
+        sigx = eta_w[:, cy, mid] - eta_w[:, cy, mid].mean()
+        xi_span = float(b["x"][1] - b["x"][0])
     spx = np.abs(np.fft.rfft(sigx * np.hanning(len(sigx))))
     kx = np.fft.rfftfreq(len(sigx), xi[1] - xi[0])
     lam_fft = 1.0 / kx[np.argmax(spx[1:]) + 1]
-    xi_span = b["x"][1] - b["x"][0]
     print(f"[参数] 欧拉波成分场：主频 f_E = {f_dom:.4f} Hz（浪高仪 0.7899 / 名义 {F_WAVE_PAPER}）| "
           f"中心点振幅(最小二乘) {amp_ts:.1f} mm（理论 40）| "
           f"波长 λ=c/f_E = {lam_cf:.0f} mm（PINN c={c_mod:.0f} mm/s；"

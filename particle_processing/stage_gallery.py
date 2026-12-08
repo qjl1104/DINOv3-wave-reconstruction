@@ -39,29 +39,56 @@ def rectify(img, calib, side):
 
 def stage1(calib):
     raw = cv2.imread(os.path.join(ROOT, "data/left_images/left0001.bmp"), 0)
+    if raw is None:
+        raise FileNotFoundError("找不到 data/left_images/left0001.bmp")
     rect = rectify(raw, calib, "left")
     both = np.hstack([cv2.cvtColor(raw, cv2.COLOR_GRAY2BGR),
                       cv2.cvtColor(rect, cv2.COLOR_GRAY2BGR)])
-    for txt, x in [("raw left0001", 20), ("rectified", 2580)]:
+    for txt, x in [("raw left0001", 20), ("rectified", raw.shape[1] + 20)]:
         cv2.putText(both, txt, (x, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 255, 255), 3)
     cv2.imwrite(os.path.join(OUT, "stage1_raw_vs_rect.png"), both)
 
 
 def stage2(calib):
-    rect = rectify(cv2.imread(os.path.join(ROOT, "data/left_images/left0001.bmp"), 0), calib, "left")
-    _, bw = cv2.threshold(cv2.GaussianBlur(rect, (3, 3), 0), 100, 255, cv2.THRESH_BINARY)
-    n, lab, stats, cent = cv2.connectedComponentsWithStats(bw)
+    raw = cv2.imread(os.path.join(ROOT, "data/left_images/left0001.bmp"), 0)
+    if raw is None:
+        raise FileNotFoundError("找不到 data/left_images/left0001.bmp")
+    rect = rectify(raw, calib, "left")
     vis = cv2.cvtColor(rect, cv2.COLOR_GRAY2BGR)
-    k = 0
-    for i in range(1, n):
-        a = stats[i, cv2.CC_STAT_AREA]
-        if 30 <= a <= 5000:
-            cv2.circle(vis, tuple(np.int32(cent[i])), 8, (0, 0, 255), 1, cv2.LINE_AA)
-            k += 1
-    cv2.putText(vis, f"detected blobs: {k}", (20, 50),
-                cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 255, 255), 3)
+    det_pkl = os.path.join(ROOT, "data/detections/detections_left_v3.pkl")
+    meta_pkl = os.path.join(ROOT, "data/detections/detections_left_v3_meta.pkl")
+    if os.path.exists(det_pkl):
+        with open(det_pkl, "rb") as f:
+            dets = pickle.load(f)
+        metas = pickle.load(open(meta_pkl, "rb")) if os.path.exists(meta_pkl) else None
+        pts0 = dets[0] if dets else []
+        mm0 = metas[0] if (metas and len(metas) > 0) else None
+        n_clean, n_foam = 0, 0
+        for idx_p, (x, y) in enumerate(pts0):
+            big = int(mm0[idx_p][3]) if (mm0 is not None and len(mm0) > idx_p and len(mm0[idx_p]) >= 4) else 0
+            if big >= 1:
+                n_foam += 1
+                col = (0, 0, 255) if big == 1 else (0, 128, 255)
+            else:
+                n_clean += 1
+                col = (0, 255, 0)
+            cv2.circle(vis, (int(round(x)), int(round(y))), 8, col, 2, cv2.LINE_AA)
+        cv2.putText(vis, f"v3 det @f0: {n_clean} markers + {n_foam} foam", (20, 50),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 255, 255), 3)
+        print(f"  stage2 (v3): {n_clean} markers + {n_foam} foam")
+    else:
+        _, bw = cv2.threshold(cv2.GaussianBlur(rect, (3, 3), 0), 100, 255, cv2.THRESH_BINARY)
+        n, lab, stats, cent = cv2.connectedComponentsWithStats(bw)
+        k = 0
+        for i in range(1, n):
+            a = stats[i, cv2.CC_STAT_AREA]
+            if 30 <= a <= 5000:
+                cv2.circle(vis, tuple(np.int32(cent[i])), 8, (0, 0, 255), 1, cv2.LINE_AA)
+                k += 1
+        cv2.putText(vis, f"fallback blobs: {k}", (20, 50),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 255, 255), 3)
+        print(f"  stage2 (fallback): {k} blobs")
     cv2.imwrite(os.path.join(OUT, "stage2_detection.png"), vis)
-    print(f"  stage2: {k} blobs")
 
 
 def stage3(calib):
@@ -149,12 +176,17 @@ def stage5(calib):
             cnt[fr] += 1
     frame_best = cnt.most_common(1)[0][0]
     n2 = np.asarray(ck["rot"])[0]  # 实测传播方向（run_real_pinn 训练时存）
-    c3 = pts.mean(0)
-    # 用协方差 eigh 求基，避免对 29 万点做完整 SVD 的 (N,N) 内存爆炸
-    cov = np.cov((pts - c3).T)
-    _, ev = np.linalg.eigh(cov)  # 列向量，特征值升序
-    vt = ev[:, ::-1].T           # 行基降序：[最大方差, 次大, 法向]
-    nvec = vt[2] * np.sign(vt[2][2])
+    if "pca_vt" in ck and "plane_centroid" in ck:
+        c3 = np.asarray(ck["plane_centroid"], dtype=np.float64)
+        vt = np.asarray(ck["pca_vt"], dtype=np.float64)
+        nvec = vt[2]
+    else:
+        c3 = pts.mean(0)
+        # 用协方差 eigh 求基，避免对大点云做完整 SVD 的 (N,N) 内存爆炸
+        cov = np.cov((pts - c3).T)
+        _, ev = np.linalg.eigh(cov)  # 列向量，特征值升序
+        vt = ev[:, ::-1].T           # 行基降序：[最大方差, 次大, 法向]
+        nvec = vt[2] * np.sign(vt[2][2])
     xs, ys = [], []
     for t in trajs:
         sel = t[:, 0] == frame_best
@@ -169,21 +201,24 @@ def stage5(calib):
     xs, ys = np.array(xs), np.array(ys)
     if len(xs) > 10:
         ax[2].scatter(xs, ys, s=18)
-        # 叠加该帧最小二乘拟合的正弦（λ 自由）
-        best = max(((1 - ((ys - (a1*np.sin(2*np.pi*xs/L + a2) + a3))**2).sum()
-                     / ((ys - ys.mean())**2).sum(), L, a1, a2, a3)
-                    for L in np.linspace(1500, 4000, 100)
-                    for (a1, a2, a3) in [np.linalg.lstsq(
-                        np.column_stack([np.sin(2*np.pi*xs/L),
-                                         np.cos(2*np.pi*xs/L), np.ones_like(xs)]),
-                        ys, rcond=None)[0]]),
-                   key=lambda z: z[0])
+        # 叠加该帧最小二乘拟合的正弦（λ 自由；线性组合 a1*sin + a2*cos + a3）
+        best = None
+        denom = max(1e-9, float(((ys - ys.mean()) ** 2).sum()))
+        for L in np.linspace(1500, 4000, 100):
+            A_mat = np.column_stack([np.sin(2 * np.pi * xs / L),
+                                     np.cos(2 * np.pi * xs / L), np.ones_like(xs)])
+            a1, a2, a3 = np.linalg.lstsq(A_mat, ys, rcond=None)[0]
+            pred = a1 * np.sin(2 * np.pi * xs / L) + a2 * np.cos(2 * np.pi * xs / L) + a3
+            r2_cur = 1.0 - float(((ys - pred) ** 2).sum()) / denom
+            if best is None or r2_cur > best[0]:
+                best = (r2_cur, L, float(a1), float(a2), float(a3))
         r2, L, a1, a2, a3 = best
         import math
         A_fit = math.hypot(a1, a2)
         xx = np.linspace(xs.min(), xs.max(), 200)
-        ax[2].plot(xx, a1*np.sin(2*np.pi*xx/L + a2) + a3, "r--", lw=1.2,
-                   label=f"拟合 λ={L:.0f}mm A={A_fit:.0f}mm R^2={r2:.2f}")
+        yy = a1 * np.sin(2 * np.pi * xx / L) + a2 * np.cos(2 * np.pi * xx / L) + a3
+        ax[2].plot(xx, yy, "r--", lw=1.2,
+                   label=f"拟合 λ={L:.0f}mm A={A_fit:.1f}mm R^2={r2:.2f}")
         ax[2].legend()
     ax[2].set_title(f"波剖面 frame{frame_best}（单帧，逐片段去偏）")
     ax[2].set_xlabel("ξ mm"); ax[2].set_ylabel("η mm")

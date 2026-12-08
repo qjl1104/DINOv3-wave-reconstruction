@@ -2,8 +2,8 @@
 全验证集量化评估脚本
 ======================
 评估指标：
-  1. 极线误差统计（均值、标准差、<0.5px/<1px/<3px 占比）
-  2. 物理精度（波高 MAE vs GT 40mm, 波长 MAE vs GT 2500mm）
+  1. 极线误差统计（架构同行恒等 y 差 + 最近右图真实关键点垂直残差）
+  2. 物理精度（波高 H=2A MAE vs GT 80mm [A=40mm], 波长 MAE vs GT 2500mm）
   3. 时序一致性（帧间视差 jitter 和高度 jitter）
   4. Left-Right 一致性检查
   5. 推理速度（ms/frame）
@@ -184,14 +184,15 @@ def compute_lr_consistency(kpr_pred, kpr_actual, sr_actual, threshold=1.0):
     valid_right = sr_actual > 0
     kpr_v = kpr_actual[valid_right]
     if len(kpr_pred) == 0 or len(kpr_v) == 0:
-        return 0.0
+        return 0.0, np.array([], dtype=np.float32)
 
-    distances = np.sqrt(
-        (kpr_pred[:, None, 0] - kpr_v[None, :, 0]) ** 2 +
-        (kpr_pred[:, None, 1] - kpr_v[None, :, 1]) ** 2
-    )
-    min_dist = distances.min(axis=1)
-    return float((min_dist < threshold).mean())
+    dx = kpr_pred[:, None, 0] - kpr_v[None, :, 0]
+    dy = kpr_pred[:, None, 1] - kpr_v[None, :, 1]
+    distances = np.sqrt(dx ** 2 + dy ** 2)
+    nn_idx = distances.argmin(axis=1)
+    min_dist = distances[np.arange(len(kpr_pred)), nn_idx]
+    real_dy = np.abs(dy[np.arange(len(kpr_pred)), nn_idx])
+    return float((min_dist < threshold).mean()), real_dy
 
 
 # ============================================================
@@ -237,6 +238,7 @@ def main():
 
     # ---- 逐帧存储 ----
     epi_errors_all = []
+    real_dy_all = []
     heights_all = []
     wavelengths_all = []
     lr_inlier_rates = []
@@ -350,11 +352,13 @@ def main():
                 temporal_heights.append(0)
                 temporal_height_stds.append(0)
 
-        # ---- 4. Left-Right 一致性 ----
+        # ---- 4. Left-Right 一致性 + 真实最近右关键点垂直残差 ----
         kpr_actual = out['keypoints_right'][0].cpu().numpy()
         sr_actual = out['scores_right'][0].cpu().numpy()
-        lr_rate = compute_lr_consistency(kpr_pred_v, kpr_actual, sr_actual)
+        lr_rate, real_dy = compute_lr_consistency(kpr_pred_v, kpr_actual, sr_actual)
         lr_inlier_rates.append(lr_rate)
+        if len(real_dy) > 0:
+            real_dy_all.extend(real_dy.tolist())
 
         # ---- 5. NCC Baseline ----
         l_np = (lg[0, 0].cpu().numpy() * 255).astype(np.uint8)
@@ -374,7 +378,7 @@ def main():
                 ncc_kp_matched[:, 0] - ncc_disp_matched,
                 ncc_kp_matched[:, 1],
             ])
-            ncc_lr = compute_lr_consistency(ncc_kpr_pred, kpr_actual, sr_actual)
+            ncc_lr, _ = compute_lr_consistency(ncc_kpr_pred, kpr_actual, sr_actual)
             ncc_lr_inlier_rates.append(ncc_lr)
 
             ncc_recon = reconstruct_and_fit(ncc_kp_matched, ncc_disp_matched, Q_np)
@@ -414,9 +418,12 @@ def main():
     ncc_wavelengths_arr = np.array(ncc_wavelengths_all) if ncc_wavelengths_all else np.array([])
     ncc_lr_arr = np.array(ncc_lr_inlier_rates) if ncc_lr_inlier_rates else np.array([])
 
-    # 物理 GT（造波机参数）
-    GT_HEIGHT = 40.0
+    # 物理 GT（造波机参数：振幅 A=40mm ⇒ 波高 H=2A=80mm；fit_wave_relaxed 返回 H=2|A|）
+    GT_HEIGHT = 80.0
     GT_WAVELENGTH = 2500.0
+    real_dy_arr = np.array(real_dy_all) if real_dy_all else np.array([])
+    real_epi_mean = float(np.mean(real_dy_arr)) if len(real_dy_arr) > 0 else None
+    real_epi_med = float(np.median(real_dy_arr)) if len(real_dy_arr) > 0 else None
 
     height_mae = float(np.mean(np.abs(heights_arr - GT_HEIGHT))) if len(heights_arr) > 0 else None
     wavelength_mae = float(np.mean(np.abs(wavelengths_arr - GT_WAVELENGTH))) if len(wavelengths_arr) > 0 else None
@@ -466,13 +473,11 @@ def main():
     print(f"{'=' * 60}")
 
     print(f"\n[Geometry] 极线误差")
-    print(f"  Mean ± Std:          {epi_mean:.2f} ± {epi_std:.2f} px")
-    print(f"  <0.5px ratio:        {fmt_pct(epi_lt_05, 1)}")
-    print(f"  <1.0px ratio:        {fmt_pct(epi_lt_1, 1)}")
-    print(f"  <3.0px ratio:        {fmt_pct(epi_lt_3, 1)}")
+    print(f"  Model y-diff (架构同行恒等): {epi_mean:.2f} ± {epi_std:.2f} px")
+    print(f"  Real NN |dy| (至最近右检点): mean={fmt(real_epi_mean, 2)} px, median={fmt(real_epi_med, 2)} px")
     print(f"  Total keypoints:     {len(all_epi_values)}")
 
-    print(f"\n[Physics] 物理精度 (GT: H=40mm, λ≈2500mm)")
+    print(f"\n[Physics] 物理精度 (GT: H=80mm [A=40mm], λ≈2500mm)")
     if len(heights_arr) > 0:
         print(f"  Wave Height MAE:     {fmt_mae(height_mae, height_mae_pct, 'mm')}")
         print(f"  Wavelength MAE:      {fmt_mae(wavelength_mae, wavelength_mae_pct, 'mm')}")
@@ -536,6 +541,9 @@ def main():
             'lt_0.5px_ratio': epi_lt_05,
             'lt_1.0px_ratio': epi_lt_1,
             'lt_3.0px_ratio': epi_lt_3,
+            'note': 'model y_pred is copied from y_left by row-wise architecture; see real_nn_dy_* for true vertical residual',
+            'real_nn_dy_mean_px': real_epi_mean,
+            'real_nn_dy_median_px': real_epi_med,
             'total_keypoints': int(len(all_epi_values)),
         },
         'physics': {

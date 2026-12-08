@@ -25,8 +25,8 @@ def prepare_pinn_data_from_trajectories(trajectories_3d_file, num_collocation_po
         print(f"Error: 3D trajectories file {trajectories_3d_file} not found.")
         return None, None
 
-    particle_points_xyz =
-    time_indices_for_particles =
+    particle_points_xyz = []
+    time_indices_for_particles = []
 
     # 假设每个轨迹中的点对应一个时间步（帧索引）
     # 您可能需要更复杂的时间戳管理

@@ -51,7 +51,7 @@ def clean_side(side, src=None, dst=None, step_abs=STEP_ABS, step_per_frame=STEP_
     with open(src, "rb") as f:
         tracks = pickle.load(f)
 
-    out, n_cut, n_drop = [], 0, 0
+    out, n_cut, n_drop, next_seg_id = [], 0, 0, 0
     for t in tracks:
         fr = sorted(t.points)
         # 找切点：当前段切分成 [seg_start..] 若干段
@@ -69,10 +69,13 @@ def clean_side(side, src=None, dst=None, step_abs=STEP_ABS, step_per_frame=STEP_
             if len(seg) < MIN_SEG:
                 n_drop += 1
                 continue
-            nt = rr.Track(track_id=t.id)
+            nt = rr.Track(track_id=next_seg_id)
+            nt.orig_id = t.id
+            next_seg_id += 1
             nt.points = {f: t.points[f] for f in seg}
             out.append(nt)
 
+    os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
     with open(dst, "wb") as f:
         pickle.dump(out, f)
     lens = np.array([len(t.points) for t in out]) if out else np.array([0])

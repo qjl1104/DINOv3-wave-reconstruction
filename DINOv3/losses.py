@@ -43,9 +43,9 @@ class PINNPhysicsLoss(nn.Module):
         points_4d = torch.cat([keypoints, disp_unsqueezed, ones], dim=-1)
         projected = torch.matmul(points_4d, Q.transpose(1, 2))
         X, Y, Z, W = projected.unbind(-1)
-        # 取绝对值再钳制：避免把小的负 W 映射到 +1e-6，导致 3D 坐标爆炸且符号翻转
-        W = W.abs().clamp(min=1e-6)
-        points_3d = torch.stack([X / W, Y / W, Z / W], dim=-1)
+        # 保留符号的安全分母：避免把负 W（相机背后/负视差点）取绝对值翻号成假正深度
+        W_safe = torch.where(W >= 0, W.clamp(min=1e-6), W.clamp(max=-1e-6))
+        points_3d = torch.stack([X / W_safe, Y / W_safe, Z / W_safe], dim=-1)
         return points_3d
 
     def compute_pinn_loss(self, points_3d, scores):
@@ -71,8 +71,18 @@ class PINNPhysicsLoss(nn.Module):
                 continue
 
             p_valid_m = p_valid / 1000.0
-            xy_m = p_valid_m[:, [0, 2]]
-            height_m = p_valid_m[:, 1]
+            # 先按当前有效 3D 点云 PCA 估计倾斜水面平均平面坐标系 (u, v, eta)，
+            # 避免把俯拍倾斜相机的 Y 轴直接当成重力竖直高程造成平面掰弯。
+            with torch.no_grad():
+                c_plane = p_valid_m.mean(dim=0, keepdim=True)
+                centered_ng = p_valid_m - c_plane
+                cov = centered_ng.T @ centered_ng / max(centered_ng.shape[0] - 1, 1)
+                _, evecs = torch.linalg.eigh(cov.float())  # 升序：col 0 为法向，col 1/2 为面内基
+                basis_uv = evecs[:, 1:].to(p_valid_m.dtype)
+                normal = evecs[:, 0].to(p_valid_m.dtype)
+            rel_m = p_valid_m - c_plane
+            xy_m = rel_m @ basis_uv
+            height_m = rel_m @ normal
 
             if p_valid_m.shape[0] > self.max_pinn_points:
                 perm = torch.randperm(p_valid_m.shape[0], device=p_valid_m.device)[:self.max_pinn_points]

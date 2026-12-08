@@ -59,21 +59,25 @@ def main():
         desc_l = pos[2] if len(pos) > 2 else os.path.join(ROOT, "DINOv3/desc_v2tracks_left.pkl")
         desc_r = pos[3] if len(pos) > 3 else os.path.join(ROOT, "DINOv3/desc_v2tracks_right.pkl")
         out_pkl = pos[4] if len(pos) > 4 else OUT_PKL
-    raw_left = pickle.load(open(traj_l, "rb"))
-    raw_right = pickle.load(open(traj_r, "rb"))
+    with open(traj_l, "rb") as f:
+        raw_left = pickle.load(f)
+    with open(traj_r, "rb") as f:
+        raw_right = pickle.load(f)
     calib = np.load(CALIB)
     KL, DL = calib["K_left"], calib["D_left"].ravel()
     KR, DR = calib["K_right"], calib["D_right"].ravel()
     R1, R2, P1, P2 = calib["R1"], calib["R2"], calib["P1"], calib["P2"]
     rr.KL, rr.DL, rr.KR, rr.DR = KL, DL, KR, DR
-    rr.R1, rr.R2 = R1, R2  # triangulate_pairs 矫正三角化用
+    rr.R1, rr.R2 = R1, R2  # 兼容旧调用方
     if hung_only:
         raw_left = [t for t in raw_left if len(t.points) >= rr.MIN_TRAJ_LEN]
         raw_right = [t for t in raw_right if len(t.points) >= rr.MIN_TRAJ_LEN]
         td_l = td_r = None
     else:
-        td_l = pickle.load(open(desc_l, "rb"))
-        td_r = pickle.load(open(desc_r, "rb"))
+        with open(desc_l, "rb") as f:
+            td_l = pickle.load(f)
+        with open(desc_r, "rb") as f:
+            td_r = pickle.load(f)
         assert len(raw_left) == len(td_l) and len(raw_right) == len(td_r), (
             f"轨迹与描述子数量不一致: L {len(raw_left)}/{len(td_l)}, R {len(raw_right)}/{len(td_r)}")
         # 轨迹与描述子按同一顺序联合过滤（MIN_TRAJ_LEN），保持索引对齐
@@ -112,7 +116,7 @@ def main():
         pairs = [(r["i"], r["j"], r["st"]) for r in acc + acc_ext]
 
     trajs_3d = rr.triangulate_pairs(pairs, rect_left, rect_right,
-                                    raw_left, raw_right, P1, P2)
+                                    raw_left, raw_right, P1, P2, R1=R1)
     kept = dc.quality_filter(trajs_3d)
     print(f"三角化后质量过滤：{len(kept)}/{len(trajs_3d)} 条保留，"
           f"总点 {sum(len(t) for t in kept)}（基线 v2：46 条 / 9866 点）")

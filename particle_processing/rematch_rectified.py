@@ -287,7 +287,7 @@ def match_pairs(rect_left, rect_right):
         cost[i, j] = med_dy + 0.05 * c["std_disp"]
         stats_grid[(i, j)] = (len(c["frames"]), med_dy, c["med_disp"], c["std_disp"], c["plane_err"])
 
-    BIG = 1e4
+    BIG = 1e9
     ok_r = np.isfinite(cost).any(axis=1)
     ok_c = np.isfinite(cost).any(axis=0)
     hungarian = []
@@ -311,17 +311,20 @@ def match_pairs(rect_left, rect_right):
     return hungarian, candidates
 
 
-def triangulate_pairs(pairs, rect_left, rect_right, raw_left, raw_right, P1, P2):
+def triangulate_pairs(pairs, rect_left, rect_right, raw_left, raw_right, P1, P2, R1=None):
     """对匹配对按共同帧三角化（矫正双目；输入点已在矫正图坐标系）：
-    1) canonical 2D 轨迹点已是矫正像素（实证见模块 docstring），用矫正内参
-       K'（= P1[:, :3]，P1=K'[I|0]）归一化即得矫正系光线——无畸变、不再旋转
-       （旧版 undistortPoints+R1/R2 是在重复矫正，坐标系双重错位）；
+    1) canonical 2D 轨迹点已是矫正像素（实证见模块 docstring），分别用 P1[:,:3]、
+       P2[:,:3] 归一化即得矫正系光线——无畸变、不再旋转；
     2) 以 P1r=[I|0]、P2r=[I|t'] 三角化（t'=inv(P2[:,:3])@P2[:,3]，≈(-B,0,0)）；
     3) 结果左乘 R1.T 转回原左目坐标系输出（行向量写法 xyz @ R1）。
-    若换成原始相机系轨迹，需恢复旧路径：cv2.undistortPoints(pts, K, D, R=R1/R2)。
-    R1 与 KL/DL/KR/DR/R2 同为模块级全局（__main__ 块或调用方赋值；本函数只用 R1）。"""
-    K_rect_inv = np.linalg.inv(P1[:, :3])
-    t_rect = np.linalg.inv(P2[:, :3]) @ P2[:, 3]
+    R1 优先用显式传入参数；缺省时兼容旧调用方回退到模块级全局 R1。"""
+    if R1 is None:
+        R1 = globals().get("R1")
+        if R1 is None:
+            raise ValueError("triangulate_pairs 需要传入 R1（或先设置 rematch_rectified.R1）")
+    K1_rect_inv = np.linalg.inv(P1[:, :3])
+    K2_rect_inv = np.linalg.inv(P2[:, :3])
+    t_rect = K2_rect_inv @ P2[:, 3]
     P1r = np.hstack([np.eye(3), np.zeros((3, 1))])
     P2r = np.hstack([np.eye(3), t_rect.reshape(3, 1)])
     trajs_3d = []
@@ -331,8 +334,8 @@ def triangulate_pairs(pairs, rect_left, rect_right, raw_left, raw_right, P1, P2)
         common = sorted(set(fl) & set(fr))
         pl = np.array([raw_left[iL].points[f] for f in common], dtype=np.float64)
         pr = np.array([raw_right[jR].points[f] for f in common], dtype=np.float64)
-        pl_n = (K_rect_inv @ np.c_[pl, np.ones(len(pl))].T).T[:, :2]
-        pr_n = (K_rect_inv @ np.c_[pr, np.ones(len(pr))].T).T[:, :2]
+        pl_n = (K1_rect_inv @ np.c_[pl, np.ones(len(pl))].T).T[:, :2]
+        pr_n = (K2_rect_inv @ np.c_[pr, np.ones(len(pr))].T).T[:, :2]
         pts4 = cv2.triangulatePoints(P1r, P2r, pl_n.T, pr_n.T)
         xyz = (pts4[:3] / pts4[3]).T
         xyz = xyz @ R1  # 行向量写法：X_cam1 = R1.T @ X_rect

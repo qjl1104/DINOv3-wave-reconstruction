@@ -18,7 +18,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pinn_v2 import PINNWaveV2  # noqa: E402
-from run_real_pinn import C_THEORY, FPS, OUT, prepare_data  # noqa: E402
+from run_real_pinn import C_THEORY, FPS, OUT, PKL, prepare_data  # noqa: E402
 
 F_WAVE = 0.79
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
@@ -52,10 +52,11 @@ def main():
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    pkl = os.path.join(OUT, "..", "..", "data/trajectories/trajectories_3d_v2_dino.pkl")
-    series, allpts, _ = prepare_data(pkl)
+    pkl = sys.argv[1] if len(sys.argv) > 1 else PKL
     ck = torch.load(os.path.join(OUT, "pinn_real.pt"), map_location="cpu",
                     weights_only=False)
+    basis = (ck["plane_centroid"], ck["pca_vt"]) if "pca_vt" in ck else None
+    series, allpts, _ = prepare_data(pkl, basis=basis)
     rot = ck.get("rot", np.eye(2))
     model = PINNWaveV2(ck["bounds"], c_init=C_THEORY, learn_c=False)
     model.load_state_dict(ck["model"])
@@ -124,8 +125,8 @@ def main():
     png = os.path.join(OUT, "verify_results.png")
     fig.savefig(png, dpi=140)
     print(f"[输出] {png}")
-    print("复算全量指标：.venv_fs/Scripts/python.exe wave_modeling/eval_tracks.py "
-          "data/trajectories/trajectories_3d_v2_dino.pkl 核验")
+    print(f"复算全量指标：.venv_fs/Scripts/python.exe wave_modeling/eval_tracks.py "
+          f"{os.path.relpath(pkl, os.path.join(OUT, '..', '..'))} 核验")
     print("一键复现全链：.venv_fs/Scripts/python.exe run_full_pipeline.py")
 
 

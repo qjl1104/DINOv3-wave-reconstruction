@@ -316,9 +316,12 @@ def main():
     os.makedirs(THIN_DIR, exist_ok=True)
     load_canonical()
     done = csv_done()
-    combos = [(p, s) for p, seeds in ALL_COMBOS for s in seeds
-              if (args.p is None or abs(p - args.p) < 1e-9)
-              and (args.seeds is None or s in args.seeds)]
+    if args.p is not None and args.seeds:
+        combos = [(args.p, s) for s in args.seeds]
+    else:
+        combos = [(p, s) for p, seeds in ALL_COMBOS for s in seeds
+                  if (args.p is None or abs(p - args.p) < 1e-9)
+                  and (args.seeds is None or s in args.seeds)]
     print(f"计划档位：{[(p, s) for p, s in combos]}", flush=True)
     t_all = time.time()
     for p, seed in combos:

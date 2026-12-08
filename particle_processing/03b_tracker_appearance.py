@@ -2,12 +2,12 @@
 """
 外观辅助重捕跟踪器（v3 高密度检测配套）。
 
-机理依据（2026-07-29 系列实验）：
-  - 连续帧粒子运动 p99 ≈ 2.3px → 紧距离门 12px 即可身份极纯关联；
+机理依据（2026-07-29 系列实验 + 2026-12-08 物理门限升级）：
+  - 连续帧粒子运动 p99 ≈ 2.3px（轨道物理上限 ~2.2px/帧）→ 紧距离门 5px 即可身份极纯关联；
   - 断档重捕时 EKF 预测误差 ~40px，而泡沫间距 p25 ≈ 21px(v2)/~15px(v3)，
     纯距离门没有可行窗口（dt80 碎裂、dt40/20 崩坏已实证）；
-  - 解法：重捕不看距离看内容——候选检测与轨迹最后观测的 21×21 patch 做
-    NCC，≥NCC_THR 才允许重捕；同相机时序外观稳定（仿射问题只在跨相机侧）。
+  - 解法：重捕采用轨道曲率自适应物理门 + 21×21 patch NCC≥NCC_THR 与预测距离联合代价；
+    同相机时序外观稳定（仿射问题只在跨相机侧）。
 
 流程（每帧）：
   1. EKF(匀速) 预测全部活跃轨迹
@@ -22,7 +22,7 @@
 
 用法：
   ../.venv_fs/Scripts/python.exe 03b_tracker_appearance.py det_l det_r out_l out_r
-      [--max-frames N] [--max-age 8] [--gate-near 12] [--gate-far 50] [--ncc-thr 0.55]
+      [--max-frames N] [--max-age 8] [--gate-near 5] [--gate-far 50] [--ncc-thr 0.55] [--no-foam]
 """
 import argparse
 import glob
@@ -152,13 +152,19 @@ def track_side(side, det_pkl, out_pkl, args):
         print(f"  {side}: 泡沫过滤 {n0} → {n1} 点（剔除 {n0 - n1}，{(1 - n1 / max(n0, 1)) * 100:.1f}%）")
     calib = np.load(CALIB)
     map1, map2 = calib[f"map1_{side}"], calib[f"map2_{side}"]
-    img_files = sorted(glob.glob(os.path.join(ROOT, f"data/{side}_images/*.bmp")))
+    img_files = []
+    for ext in ("*.bmp", "*.png", "*.jpg"):
+        img_files = sorted(glob.glob(os.path.join(ROOT, f"data/{side}_images/{ext}")))
+        if img_files:
+            break
     n_frames = min(len(detections), args.max_frames or len(detections))
+    if img_files:
+        n_frames = min(n_frames, len(img_files))
 
     tracks, done, next_id = [], [], 0
     for fi in range(n_frames):
         dets = [tuple(map(float, p)) for p in detections[fi]]
-        raw = cv2.imread(img_files[fi], 0)
+        raw = cv2.imread(img_files[fi], 0) if fi < len(img_files) else None
         cur_img = cv2.remap(raw, map1, map2, cv2.INTER_LINEAR).astype(np.float32) if raw is not None else None
 
         for t in tracks:
@@ -175,7 +181,10 @@ def track_side(side, det_pkl, out_pkl, args):
             t.update(dets[di])
             t.points[fi] = dets[di]
             t.last_seen = fi
-            t.template = extract_patch(cur_img, *dets[di]) if cur_img is not None else t.template
+            if cur_img is not None:
+                patch = extract_patch(cur_img, *dets[di])
+                if patch is not None:
+                    t.template = patch
             matched_t.add(gapless[si])
             used_d.add(di)
 
@@ -216,7 +225,9 @@ def track_side(side, det_pkl, out_pkl, args):
                 t.points[fi] = pos
                 t.last_seen = fi
                 t.misses = 0
-                t.template = extract_patch(cur_img, *pos)
+                patch = extract_patch(cur_img, *pos)
+                if patch is not None:
+                    t.template = patch
                 matched_t.add(gapped[si])
                 used_d.add(rem_idx[di])
 
@@ -257,6 +268,7 @@ def track_side(side, det_pkl, out_pkl, args):
     lens = np.array([len(t.points) for t in out]) if out else np.array([0])
     print(f"{side}: 轨迹 {len(out)} 条 | 长≥20: {(lens >= 20).sum()} | "
           f"长≥100: {(lens >= 100).sum()} | 中位长 {np.median(lens):.0f}")
+    os.makedirs(os.path.dirname(os.path.abspath(out_pkl)), exist_ok=True)
     with open(out_pkl, "wb") as f:
         pickle.dump(out, f)
     print(f"saved {out_pkl}")
@@ -274,7 +286,7 @@ def main():
     ap.add_argument("--gate-far", type=float, default=50.0)
     ap.add_argument("--ncc-thr", type=float, default=0.55)
     ap.add_argument("--no-foam", action="store_true",
-                    help="剔除 v3 meta 中 big_comp=1 的天然水沫检测点")
+                    help="剔除 v3 meta 中 big_comp>=1（巨型水沫团及带内分类水沫）的检测点")
     args = ap.parse_args()
     track_side("left", args.det_l, args.out_l, args)
     track_side("right", args.det_r, args.out_r, args)

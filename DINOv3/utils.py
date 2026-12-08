@@ -10,6 +10,17 @@ import torch
 import torch.nn.functional as F
 
 
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
+
+
+def normalize_dino_rgb(rgb: torch.Tensor) -> torch.Tensor:
+    """对 [0, 1] RGB 张量 [..., 3, H, W] 做标准 ImageNet 归一化（DINOv2/v3 预训练输入分布）。"""
+    mean = rgb.new_tensor(IMAGENET_MEAN).view(*([1] * (rgb.ndim - 3)), 3, 1, 1)
+    std = rgb.new_tensor(IMAGENET_STD).view(*([1] * (rgb.ndim - 3)), 3, 1, 1)
+    return (rgb - mean) / std
+
+
 def pad_to_patch_size(*tensors, patch_size=14):
     """Pad tensors so spatial dims are divisible by patch_size."""
     h, w = tensors[0].shape[-2:]

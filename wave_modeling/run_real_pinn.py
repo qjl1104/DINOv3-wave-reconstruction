@@ -283,6 +283,8 @@ def main():
     #   σ_ξ=0.5：ξ 跨度 ~2.8m ≈ 1.1λ(λ≈2.53m)，全域约 1.1 个波动周期 → 2σ≈1；
     #   σ_ζ=0.3：ζ 向变化缓慢；
     #   σ_t=8.0：t 跨度 19.98s × 0.79Hz ≈ 15.8 周期 → 2σ≈16；B 可学习。
+    # 固定模型初始化种子（确保 Fourier 特征 B 与 MLP 初始权重完全可复现）
+    torch.manual_seed(0)
     sigmas = (0.5, 0.3, 8.0) if rotated else (0.5, 0.5, 8.0)
     model = PINNWaveV2(bounds, c_init=c_init, learn_c=learn_c, sigmas=sigmas)
     model = train_pinn(model, xyt, eta_t, bounds, epochs=2500,
@@ -358,6 +360,8 @@ def main():
     torch.save({"model": model.state_dict(), "bounds": bounds,
                 "plane_centroid": c0, "plane_normal": n, "pca_vt": vt,
                 "learn_c": learn_c, "c_rec": c_rec, "r2_test": r2, "rmse_test": rmse,
+                "arch": {"hidden_layers": 3, "hidden_units": 64, "num_freqs": 128,
+                         "sigmas": sigmas, "learn_B": True},
                 # 传播坐标系旋转矩阵（未旋转时为单位阵）：预测前需先把
                 # 原始 (u,v) 右乘 rot.T 变换到 ξ-ζ 坐标
                 "rot": R if rotated else np.eye(2)},

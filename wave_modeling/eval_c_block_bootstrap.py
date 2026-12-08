@@ -128,6 +128,83 @@ def bootstrap_segment(tau_u, pairs, n_seg, n_rep, seed):
     return np.array(out)
 
 
+def _weighted_median(vals, weights):
+    """非负整数/实数权重下的加权中位数。"""
+    m = weights > 0
+    if not np.any(m):
+        return None
+    v, w = vals[m], weights[m]
+    order = np.argsort(v)
+    v, w = v[order], w[order]
+    cdf = np.cumsum(w) / w.sum()
+    return float(v[np.searchsorted(cdf, 0.5)])
+
+
+def _precompute_hilbert_slopes(frags, nvec):
+    """为每条片段预计算 Hilbert 解析相位斜率 s_phi 与沿波向位移斜率 s_xi（与
+    diag_hovmoller_xcorr.estimate_euler_freq 严格同口径），便于联合 bootstrap
+    同步重采样 f_E(k) = (s_phi + k·s_xi)/(2π) 与波数 k。"""
+    from scipy.signal import hilbert
+
+    n_u, n_v = float(nvec[0]), float(nvec[1])
+    n_seg = len(frags)
+    for min_n in (200, 120, 64):
+        s_phi = np.full(n_seg, np.nan)
+        s_xi = np.full(n_seg, np.nan)
+        drifts = np.full(n_seg, np.nan)
+        for idx, d in enumerate(frags):
+            fr_r = d["fr_raw"]
+            if len(fr_r) < min_n:
+                continue
+            xi_r = d["u_raw"] * n_u + d["v_raw"] * n_v
+            t_r = fr_r / FPS
+            drifts[idx] = float(np.polyfit(t_r, xi_r, 1)[0])
+            fr, et = d["fr"], d["et"]
+            if len(fr) >= max(min_n, 100):
+                xi_g = np.interp(fr, fr_r, xi_r)
+                phi = np.unwrap(np.angle(hilbert(et - et.mean())))
+                m = max(10, int(0.1 * len(fr)))
+                if len(fr) - 2 * m >= 30:
+                    t_m = fr[m:-m] / FPS
+                    s_phi[idx] = float(np.polyfit(t_m, phi[m:-m], 1)[0])
+                    s_xi[idx] = float(np.polyfit(t_m, xi_g[m:-m], 1)[0])
+        if np.isfinite(drifts).sum() >= 5:
+            break
+    return s_phi, s_xi, drifts
+
+
+def bootstrap_segment_joint(tau_u_L, f_L, frags, nvec, pairs, n_seg, n_rep, seed):
+    """片段级联合 cluster bootstrap：同一次重采样同时传播波数 k 与欧拉频率 f_E 的统计方差。"""
+    s_phi, s_xi, drifts = _precompute_hilbert_slopes(frags, nvec)
+    valid_h = np.isfinite(s_phi) & np.isfinite(s_xi)
+    valid_d = np.isfinite(drifts)
+    rng = np.random.default_rng(seed)
+    cs_out, fe_out = [], []
+    for _ in range(n_rep):
+        cnt = np.bincount(rng.integers(0, n_seg, size=n_seg), minlength=n_seg)
+        c_L_b = _fit_with_multiplicity(tau_u_L, pairs, cnt)
+        if c_L_b is None or c_L_b <= 0:
+            continue
+        lam_b = c_L_b / f_L
+        k_b = 2.0 * np.pi / lam_b
+        # Hilbert 欧拉频率同步重采样（严格线性恒等）
+        f_e_b = None
+        if valid_h.any():
+            fe_all = (s_phi[valid_h] + k_b * s_xi[valid_h]) / (2.0 * np.pi)
+            ok_band = (fe_all >= 0.5) & (fe_all <= 1.2)
+            if ok_band.any():
+                f_e_b = _weighted_median(fe_all[ok_band], cnt[valid_h][ok_band])
+        if f_e_b is None and valid_d.any():
+            u_b = _weighted_median(drifts[valid_d], cnt[valid_d])
+            if u_b is not None:
+                f_e_b = f_L + k_b * u_b / (2.0 * np.pi)
+        if f_e_b is None:
+            continue
+        cs_out.append(lam_b * f_e_b)
+        fe_out.append(f_e_b)
+    return np.array(cs_out), np.array(fe_out)
+
+
 def bootstrap_block(tau_u, pairs, blk_of_seg, n_rep, seed):
     """时间块 bootstrap：有放回抽 K 个时间块，块内全部片段共享块重数。"""
     n_blk = int(blk_of_seg.max()) + 1
@@ -190,9 +267,12 @@ def main():
           f"拉格朗日 c_L={cs_out['c_L']:.0f}）| 方向 "
           f"({n2[0]:.3f},{n2[1]:.3f}) | 时滞残差 RMS {res_ms:.1f} ms")
 
-    # ---- 三种 bootstrap（统计不确定度；f_E/解缠绕固定，系统项另计）----
+    # ---- 三种 bootstrap + 联合 f_E 片段级 bootstrap（完整统计不确定度，系统误差另计）----
     cs_pair = bootstrap_pair(tau_u, pairs, N_BOOT_PAIR, SEED_PAIR)
     cs_seg = bootstrap_segment(tau_u, pairs, n_seg, N_BOOT_SEG, SEED_SEG)
+    cs_joint, fe_joint = bootstrap_segment_joint(
+        cs_out["tau_u_L"], f_L, frags, n2, pairs, n_seg, N_BOOT_SEG, SEED_SEG
+    )
 
     period_fr = FPS / f_E
     rows = []
@@ -210,6 +290,7 @@ def main():
 
     lo_p, hi_p = _ci(cs_pair)
     lo_s, hi_s = _ci(cs_seg)
+    lo_j, hi_j = _ci(cs_joint) if len(cs_joint) else (lo_s, hi_s)
 
     # ---- 对比表 ----
     print("\n========== 欧拉相速 c_E 的 95% 统计 CI 对比 ==========")
@@ -222,6 +303,11 @@ def main():
     print(f"{'片段级 cluster bootstrap':<34s} | "
           f"{len(cs_seg):>4d} | {np.median(cs_seg):>5.0f} | "
           f"{lo_s:>5.0f} | {hi_s:>5.0f} | {hi_s - lo_s:>4.0f}")
+    if len(cs_joint):
+        lo_fe, hi_fe = _ci(fe_joint)
+        print(f"{'片段级联合 bootstrap（含 f_E 方差）':<34s} | "
+              f"{len(cs_joint):>4d} | {np.median(cs_joint):>5.0f} | "
+              f"{lo_j:>5.0f} | {hi_j:>5.0f} | {hi_j - lo_j:>4.0f}")
     for name, n, med, lo, hi in rows:
         print(f"{name:<34s} | {n:>4d} | {med:>5.0f} | "
               f"{lo:>5.0f} | {hi:>5.0f} | {hi - lo:>4.0f}")
@@ -230,7 +316,11 @@ def main():
     print(f"[设计效应] 片段级/对级 CI 宽度比 "
           f"{(hi_s - lo_s) / max(hi_p - lo_p, 1e-9):.1f}× "
           f"⇒ 对级把有效样本量高估约 {deff:.0f} 倍")
-    print(f"[结论] c_E 统计不确定度 ≈ ±{(hi_s - lo_s) / 4:.0f} mm/s"
+    print(f"[结论] c_E 波数片段级 95% CI [{lo_s:.0f}, {hi_s:.0f}]（半宽 {(hi_s - lo_s) / 2:.1f}）；"
+          f"联合(含 f_E) 95% CI [{lo_j:.0f}, {hi_j:.0f}]（半宽 {(hi_j - lo_j) / 2:.1f}，"
+          f"f_E 95% CI [{lo_fe:.5f}, {hi_fe:.5f}] Hz；系统误差另计）"
+          if len(cs_joint) else
+          f"[结论] c_E 统计不确定度 ≈ ±{(hi_s - lo_s) / 4:.0f} mm/s"
           f"（片段级 95% CI [{lo_s:.0f}, {hi_s:.0f}]，半宽 {(hi_s - lo_s) / 2:.0f}；系统误差另计）")
 
     # ---- 图 ----

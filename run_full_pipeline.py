@@ -38,8 +38,8 @@ ENV = dict(os.environ, PYTHONIOENCODING="utf-8")
 DET_V3 = {s: os.path.join(ROOT, f"data/detections/detections_{s}_v3.pkl") for s in ("left", "right")}
 TRAJ2D = {s: os.path.join(ROOT, f"data/trajectories/trajectories_2d_{s}_v3nf.pkl") for s in ("left", "right")}
 TRAJ2D_JC = {s: os.path.join(ROOT, f"data/trajectories/trajectories_2d_{s}_v3nf_jumpcut.pkl") for s in ("left", "right")}
-DESC = {s: os.path.join(ROOT, f"DINOv3/desc_v3nftracks_{s}.pkl") for s in ("left", "right")}
 TRAJ_3D = os.path.join(ROOT, "data/trajectories/trajectories_3d_v3nf_hung_dino.pkl")
+CALIB = os.path.join(ROOT, "camera_calibration/params/stereo_calib_params_from_matlab_full.npz")
 REAL_RUN = os.path.join(ROOT, "wave_modeling/real_run")
 PINN_PT = os.path.join(REAL_RUN, "pinn_real.pt")
 FINAL_PNG = os.path.join(REAL_RUN, "final_result.png")
@@ -88,8 +88,14 @@ def main():
     t_start = time.time()
     backup_baseline()
 
-    imgs = {s: [os.path.join(ROOT, f"data/{s}_images", f)
-                for f in os.listdir(os.path.join(ROOT, f"data/{s}_images"))] for s in ("left", "right")}
+    if not os.path.exists(CALIB):
+        sys.exit(f"[错误] 缺少标定文件: {CALIB}（请先运行 camera_calibration/calibrate_matlab_full.py）")
+    imgs = {}
+    for s in ("left", "right"):
+        img_dir = os.path.join(ROOT, f"data/{s}_images")
+        if not os.path.isdir(img_dir):
+            sys.exit(f"[错误] 缺少图像目录: {img_dir}")
+        imgs[s] = [os.path.join(img_dir, f) for f in os.listdir(img_dir)]
 
     # [0] v3 检测
     if stale(DET_V3.values(), sum(imgs.values(), [])):

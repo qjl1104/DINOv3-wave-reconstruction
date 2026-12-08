@@ -75,19 +75,19 @@ def load_detections(side, version="v1"):
 
 
 @st.cache_data
-def load_tracks2d(side, variant="v3app"):
+def load_tracks2d(side, variant="v3nf"):
     with open(os.path.join(ROOT, f"data/trajectories/trajectories_2d_{side}_{variant}_jumpcut.pkl"), "rb") as f:
         return pickle.load(f)
 
 
 @st.cache_data
-def load_traj3d(variant="v3app_hung"):
+def load_traj3d(variant="v3nf_hung"):
     with open(os.path.join(ROOT, f"data/trajectories/trajectories_3d_{variant}_dino.pkl"), "rb") as f:
         return pickle.load(f)
 
 
-TRAJ2D_VARIANTS = {"v3app (含泡沫)": "v3app", "v3nf (泡沫过滤)": "v3nf"}
-TRAJ3D_VARIANTS = {"v3app_hung (含泡沫)": "v3app_hung", "v3nf_hung (泡沫过滤)": "v3nf_hung"}
+TRAJ2D_VARIANTS = {"v3nf (泡沫过滤, 生产)": "v3nf", "v3app (含泡沫, 对照)": "v3app"}
+TRAJ3D_VARIANTS = {"v3nf_hung (泡沫过滤, 生产)": "v3nf_hung", "v3app_hung (含泡沫, 对照)": "v3app_hung"}
 
 
 @st.cache_data
@@ -216,14 +216,12 @@ def tab_overview():
 若产物的修改时间早于其输入（红色），说明该环节在输入更新后未重跑，看到的图是旧数据。""")
 
     chain = [
-        ("2D 轨迹 jumpcut (左)", TRAJ2D["left"], []),
-        ("2D 轨迹 jumpcut (右)", TRAJ2D["right"], []),
-        ("DINO 描述子 (左, 生产 v3nf)", os.path.join(ROOT, "DINOv3/desc_v3nftracks_left.pkl"), [TRAJ2D["left"]]),
-        ("DINO 描述子 (右, 生产 v3nf)", os.path.join(ROOT, "DINOv3/desc_v3nftracks_right.pkl"), [TRAJ2D["right"]]),
-        ("DINO 描述子 (左, 对照 v3app)", os.path.join(ROOT, "DINOv3/desc_v3apptracks_left.pkl"), [TRAJ2D["left"]]),
-        ("DINO 描述子 (右, 对照 v3app)", os.path.join(ROOT, "DINOv3/desc_v3apptracks_right.pkl"), [TRAJ2D["right"]]),
-        ("3D 轨迹 (v3nf_hung)", TRAJ3D, [TRAJ2D["left"], TRAJ2D["right"]]),
-        ("PINN 模型", PINN_PT, [TRAJ3D]),
+        ("v3 检测 (左)", os.path.join(ROOT, "data/detections/detections_left_v3.pkl"), []),
+        ("v3 检测 (右)", os.path.join(ROOT, "data/detections/detections_right_v3.pkl"), []),
+        ("2D 轨迹 jumpcut (左)", TRAJ2D["left"], [os.path.join(ROOT, "data/detections/detections_left_v3.pkl")]),
+        ("2D 轨迹 jumpcut (右)", TRAJ2D["right"], [os.path.join(ROOT, "data/detections/detections_right_v3.pkl")]),
+        ("3D 轨迹 (v3nf_hung, 生产)", TRAJ3D, [TRAJ2D["left"], TRAJ2D["right"]]),
+        ("PINN 模型 (learn_c=True)", PINN_PT, [TRAJ3D]),
         ("最终场 npz", FIELD_NPZ, [PINN_PT]),
         ("最终成果图", os.path.join(REAL_RUN, "final_result.png"), [PINN_PT]),
         ("工序画廊 stage4", os.path.join(ROOT, "data/visualization/stage4_matches.png"), [TRAJ3D]),
@@ -307,6 +305,9 @@ def tab_detection():
     if version == "v3" and metas is not None:
         hide_foam = st.checkbox("隐藏水沫（big_comp≥1，等同生产 --no-foam 视图）", value=True)
     rect = rect_frame(side, frame0, gray=False)
+    if rect is None:
+        st.warning(f"无法读取 {side} 帧 {frame0} 图像")
+        return
     pts = dets[frame0]
     mm = metas[frame0] if metas is not None else None
     n_clean, n_foam = 0, 0
@@ -337,10 +338,13 @@ def tab_detection():
         n_seg = st.number_input("片段长度（帧）", 50, 1000, 200, 50, key="det_seglen")
         if st.button("渲染并播放", key="det_vid_btn"):
             vpath = os.path.join(ROOT, f"data/visualization/det_preview_{side}_{version}.mp4")
+            os.makedirs(os.path.dirname(vpath), exist_ok=True)
             with st.spinner(f"渲染 {n_seg} 帧..."):
                 vw = None
                 for f0 in range(min(int(n_seg), len(dets))):
                     frm = rect_frame(side, f0, gray=False)
+                    if frm is None:
+                        continue
                     pm = metas[f0] if metas is not None else None
                     for k, (x, y) in enumerate(dets[f0]):
                         big = int(pm[k][3]) if (pm is not None and len(pm) > k and len(pm[k]) >= 4) else 0
@@ -380,13 +384,16 @@ def tab_tracks2d():
         st.markdown("叠加图（随机染色，最多 400 条）")
         max_show = st.slider("显示条数", 50, len(tracks), min(400, len(tracks)))
         rect = rect_frame(side, 0, gray=False)
-        rng = np.random.default_rng(0)
-        for t in tracks[:max_show]:
-            fr = sorted(t.points)
-            pts = np.array([t.points[k] for k in fr], np.int32)
-            col = tuple(int(c) for c in rng.integers(60, 255, 3))
-            cv2.polylines(rect, [pts], False, col, 1, cv2.LINE_AA)
-        st.image(bgr2rgb(rect), caption="点团/短弧=好；游走长线=身份污染", width='stretch')
+        if rect is None:
+            st.warning(f"无法读取 {side} 第 0 帧图像")
+        else:
+            rng = np.random.default_rng(0)
+            for t in tracks[:max_show]:
+                fr = sorted(t.points)
+                pts = np.array([t.points[k] for k in fr], np.int32)
+                col = tuple(int(c) for c in rng.integers(60, 255, 3))
+                cv2.polylines(rect, [pts], False, col, 1, cv2.LINE_AA)
+            st.image(bgr2rgb(rect), caption="点团/短弧=好；游走长线=身份污染", width='stretch')
 
     st.subheader("单轨迹检查器")
     order = np.argsort(-lens)
@@ -461,6 +468,9 @@ def tab_matching():
 
     L = rect_frame("left", frame, gray=False)
     Rr = rect_frame("right", frame, gray=False)
+    if L is None or Rr is None:
+        st.warning(f"无法读取帧 {frame} 左右图像")
+        return
     both = np.hstack([L, Rr])
     W = L.shape[1]
     n_show = st.slider("显示连线数", 10, min(200, len(pl)), min(60, len(pl)))
@@ -521,26 +531,34 @@ def tab_pointcloud():
         st.plotly_chart(fig, width='stretch')
         st.caption("看点：点云应呈一张平滑起伏的面；离面飞点=误匹配或三角化失败。")
     else:
-        # 单帧波剖面：PCA 面内坐标 + 逐片段去中位 + 沿实测传播向 ξ
+        # 单帧波剖面：复用训练 PCA 基底 + 按整条轨迹求中位数去偏 + 沿实测传播向 ξ
         ck = None
         if os.path.exists(PINN_PT):
             import torch
             ck = torch.load(PINN_PT, map_location="cpu", weights_only=False)
-        pts_frame_segs = [t[t[:, 0] == frame0] for t in trajs if np.any(t[:, 0] == frame0)]
         pts_all = np.vstack([t[:, 1:4] for t in trajs if len(t)])
-        c, nvec = fit_plane(pts_all)
-        _, vt = plane_vt(pts_all)
-        if ck is not None and "rot" in ck:
-            n2 = np.asarray(ck["rot"])[0]
+        if ck is not None and "pca_vt" in ck and "plane_centroid" in ck:
+            c = np.asarray(ck["plane_centroid"], dtype=np.float64)
+            vt = np.asarray(ck["pca_vt"], dtype=np.float64)
+            nvec = vt[2]
         else:
-            n2 = vt[0][:2]
+            c, nvec = fit_plane(pts_all)
+            _, vt = plane_vt(pts_all)
+        if ck is not None and "rot" in ck:
+            n2 = np.asarray(ck["rot"], dtype=np.float64)[0]
+        else:
+            n2 = np.array([1.0, 0.0], dtype=np.float64)
         xs, ys = [], []
-        for s in pts_frame_segs:
-            d = s[:, 1:4] - c
-            eta = d @ nvec
-            uv = np.c_[d @ vt[0], d @ vt[1]]
-            xs += list(uv @ n2)
-            ys += list(eta - np.median(eta))
+        for t in trajs:
+            sel = (t[:, 0] == frame0)
+            if not np.any(sel):
+                continue
+            d_all = t[:, 1:4] - c
+            eta_all = d_all @ nvec
+            eta_med = float(np.median(eta_all))
+            uv_sel = np.c_[d_all[sel] @ vt[0], d_all[sel] @ vt[1]]
+            xs += list(uv_sel @ n2)
+            ys += list(eta_all[sel] - eta_med)
         xs, ys = np.array(xs), np.array(ys)
         fig = go.Figure(go.Scatter(x=xs, y=ys, mode="markers", name="数据"))
         if len(xs) > 10:
@@ -568,29 +586,33 @@ def tab_pointcloud():
 
 def tab_judge():
     st.header("⑥ 互谱相位裁判")
-    st.markdown("互谱相位法从轨迹对自身测相速度 c 与传播方向，不依赖 PINN、不依赖浪高仪，"
-                "是全链路的内生裁判。理论相速：**1976 mm/s @ 名义 0.79Hz**；本窗口实测主频 0.783Hz"
-                "的线性深水色散为 **1993 mm/s**（当前生产基线 1992 与之吻合，残余 -0.05%）。")
+    st.markdown("互谱相位法从轨迹对的重叠窗口平均位置测波数与传播方向，结合漂移/Hilbert 分离欧拉频率 "
+                "`f_E = 0.7898 Hz`（与浪高仪 `0.78994 Hz` 吻合到 10⁻⁴ Hz）。三阶深水 Stokes 理论相速：**1997 mm/s**，"
+                "线性深水理论 **1977 mm/s**（当前 2026-12-08 物理修复生产基线 `c_E = 1996 mm/s`，偏 Stokes −0.09%）。")
 
-    st.subheader("泡沫影响 A/B 对比（eval_tracks 同一杆秤）")
-    # 生产行三个计数（段数/点数/长段）直接由当前 pkl 现算，避免与磁盘产物脱节
+    st.subheader("泡沫影响与版本演进对比（eval_tracks 同一杆秤）")
+    # 生产行计数与 PINN R² 直接由当前磁盘产物现算，避免与磁盘脱节
     _prod = load_traj3d("v3nf_hung")
     _n30 = sum(1 for x in _prod if len(x) >= 30)
-    _npts = sum(len(x) for x in _prod)
+    _npts = sum(len(x) for x in _prod if len(x) >= 30)
     _n100 = sum(1 for x in _prod if len(x) >= 100)
+    _r2_str = "0.9732"
+    if os.path.exists(PINN_PT):
+        import torch
+        _ck = torch.load(PINN_PT, map_location="cpu", weights_only=False)
+        if "r2_test" in _ck:
+            _r2_str = f"{float(_ck['r2_test']):.4f}"
     st.table({
-        "指标": ["3D 段数(≥30帧)", "总 3D 点数", "≥100帧片段", "主峰率", "有效测速对",
-               "c (mm/s)", "95% CI", "PINN 留出 R²"],
-        "v1 旧生产(严格检测)": ["190", "10747", "21", "71%", "88", "2033 (+2.9%)", "[2000,2070]", "0.456"],
-        "v3 含泡沫(对照组)": ["1474", "335819", "421", "93%", "97471", "2007 (+1.6%)", "[2006,2008]", "0.854"],
-        "v3nf 泡沫过滤+带内分类(生产)": [f"{_n30}", f"{_npts}", f"{_n100}", "94%", "70135",
-                                   "1992 (-0.05%)", "[1982,2002]", "0.964"],
-        "DINO门控(对照,多对一)": ["2578", "472396", "841", "88%", "287092", "1997 (+1.1%)", "[1996,1997]", "—"],
+        "指标": ["3D 段数(≥30帧)", "总 3D 点数(≥30帧)", "≥100帧片段", "主峰率", "相位残差 RMS",
+               "欧拉 c_E (mm/s)", "片段级 95% CI", "PINN 留出 R²"],
+        "v1 旧生产(历史口径)": ["190", "10747", "21", "71%", "24 ms", "2033*", "[2000,2070]*", "0.456"],
+        "v3 含泡沫(历史对照组)": ["1474", "335819", "421", "93%", "—", "2007*", "[2006,2008]*", "0.854"],
+        "v3nf 物理修复(2026-12-08 生产)": [f"{_n30}", f"{_npts}", f"{_n100}", "100%", "14.9 ms",
+                                    "1996 (-0.09% Stokes)", "[1993,1998]", _r2_str],
+        "DINO门控(历史多对一对照)": ["2578", "472396", "841", "88%", "61 ms", "1997*", "[1996,1997]*", "—"],
     })
-    st.caption("判据核验：连通域≥1500px² 拒天然水沫团（精度100%）；亮度判据已被数据推翻，未使用。"
-               "生产行三个计数（段数/点数/长段）由当前 pkl 现算；主峰率/有效测速对/c/CI/R² 为 eval_tracks "
-               "输出口径，与原始 pkl 直计略有出入属正常。除生产行外其余比较行仍为口径修正前的旧值，"
-               "仅作相对趋势参考。下方按钮用已修复的 eval_tracks 实跑为准。")
+    st.caption("注：带 * 列为 2026-07/08 历史口径（未改窗口平均位置/未分离欧拉系/对级 CI），仅作演进趋势参考；"
+               "生产行计数与 R² 实时读取当前磁盘产物，下方按钮可随时用当前新版 eval_tracks 实跑重算。")
 
     ds = st.radio("选择裁判对象", ["生产基线 v3nf_hung(泡沫过滤)", "对照组 v3app_hung(含泡沫)"],
                   horizontal=True, key="judge_ds")
@@ -708,7 +730,7 @@ def tab_reference():
         "造波理论值": ["40.0", "0.79", "2.51157", "2.5017"],
         "浪高仪 50s(严)": ["40.09988", "0.78994", "2.51119", "-"],
         "严志勇双目 2959 帧": ["40.45338 ± 0.53", "0.782175", "2.46206 ± 0.03", "-"],
-        "本项目目标": ["≈40（当前 PINN 中心 39.0）", "0.79", "-", "≈2.5"],
+        "本项目目标": ["≈40（当前 PINN 中心 39.2）", "0.79（实测欧拉 0.7898）", "-", "≈2.53（三阶 Stokes）"],
     })
     st.caption("来源：yan2021_reference_values.json。误差基准（严 vs 浪高仪）：波幅 0.88% / 波数 1.96% / 频率 0.98%。")
 

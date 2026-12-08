@@ -32,6 +32,7 @@ from tqdm import tqdm
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from config import Config, check_path
+from utils import normalize_dino_rgb
 
 try:
     from transformers import AutoModel
@@ -157,9 +158,9 @@ def main():
         r_rgb_padded, _ = pad_to_patch(r_rgb_t, patch_size)
 
         with torch.no_grad():
-            with torch.amp.autocast('cuda', dtype=torch.bfloat16):
-                l_feat = dino(l_rgb_padded.to(device)).last_hidden_state
-                r_feat = dino(r_rgb_padded.to(device)).last_hidden_state
+            with torch.amp.autocast('cuda', dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+                l_feat = dino(normalize_dino_rgb(l_rgb_padded.to(device))).last_hidden_state
+                r_feat = dino(normalize_dino_rgb(r_rgb_padded.to(device))).last_hidden_state
 
         _, _, H_pad, W_pad = l_rgb_padded.shape
         n_patches_h = H_pad // patch_size
