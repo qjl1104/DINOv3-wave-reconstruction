@@ -10,8 +10,8 @@
       → data/trajectories/trajectories_2d_{side}_v3nf.pkl
   [2] 物理跳切清洗（clean_tracks_jumpcut.py：5px 单帧 / 2.5px·gap+2）
       → data/trajectories/trajectories_2d_{side}_v3nf_jumpcut.pkl
-  [3] 跨相机几何匹配（rematch_dino_v2.py --hung-only：自适应时变极线漂移
-      dy0(t) + 视差平面 + 匈牙利一对一，不依赖 DINO 描述子）
+  [3] 跨相机几何匹配（rematch_dino_v2.py --hung-only：零先验自动平均液面视差平面
+      + 自适应波幅容差 + 时变极线漂移 dy0(t) + 匈牙利一对一，不依赖 DINO 描述子）
       → data/trajectories/trajectories_3d_v3nf_hung_dino.pkl
   [4] 相干性与基线评估（eval_tracks.py 欧拉/拉格朗日互谱 + eval_planewave_baseline.py）
   [5] 方向先验 PINN（run_real_pinn.py：默认 learn_c=True 自主反演相速）
@@ -124,7 +124,7 @@ def main():
 
     # [3] 跨相机几何匹配（匈牙利一对一，不依赖 DINO 描述子；DINO 消融对比见 rematch_dino_v2.py 不加 --hung-only）
     if stale([TRAJ_3D], list(TRAJ2D_JC.values())):
-        run("3/6 跨相机匹配（极线漂移校正 + 视差平面 + 匈牙利 1-to-1）",
+        run("3/6 跨相机匹配（零先验自动视差平面 + 极线漂移校正 + 匈牙利 1-to-1）",
             [PY, "rematch_dino_v2.py", TRAJ2D_JC["left"], TRAJ2D_JC["right"],
              TRAJ_3D, "--hung-only"],
             cwd=os.path.join(ROOT, "particle_processing"))

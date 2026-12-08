@@ -34,7 +34,7 @@ for _n in ["Track", "UltraTrack", "WaveParticleTrack", "StrictTrack",
     setattr(__main__, _n, getattr(rr, _n))
 __main__.RobustKalmanFilter = type("RobustKalmanFilter", (rr.SimpleKalmanFilter,), {})
 
-DISP_PLANE = rr.DISP_PLANE
+DISP_PLANE = rr.DISP_PLANE  # None 时在匹配页签由当前 3D 轨迹自洽拟合平均液面视差平面
 DISP_PLANE_TOL = rr.DISP_PLANE_TOL
 
 CALIB = os.path.join(ROOT, "camera_calibration/params/stereo_calib_params_from_matlab_full.npz")
@@ -485,17 +485,30 @@ def tab_matching():
 
     dy = pl[:, 1] - pr[:, 1]
     disp = pl[:, 0] - pr[:, 0]
-    d_pred = DISP_PLANE[0] * pl[:, 0] + DISP_PLANE[1] * pl[:, 1] + DISP_PLANE[2]
+    plane = DISP_PLANE
+    if plane is None:
+        # 由当前 3D 轨迹抽样重投影点自洽拟合平均液面视差平面（无硬编码先验）
+        pts_fit = np.vstack([t[::max(1, len(t) // 10), 1:4] for t in trajs if len(t) >= 5])
+        xr_fit = pts_fit @ R1.T
+        hl_f = xr_fit @ K_rect.T
+        pl_f = hl_f[:, :2] / hl_f[:, 2:3]
+        hr_f = (xr_fit + t_rect) @ K_rect.T
+        pr_f = hr_f[:, :2] / hr_f[:, 2:3]
+        A_f = np.c_[pl_f[:, 0], pl_f[:, 1], np.ones(len(pl_f))]
+        plane, *_ = np.linalg.lstsq(A_f, pl_f[:, 0] - pr_f[:, 0], rcond=None)
+    d_pred = plane[0] * pl[:, 0] + plane[1] * pl[:, 1] + plane[2]
     col1, col2, c3 = st.columns(3)
     col1.metric("|dy| 中位", f"{np.median(np.abs(dy)):.2f} px", help="矫正质量；应 < 3 px")
     col2.metric("视差 std", f"{disp.std():.2f} px", help="深度近似不变 → 视差应近恒定")
+    tol_str = f"±{DISP_PLANE_TOL:.1f} px" if DISP_PLANE_TOL is not None else "自适应(P90波幅+3·MAD)"
     c3.metric("视差-平面预测 偏差中位",
               f"{np.median(disp - d_pred):.2f} px",
-              help=f"DISP_PLANE 先验容差 ±{DISP_PLANE_TOL:.0f} px")
+              help=f"平均液面视差平面容差 {tol_str} "
+                   f"(d={plane[0]:.3e}x{plane[1]:+.3e}y{plane[2]:+.1f})")
     import plotly.graph_objects as go
     fig = go.Figure()
     fig.add_trace(go.Histogram(x=disp - d_pred, nbinsx=40, name="disp − plane_pred"))
-    fig.update_layout(title="视差相对 DISP_PLANE 预测的偏差分布（应集中在 0 附近）",
+    fig.update_layout(title="视差相对平均液面平面的偏差分布（应集中在 0 附近）",
                       height=300)
     st.plotly_chart(fig, width='stretch')
     frame_player_tick("m", frames_sorted[:200], fps)

@@ -45,6 +45,16 @@ def extended_candidates(rect_left, rect_right, td_l, td_r):
     ext = []
     pos_l = [{f: k for k, f in enumerate(fl)} for fl, _ in rect_left]
     pos_r = [{f: k for k, f in enumerate(fr)} for fr, _ in rect_right]
+    active_plane = (
+        rr.DISP_PLANE if rr.DISP_PLANE is not None
+        else getattr(rr, "LAST_DISP_PLANE", None)
+    )
+    active_tol = (
+        rr.DISP_PLANE_TOL if rr.DISP_PLANE_TOL is not None
+        else getattr(rr, "LAST_DISP_PLANE_TOL", None)
+    )
+    use_auto = (rr.DISP_PLANE is None and getattr(rr, "DISP_PLANE_AUTO", False))
+    d_lo, d_hi = getattr(rr, "AUTO_DISP_RANGE", rr.DISP_RANGE) if use_auto else rr.DISP_RANGE
     for i, (fl, pl) in enumerate(rect_left):
         fset_l = set(fl)
         for j, (fr, pr) in enumerate(rect_right):
@@ -61,16 +71,15 @@ def extended_candidates(rect_left, rect_right, td_l, td_r):
             med_dy, med_disp, std_disp = np.median(np.abs(dy)), np.median(disp), disp.std()
             if med_dy > rr.MAX_MED_DY:
                 continue
-            if not (rr.DISP_RANGE[0] <= med_disp <= rr.DISP_RANGE[1]):
+            if not (d_lo <= med_disp <= d_hi):
                 continue
             if std_disp <= rr.MAX_DISP_STD or std_disp > RELAX_DISP_STD:
                 continue  # std ≤ MAX_DISP_STD 的已在几何候选里
-            if rr.DISP_PLANE is not None:
+            if active_plane is not None and active_tol is not None:
                 # 同 match_pairs：左片段矫正坐标均值处预测视差，超容差拒绝
                 mx, my = pl[il, 0].mean(), pl[il, 1].mean()
-                d_pred = (rr.DISP_PLANE[0] * mx + rr.DISP_PLANE[1] * my
-                          + rr.DISP_PLANE[2])
-                if abs(med_disp - d_pred) > rr.DISP_PLANE_TOL:
+                d_pred = active_plane[0] * mx + active_plane[1] * my + active_plane[2]
+                if abs(med_disp - d_pred) > active_tol:
                     continue
             sim, nsim = pair_dino_sim(td_l[i], td_r[j], common)
             ext.append(dict(i=i, j=j, st=(len(common), med_dy, med_disp, std_disp),

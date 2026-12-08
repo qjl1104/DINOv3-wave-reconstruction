@@ -17,18 +17,15 @@
   （实证：轨迹点 vs npz map 矫正图 blob 中位 1.74px、92%<3px；
   vs 原始图 blob >34px 无重合）。故 rectify_traj 直通不再 undistortPoints，
   triangulate_pairs 用矫正内参 K' 归一化、无畸变。
-- 长峰波上沿波峰（≈极线）方向的点对同相振荡：dy≈0 与视差恒定对【错误对】
-  同样成立，几何门在该方向欠约束；且错配在视差空间也聚成相干平面族
-  （宽窗候选 RANSAC 可见多个 ≥20 对 @3px 的假平面），必须用位置相关的
-  视差平面先验 DISP_PLANE 消歧。真家族经多重交叉验证确定为 d ≈ 565-781px
-  （Z ≈ 4.8-6.4m）：① 57 对 @3px 相干（残差中位 0.85px）；② 相速度
-  c = 2007mm/s、95%CI[1960,2063]（理论 1976，差 1.6%）；③ ≥300帧片段
-  100% 主峰 0.781Hz、振幅中位 37mm ≈ 波幅锚点；④ 原图标记物尺寸回归的
-  视差平面同构（x 斜率≈-0.01、y 斜率≈+0.36；30mm 标称直径反推需 ~22mm
-  有效可见直径，与半浸泡沫球一致）；⑤ 重投影误差中位 1.31px。
-  （早期"真视差 ~436px"基于垂直入射近似的单目相位反演 + 30mm 全可见
-  假设，经上述独立测量证伪；曾系统性接受的 ~871px 为串号错配族。）
-  平面系数重拟合用 fit_disp_plane.py。
+- 2026-12 零外部先验升级：移除硬编码的 SJTU 视差平面常数。长峰波沿波峰（≈极线）
+  方向 dy≈0 与视差近恒定对错配同样成立，仅用几何硬门会混入串号假平面；但真实
+  平均液面上的随机标记物点群在矫正双目像面上严格满足仿射视差平面
+  d(u, v) = a·u + b·v + c，且同一刚性双目系统的真匹配共享一致的极线偏移 dy0(t)。
+  默认（DISP_PLANE=None, DISP_PLANE_AUTO=True）直接从当前输入的左右 2D 轨迹
+  宽窗候选中，通过极线 dy 同带条件采样 RANSAC 最大化 ±3px 紧容差下的 1-to-1
+  独立轨迹数并两轮 ±5px 最小二乘精修，零外部先验（不依赖静水照、光轴交点、标定
+  板深度或圆片尺寸）自动锁定真实平均液面视差平面；亦支持外部显式传入 DISP_PLANE
+  或关闭自动估计用于消融对照。
 
 输出：data/trajectories/trajectories_3d_v2.pkl
     list[np.ndarray]，每条轨迹 shape (N, 4)：frame, X, Y, Z（单位随标定，mm）
@@ -60,17 +57,22 @@ COARSE_PLANE_TOL = 5.0  # 估计 dy0(t) 用的高置信视差平面容差 px
 DY0_BIN_FRAMES = 50     # 时变极线漂移 dy0(t) 分箱宽度（帧，50fps=1s）
 DY0_ADAPTIVE = True     # True：自适应估计 dy0(t)；False：退回 dy0=0（对照用）
 LAST_DY0_CURVE = None   # 最近一次 match_pairs 估计的 dy0(frame) 曲线（供 rematch_dino_common 同步去漂移）
-DISP_RANGE = (300, 1100)  # 视差合理范围（FoundationStereo 实测 413–1001 余量放宽）
+DISP_RANGE = (300, 1100)  # 固定视差平面模式下的视差范围（兼容旧配置）
+AUTO_DISP_RANGE = (50.0, 1800.0)  # 自动视差平面估计阶段的物理正视差宽窗（零场景先验）
 MAX_DISP_STD = 30.0     # 视差波动上限（波幅小 → 深度近似不变 → 视差近恒定）
 MIN_TRAJ_LEN = 30       # 参与匹配的最短轨迹
 DEPTH_RANGE = (2500, 10000)  # 三角化后中位深度合理范围 mm（FS 实测 3.7–9m 加余量）
 MAX_EXTENT_UV = 1500.0  # 单条轨迹水平跨度上限 mm（防 ID 串接）
 ACCEPT_MED_DY = 1.5     # 片段级接受的去漂移 |dy| 中位数上限 px
-# 视差平面先验（位置相关）：d_pred = a·x + b·y + c，在片段对的左图矫正坐标均值处评估。
-# 长峰波沿波峰（≈极线）方向 dy≈0/视差恒定对错配同样成立，几何门欠约束，用该先验消歧；
-# None 关闭。下方系数已经交叉验证确定（详见模块 docstring；重拟合用 fit_disp_plane.py）。
-DISP_PLANE = (-1.066372e-02, 3.550762e-01, 334.989789)
-DISP_PLANE_TOL = 15.0   # |med_disp − d_pred| 容差 px（真家族相干核 ~3px，错配族在 ±100px 以外）
+# 视差平面（位置相关）：d_pred = a·x + b·y + c，在片段对的左图矫正坐标均值处评估。
+# 默认 DISP_PLANE=None 且 DISP_PLANE_AUTO=True：零外部先验自动从当前左右 2D 轨迹 RANSAC 估计；
+# 显式设为三元组 (a, b, c) 时按外部给定平面过滤；二者均关时不做视差平面过滤。
+DISP_PLANE = None
+DISP_PLANE_AUTO = True
+DISP_PLANE_TOL = None   # None：自适应 TOL = max(5, P90(a_⊥) + 3·MAD_plane)；也可显式指定固定像素值
+DISP_PLANE_TOL_MIN = 5.0  # 自适应容差下限 px（静水/微浪防过紧）
+LAST_DISP_PLANE = None      # 最近一次 match_pairs 实际采用的视差平面系数（供下游共享）
+LAST_DISP_PLANE_TOL = None  # 最近一次 match_pairs 实际采用的视差平面容差 px（供下游共享）
 
 
 # ---------------- pickle 兼容桩类（轨迹对象的类定义在各 03 脚本里） ----------------
@@ -217,14 +219,211 @@ def _estimate_dy0_curve(coarse_items, max_frame):
     return curve
 
 
+def _estimate_disp_plane(wide_items, seed=0):
+    """零外部先验自动估计平均液面视差平面 d(u, v) = a·u + b·v + c。
+
+    物理依据（不依赖静水照、光轴交点、标定板深度或标记物尺寸）：
+    1. 随机撒布于自由面的标记物在跨多周期时间中位下退化为三维平均液面，
+       投影到矫正双目像面严格服从仿射视差平面，且水平视角缩放 ∂u_R/∂u_L = 1 - a
+       排除近掠射退化（|a| <= 0.7, |b| <= 1.5）；
+    2. 同一刚性双目系统的真匹配共享一致的极线垂直偏移 dy，故以 |dy - dy0| <= 2.0 px
+       作同带条件采样并在 ±3.0 px 紧容差下最大化 1-to-1 独立轨迹数，最后在全宽窗
+       候选中做两轮 ±5.0 px 1-to-1 最小二乘精修。"""
+    if len(wide_items) < 4:
+        print(f"[视差平面-自动] 宽窗候选不足 ({len(wide_items)} 对)，跳过平面过滤")
+        return None
+
+    Xa = np.array([[c["mx"], c["my"], 1.0] for c in wide_items], dtype=np.float64)
+    da = np.array([c["med_disp"] for c in wide_items], dtype=np.float64)
+    dya = np.array([c["med_dy_raw"] for c in wide_items], dtype=np.float64)
+    _, li_a = np.unique([c["i"] for c in wide_items], return_inverse=True)
+    _, rj_a = np.unique([c["j"] for c in wide_items], return_inverse=True)
+
+    # 稠密时用长重叠高纯度子集提速；稀疏（<=2000 候选）直接全集采样以防漏掉真匹配
+    hi_idx = np.array(
+        [k for k, c in enumerate(wide_items) if len(c["frames"]) >= 50 and c["std_disp"] <= 20.0],
+        dtype=int,
+    )
+    use_hi = (len(wide_items) > 2000 and len(hi_idx) >= 200)
+    if use_hi:
+        X, d, dy_v, li, rj = Xa[hi_idx], da[hi_idx], dya[hi_idx], li_a[hi_idx], rj_a[hi_idx]
+    else:
+        X, d, dy_v, li, rj = Xa, da, dya, li_a, rj_a
+
+    n = len(X)
+    ord_dy = np.argsort(dy_v)
+    X, d, dy_v, li, rj = X[ord_dy], d[ord_dy], dy_v[ord_dy], li[ord_dy], rj[ord_dy]
+    left_b = np.searchsorted(dy_v, dy_v - 2.0, side="left")
+    right_b = np.searchsorted(dy_v, dy_v + 2.0, side="right")
+
+    rng = np.random.default_rng(seed)
+    n_iter = 12000 if n <= 1000 else 4000
+    batch = 512
+    best_key = (-1, -1, -1e9)
+    best_coef = None
+
+    for start in range(0, n_iter, batch):
+        bs = min(batch, n_iter - start)
+        i0 = rng.integers(0, n, size=bs)
+        lo, hi = left_b[i0], right_b[i0]
+        span = hi - lo
+        ok = span >= 3
+        if not ok.any():
+            continue
+        i0, lo, span = i0[ok], lo[ok], span[ok]
+        i1 = lo + rng.integers(0, span)
+        i2 = lo + rng.integers(0, span)
+        ok2 = (
+            (i0 != i1) & (i0 != i2) & (i1 != i2)
+            & (li[i0] != li[i1]) & (li[i0] != li[i2]) & (li[i1] != li[i2])
+            & (rj[i0] != rj[i1]) & (rj[i0] != rj[i2]) & (rj[i1] != rj[i2])
+        )
+        if not ok2.any():
+            continue
+        idx = np.stack([i0[ok2], i1[ok2], i2[ok2]], axis=1)
+        A = X[idx]
+        ok3 = np.abs(np.linalg.det(A)) >= 1e-3
+        if not ok3.any():
+            continue
+        coefs = np.linalg.solve(A[ok3], d[idx[ok3]][..., None])[..., 0]
+        ok4 = (np.abs(coefs[:, 0]) <= 0.7) & (np.abs(coefs[:, 1]) <= 1.5)
+        if not ok4.any():
+            continue
+        coefs = coefs[ok4]
+
+        res_mat = np.abs(X @ coefs.T - d[:, None])
+        in_mat = res_mat <= 3.0
+        counts = in_mat.sum(axis=0)
+        cand_cols = np.where(counts >= max(4, best_key[0]))[0]
+        for col in cand_cols:
+            m = in_mat[:, col]
+            dy_med = float(np.median(dy_v[m]))
+            m_dy = m & (np.abs(dy_v - dy_med) <= 2.0)
+            if int(m_dy.sum()) < best_key[0]:
+                continue
+            cnt_dy = min(
+                int(np.count_nonzero(np.bincount(li[m_dy]))),
+                int(np.count_nonzero(np.bincount(rj[m_dy]))),
+            )
+            if cnt_dy < best_key[0]:
+                continue
+            cnt = min(
+                int(np.count_nonzero(np.bincount(li[m]))),
+                int(np.count_nonzero(np.bincount(rj[m]))),
+            )
+            key = (cnt_dy, cnt, -float(np.median(res_mat[m_dy, col])))
+            if key > best_key:
+                best_key = key
+                best_coef = coefs[col]
+
+    if best_coef is None or best_key[0] < 4:
+        print(f"[视差平面-自动] RANSAC 未找到足够 1-to-1 内点 (best={best_key[0]})，跳过平面过滤")
+        return None
+
+    # 两轮全宽窗 1-to-1 最小二乘精修（±5.0 px 视差 + ±2.5 px dy 一致性）
+    coef = best_coef
+    res0 = np.abs(Xa @ coef - da)
+    m0 = res0 <= 3.0
+    dy_med = float(np.median(dya[m0])) if m0.any() else float(np.median(dya))
+    keep = []
+    for _ in range(2):
+        res = np.abs(Xa @ coef - da)
+        order = np.argsort(res)
+        ul, ur, keep = set(), set(), []
+        for k in order:
+            if res[k] > 5.0:
+                break
+            if abs(dya[k] - dy_med) > 2.5:
+                continue
+            ci, cj = wide_items[k]["i"], wide_items[k]["j"]
+            if ci in ul or cj in ur:
+                continue
+            ul.add(ci)
+            ur.add(cj)
+            keep.append(k)
+        if len(keep) < 4:
+            break
+        coef, *_ = np.linalg.lstsq(Xa[keep], da[keep], rcond=None)
+        dy_med = float(np.median(dya[keep]))
+
+    if len(keep) < 4:
+        print(f"[视差平面-自动] 精修内点不足 ({len(keep)} 对)，跳过平面过滤")
+        return None
+
+    res_f = np.abs(Xa[keep] @ coef - da[keep])
+    plane = (float(coef[0]), float(coef[1]), float(coef[2]))
+    pool_tag = "长重叠高纯度池" if use_hi else "全宽窗池"
+    print(
+        f"[视差平面-自动] d = {plane[0]:.3e}·x {plane[1]:+.3e}·y {plane[2]:+.1f} "
+        f"({pool_tag} {n}/{len(wide_items)}, ±3px 1-to-1={best_key[0]} 对, "
+        f"±5px 精修={len(keep)} 对, 残差中位 {np.median(res_f):.2f}px)"
+    )
+    return plane
+
+
+def _estimate_plane_tol(plane, wide_items, rect_left, rect_right, pos_l, pos_r):
+    """由当前平均液面平面的 1-to-1 高置信内点自洽估计视差走廊半宽：
+        TOL = max(DISP_PLANE_TOL_MIN, P90(a_⊥) + 3 * MAD_plane)
+    其中 r_k(t) = d_k(t) - (a·u_k(t) + b·v_k(t) + c) 为逐帧扣去平均液面后的纯波浪
+    视差高程投影，a_⊥ = 0.5 * (P95(r_k) - P5(r_k)) 为单侧视差波幅，MAD_plane 为平面
+    拟合与标定残差尺度。换不同波高或相机距时自动按物理幅度缩放，无需手调像素阈值。"""
+    pa, pb, pc = plane
+    scored = []
+    for c in wide_items:
+        pe = abs(c["med_disp"] - (pa * c["mx"] + pb * c["my"] + pc))
+        if pe <= COARSE_PLANE_TOL:
+            scored.append((pe, c))
+    scored.sort(key=lambda x: x[0])
+
+    # 按残差升序贪心取 1-to-1 高置信内点，防同极线多候选混入
+    ul, ur, inliers, res_list = set(), set(), [], []
+    for pe, c in scored:
+        if c["i"] in ul or c["j"] in ur:
+            continue
+        ul.add(c["i"])
+        ur.add(c["j"])
+        inliers.append(c)
+        res_list.append(pe)
+
+    if len(inliers) < 4:
+        fallback = 12.0
+        print(f"[视差容差-自动] 高置信内点不足 ({len(inliers)} 对)，回退 TOL = {fallback:.1f}px")
+        return fallback
+
+    mad_plane = 1.4826 * float(np.median(res_list))
+    long_inliers = [c for c in inliers if len(c["frames"]) >= 50]
+    amp_items = long_inliers if len(long_inliers) >= 5 else inliers
+
+    wave_amps = []
+    for c in amp_items:
+        i, j, frames = c["i"], c["j"], c["frames"]
+        pl, pr = rect_left[i][1], rect_right[j][1]
+        il = [pos_l[i][int(f)] for f in frames]
+        ir = [pos_r[j][int(f)] for f in frames]
+        u, v = pl[il, 0], pl[il, 1]
+        r = (u - pr[ir, 0]) - (pa * u + pb * v + pc)
+        wave_amps.append(0.5 * float(np.percentile(r, 95) - np.percentile(r, 5)))
+
+    a_p90 = float(np.percentile(wave_amps, 90))
+    tol = max(DISP_PLANE_TOL_MIN, a_p90 + 3.0 * mad_plane)
+    print(
+        f"[视差容差-自动] TOL = {tol:.1f}px "
+        f"(P90 波幅 a_⊥={a_p90:.2f}px + 3×MAD {3.0 * mad_plane:.2f}px，"
+        f"内点 {len(amp_items)}/{len(inliers)} 对)"
+    )
+    return float(tol)
+
+
 def match_pairs(rect_left, rect_right):
     """rect_*: list of (frames, pts[N,2])。返回 [(iL, jR, stats)]。
-    两阶段匹配（2026-12-08 升级）：
-    1. 粗筛并由高置信对自适应估计时变极线垂直偏移 dy0(t)；
-    2. 按去漂移残差 |dy − dy0(t)| ≤ MAX_MED_DY 精筛并做匈牙利 1-to-1 指派。"""
+    三阶段零先验匹配（2026-12 升级）：
+    1. 宽窗扫描并自动 RANSAC 估计平均液面视差平面（或采用外部给定 DISP_PLANE）；
+    2. 由视差平面内高置信对自适应估计时变极线垂直偏移 dy0(t)；
+    3. 按去漂移残差 |dy − dy0(t)| ≤ MAX_MED_DY 精筛并做匈牙利 1-to-1 指派。"""
     nL, nR = len(rect_left), len(rect_right)
     pos_l = [{f: k for k, f in enumerate(fl)} for fl, _ in rect_left]
     pos_r = [{f: k for k, f in enumerate(fr)} for fr, _ in rect_right]
+    fsets_r = [set(fr) for fr, _ in rect_right]
     max_frame = 0
     for fl, _ in rect_left:
         if fl:
@@ -233,15 +432,44 @@ def match_pairs(rect_left, rect_right):
         if fr:
             max_frame = max(max_frame, int(fr[-1]))
 
+    use_auto_plane = (DISP_PLANE is None and DISP_PLANE_AUTO)
+    d_lo, d_hi = AUTO_DISP_RANGE if use_auto_plane else DISP_RANGE
     coarse_gate = max(COARSE_DY, MAX_MED_DY) if DY0_ADAPTIVE else MAX_MED_DY
-    coarse_items = []
-    n_plane_rej = 0
+
+    # 预计算每条轨迹的时间与 x/y 包围盒，做 100% 数学等价无损剪枝
+    meta_l = [
+        (fl[0], fl[-1], float(pl[:, 0].min()), float(pl[:, 0].max()),
+         float(pl[:, 1].min()), float(pl[:, 1].max()))
+        if fl else (0, -1, 0.0, 0.0, 0.0, 0.0)
+        for fl, pl in rect_left
+    ]
+    meta_r = [
+        (fr[0], fr[-1], float(pr[:, 0].min()), float(pr[:, 0].max()),
+         float(pr[:, 1].min()), float(pr[:, 1].max()))
+        if fr else (0, -1, 0.0, 0.0, 0.0, 0.0)
+        for fr, pr in rect_right
+    ]
+
+    wide_items = []
     for i, (fl, pl) in enumerate(rect_left):
+        if not fl:
+            continue
+        f0l, f1l, x0l, x1l, y0l, y1l = meta_l[i]
         fset_l = set(fl)
         for j, (fr, pr) in enumerate(rect_right):
-            common = sorted(fset_l & set(fr))
-            if len(common) < MIN_OVERLAP:
+            if not fr:
                 continue
+            f0r, f1r, x0r, x1r, y0r, y1r = meta_r[j]
+            if min(f1l, f1r) - max(f0l, f0r) + 1 < MIN_OVERLAP:
+                continue
+            if y0l - y1r > coarse_gate or y0r - y1l > coarse_gate:
+                continue
+            if x1l - x0r < d_lo or x0l - x1r > d_hi:
+                continue
+            inter = fset_l & fsets_r[j]
+            if len(inter) < MIN_OVERLAP:
+                continue
+            common = sorted(inter)
             il = [pos_l[i][f] for f in common]
             ir = [pos_r[j][f] for f in common]
             dy = pl[il, 1] - pr[ir, 1]
@@ -249,30 +477,54 @@ def match_pairs(rect_left, rect_right):
                 continue
             disp = pl[il, 0] - pr[ir, 0]
             med_disp, std_disp = float(np.median(disp)), float(disp.std())
-            if not (DISP_RANGE[0] <= med_disp <= DISP_RANGE[1]):
+            if not (d_lo <= med_disp <= d_hi):
                 continue
             if std_disp > MAX_DISP_STD:
                 continue
-            plane_err = 0.0
-            if DISP_PLANE is not None:
-                mx, my = float(pl[il, 0].mean()), float(pl[il, 1].mean())
-                d_pred = DISP_PLANE[0] * mx + DISP_PLANE[1] * my + DISP_PLANE[2]
-                plane_err = abs(med_disp - d_pred)
-                if plane_err > DISP_PLANE_TOL:
-                    n_plane_rej += 1
-                    continue
-            coarse_items.append({
+            wide_items.append({
                 "i": i, "j": j,
                 "frames": np.asarray(common, dtype=int),
-                "dy": dy, "med_disp": med_disp, "std_disp": std_disp,
-                "plane_err": plane_err,
+                "dy": dy, "med_dy_raw": float(np.median(dy)),
+                "med_disp": med_disp, "std_disp": std_disp,
+                "mx": float(pl[il, 0].mean()), "my": float(pl[il, 1].mean()),
+                "plane_err": 0.0,
             })
 
+    global LAST_DISP_PLANE, LAST_DISP_PLANE_TOL, LAST_DY0_CURVE
     if DISP_PLANE is not None:
-        print(f"[视差平面] d = {DISP_PLANE[0]:.3e}·x {DISP_PLANE[1]:+.3e}·y "
-              f"{DISP_PLANE[2]:+.1f}，TOL={DISP_PLANE_TOL:.0f}px：拒绝 {n_plane_rej} 对")
+        active_plane = tuple(float(v) for v in DISP_PLANE)
+    elif DISP_PLANE_AUTO:
+        active_plane = _estimate_disp_plane(wide_items)
+    else:
+        active_plane = None
+    LAST_DISP_PLANE = active_plane
 
-    global LAST_DY0_CURVE
+    if active_plane is not None:
+        if DISP_PLANE_TOL is not None:
+            active_tol = float(DISP_PLANE_TOL)
+        else:
+            active_tol = _estimate_plane_tol(
+                active_plane, wide_items, rect_left, rect_right, pos_l, pos_r
+            )
+        LAST_DISP_PLANE_TOL = active_tol
+        coarse_items = []
+        n_plane_rej = 0
+        pa, pb, pc = active_plane
+        for c in wide_items:
+            d_pred = pa * c["mx"] + pb * c["my"] + pc
+            pe = abs(c["med_disp"] - d_pred)
+            if pe > active_tol:
+                n_plane_rej += 1
+                continue
+            c["plane_err"] = pe
+            coarse_items.append(c)
+        mode_tag = "固定" if DISP_PLANE is not None else "自动"
+        print(f"[视差平面-{mode_tag}] d = {pa:.3e}·x {pb:+.3e}·y "
+              f"{pc:+.1f}，TOL={active_tol:.1f}px：保留 {len(coarse_items)} 对，拒绝 {n_plane_rej} 对")
+    else:
+        LAST_DISP_PLANE_TOL = None
+        coarse_items = wide_items
+
     dy0_curve = _estimate_dy0_curve(coarse_items, max_frame)
     LAST_DY0_CURVE = dy0_curve
 

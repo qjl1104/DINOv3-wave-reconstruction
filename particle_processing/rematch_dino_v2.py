@@ -39,17 +39,29 @@ __main__.RobustKalmanFilter = RobustKalmanFilter
 
 CALIB = os.path.join(ROOT, "camera_calibration/params/stereo_calib_params_from_matlab_full.npz")
 OUT_PKL = os.path.join(ROOT, "data/trajectories/trajectories_3d_v2_dino.pkl")
-# 视差平面先验开关在 rematch_rectified（rr.DISP_PLANE / rr.DISP_PLANE_TOL，默认开启，
-# 系数已交叉验证）：消长峰波沿波峰（≈极线）方向的匹配欠约束；重拟合用 fit_disp_plane.py。
+# 视差平面在 rematch_rectified 中默认零外部先验自动 RANSAC 估计（DISP_PLANE=None, DISP_PLANE_AUTO=True）；
+# 命令行可传 --fixed-plane=a,b,c 或 --no-auto-plane 用于消融对照。
 
 
 def main():
     # 可选路径覆盖:
-    #   5 参：rematch_dino_v2.py traj_l traj_r desc_l desc_r out_pkl [--hung-only]
+    #   5 参：rematch_dino_v2.py traj_l traj_r desc_l desc_r out_pkl [--hung-only] [--no-auto-plane | --fixed-plane=a,b,c]
     #   3 参（仅 --hung-only）：rematch_dino_v2.py traj_l traj_r out_pkl --hung-only
     # --hung-only: 只做几何匈牙利一对一匹配（生产口径），不读取也不依赖 DINO 描述子
     pos = [a for a in sys.argv[1:] if not a.startswith("--")]
     hung_only = "--hung-only" in sys.argv
+    if "--no-auto-plane" in sys.argv:
+        rr.DISP_PLANE = None
+        rr.DISP_PLANE_AUTO = False
+    for a in sys.argv[1:]:
+        if a.startswith("--fixed-plane="):
+            vals = [float(x) for x in a.split("=", 1)[1].split(",")]
+            if len(vals) != 3:
+                raise ValueError("--fixed-plane 需要 3 个逗号分隔系数 a,b,c")
+            rr.DISP_PLANE = tuple(vals)
+            rr.DISP_PLANE_AUTO = False
+        elif a.startswith("--plane-tol="):
+            rr.DISP_PLANE_TOL = float(a.split("=", 1)[1])
     if hung_only and len(pos) == 3:
         traj_l, traj_r, out_pkl = pos[0], pos[1], pos[2]
         desc_l = desc_r = None
