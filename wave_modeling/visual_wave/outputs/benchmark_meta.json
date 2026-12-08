@@ -1,0 +1,69 @@
+{
+  "device": "cuda",
+  "datasets": [
+    "sustech",
+    "forliu",
+    "sjtu"
+  ],
+  "sustech": {
+    "n_tr16": 1619,
+    "n_tr14": 3084,
+    "n_test_26_36": 1391,
+    "sides": {
+      "L": {
+        "mask_pct": 7.499941454701281,
+        "static_union_pct": 75.0762939453125,
+        "delta_std": 6.14068078994751,
+        "d_scale": 21.492382764816284
+      },
+      "R": {
+        "mask_pct": 14.063052815665483,
+        "static_union_pct": 88.9666748046875,
+        "delta_std": 6.549729347229004,
+        "d_scale": 22.924052715301514
+      }
+    },
+    "elapsed_s": 194.4
+  },
+  "forliu": {
+    "n_b1": 7143,
+    "n_b2": 3725,
+    "n_b3": 4832,
+    "sides": {
+      "L": {
+        "mask_pct": 21.019099764644352,
+        "delta_std": 2.9624171257019043,
+        "d_scale": 10.368459939956665
+      },
+      "R": {
+        "mask_pct": 26.90812358350767,
+        "delta_std": 3.6931021213531494,
+        "d_scale": 12.925857424736023
+      }
+    },
+    "elapsed_s": 102.7
+  },
+  "sjtu": {
+    "f_split": 799,
+    "n_train": 59260,
+    "n_test": 38210,
+    "mask_pct": 15.503248882627283,
+    "delta_std": 3.8672091960906982,
+    "pinn_baseline": {
+      "c_prior": 1995.4688261696585,
+      "dir_prior": [
+        -0.7280927354986626,
+        -0.685478641909487
+      ],
+      "full_test_N": 78423,
+      "full_test_RMSE": 42.997668406951675,
+      "full_test_R2": -1.2163552046271149,
+      "aligned_test_N": 38210,
+      "aligned_test_RMSE": 42.958509498365146,
+      "aligned_test_R2": -1.2174680998664287,
+      "elapsed_s": 56.2
+    },
+    "elapsed_s": 295.1
+  },
+  "total_elapsed_s": 594.1
+}

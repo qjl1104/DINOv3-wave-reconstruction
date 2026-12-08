@@ -1,0 +1,848 @@
+"""Unified three-dataset benchmark & decoder/fusion ablation runner.
+
+Evaluates the standalone ``wave_modeling/visual_wave`` module across:
+  1. SUSTech 11/23 long-horizon sparse extrapolation (16-20s & 14.1-20s -> 26-36.2s)
+  2. For Liu 5000 irregular wave pairs (B1->B2/3 cross-block & B1 5%-100% hull completion)
+  3. SJTU regular wave right raw view (first 80% -> last 20% temporal extrap vs PINN)
+
+Retains full anti-leakage controls (Mean / Pixel_Delta / MASK_ONLY / TestWT /
+STATIC_UNION) and exports summary CSVs + lightweight prediction caches for dense
+field rendering under ``wave_modeling/visual_wave/outputs/``.
+
+Usage:
+    .venv_fs/Scripts/python.exe wave_modeling/visual_wave/run_benchmarks.py
+    .venv_fs/Scripts/python.exe wave_modeling/visual_wave/run_benchmarks.py --datasets sustech forliu sjtu
+"""
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import sys
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pandas as pd
+import torch
+
+# Allow running both as module and as direct script
+PKG_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = PKG_DIR.parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from wave_modeling.visual_wave.datasets import (
+    ForLiuAdapter,
+    SJTURegularAdapter,
+    SUSTech1123Adapter,
+    extract_uv_matrix,
+    make_query_sets,
+)
+from wave_modeling.visual_wave.decoders import (
+    GaussianBlendFusion,
+    ResidualAnchorFusion,
+    RidgeDecoder,
+    build_decoder_suite,
+    compute_metrics,
+)
+from wave_modeling.visual_wave.features import (
+    StreamingDinoExtractor,
+    assemble_features,
+    sample_pixel_stats_streaming,
+)
+from wave_modeling.visual_wave.preprocess import (
+    FORLIU_MASK,
+    SJTU_RIGHT_MASK,
+    SUSTECH_1123_MASK,
+    CausalBackgroundModel,
+    compute_aligned_size,
+    mask_and_downscale,
+)
+
+OUT_DIR = PKG_DIR / "outputs"
+
+
+def _fmt(v: float, d: int = 2) -> str:
+    return f"{v:.{d}f}" if np.isfinite(v) else "  nan"
+
+
+# =====================================================================
+# 1. SUSTech 11/23 Benchmark & Decoder Ablation
+# =====================================================================
+
+def run_sustech_benchmark(
+    extractor: StreamingDinoExtractor,
+    summary_rows: list[dict],
+    ablation_rows: list[dict],
+    meta: dict,
+) -> None:
+    t0 = time.time()
+    print("\n" + "=" * 78, flush=True)
+    print("[1/3] SUSTech 11/23 Long-Horizon Sparse Extrapolation (16-20s & 14.1-20s -> 26-36.2s)", flush=True)
+    print("=" * 78, flush=True)
+
+    ds = SUSTech1123Adapter()
+    nh, nw = compute_aligned_size(ds.h0, ds.w0, SUSTECH_1123_MASK.scale)
+    sx, sy = nw / ds.w0, nh / ds.h0
+
+    splits = [
+        ("tr16", ds.df_tr16, None),
+        ("tr14", ds.df_tr14, None),
+        ("te", ds.df_test, None),
+        ("wt", ds.df_test, ds.test_wt_perm),
+    ]
+    train16_indices = np.array([ds.f2i[fr] for fr in sorted(ds.df_tr16["frame"].unique())], dtype=int)
+    test_indices = np.array([ds.f2i[fr] for fr in sorted(ds.df_test["frame"].unique())], dtype=int)
+    all_f_arr = np.array(ds.all_frames, dtype=np.int64)
+
+    sampled_dino: dict = {}
+    sampled_pix: dict = {}
+    side_stats = {}
+
+    for side in ds.sides:
+        ts = time.time()
+        g_list, m_list = [], []
+        for fr in ds.all_frames:
+            a, b = mask_and_downscale(ds.read_raw(side, fr), SUSTECH_1123_MASK)
+            g_list.append(a)
+            m_list.append(b)
+        g_st = np.stack(g_list)
+        m_st = np.stack(m_list)
+        del g_list, m_list
+
+        # Strictly causal FixedBG fitted ONLY on 16-20s training frames
+        bg = CausalBackgroundModel().fit(g_st[train16_indices], m_st[train16_indices])
+
+        q_dino = make_query_sets(splits, side, ds.f2i, sx, sy, nw, nh, ds.dt_frames, normalized=True)
+        q_pix = make_query_sets(splits, side, ds.f2i, sx, sy, nw, nh, ds.dt_frames, normalized=False)
+
+        # Mode 1: mask_only
+        u8 = bg.build_mask_only(m_st)
+        sampled_dino[("mask_only", side)] = extractor.extract_and_sample_streaming(u8, q_dino)
+        del u8
+
+        # Mode 2: delta_fixed
+        u8 = bg.build_delta_fixed(g_st, m_st)
+        sampled_pix[side] = sample_pixel_stats_streaming(u8, q_pix)
+        sampled_dino[("delta_fixed", side)] = extractor.extract_and_sample_streaming(u8, q_dino)
+        del u8
+
+        # Mode 3: delta_sliding (causal past 6s = 300 frames)
+        u8 = bg.build_delta_sliding(g_st, m_st, all_f_arr, window_frames=300)
+        sampled_dino[("delta_sliding", side)] = extractor.extract_and_sample_streaming(u8, q_dino)
+        del u8
+
+        # Mode 4: delta_static_union (zero mask motion across test frames)
+        u8, _, su_frac = bg.build_delta_static_union(g_st, m_st, test_indices)
+        sampled_dino[("delta_static_union", side)] = extractor.extract_and_sample_streaming(u8, q_dino)
+        del u8
+
+        side_stats[side] = {
+            "mask_pct": float(m_st.mean() * 100.0),
+            "static_union_pct": float(su_frac * 100.0),
+            "delta_std": bg.d_std,
+            "d_scale": bg.d_scale,
+        }
+        print(
+            f"  [{side}] 4 modes streamed in {time.time() - ts:.1f}s | mask={m_st.mean()*100:.1f}% "
+            f"| static_union={su_frac*100:.1f}% | delta_std={bg.d_std:.2f}",
+            flush=True,
+        )
+        del g_st, m_st
+        gc.collect()
+
+    t_te = ds.df_test["t_s"].to_numpy()
+    m24 = (t_te >= 24.0) & (t_te < 26.0)
+    m26_30 = (t_te >= 26.0) & (t_te < 30.0)
+    m30 = (t_te >= 30.0) & (t_te < 36.21)
+    m_all = (t_te >= 26.0) & (t_te < 36.21)
+    y_te = ds.df_test["eta_mm"].to_numpy(dtype=np.float64)
+
+    uv_tr16 = extract_uv_matrix(ds.df_tr16, ds.sides, ds.w0, ds.h0)
+    uv_tr14 = extract_uv_matrix(ds.df_tr14, ds.sides, ds.w0, ds.h0)
+    uv_te = extract_uv_matrix(ds.df_test, ds.sides, ds.w0, ds.h0)
+
+    baseline_exps = [
+        ("Pixel_Delta (FixedBG, 1f)", "pixel", "delta_fixed", (), "1f"),
+        ("Pixel_Delta (FixedBG, 3f_diff)", "pixel", "delta_fixed", (), "3f_diff"),
+        ("1_MASK_ONLY L12 (1f, leak ceil)", "dino", "mask_only", ("L12",), "1f"),
+        ("1_MASK_ONLY L6+12 (3f_diff, leak)", "dino", "mask_only", ("L6", "L12"), "3f_diff"),
+        ("2_DINO_FixedBG L6 (1f)", "dino", "delta_fixed", ("L6",), "1f"),
+        ("2_DINO_FixedBG L12 (1f)", "dino", "delta_fixed", ("L12",), "1f"),
+        ("2_DINO_FixedBG L6+12 (1f)", "dino", "delta_fixed", ("L6", "L12"), "1f"),
+        ("2_DINO_FixedBG L6 (3f_diff)", "dino", "delta_fixed", ("L6",), "3f_diff"),
+        ("2_DINO_FixedBG L12 (3f_diff)", "dino", "delta_fixed", ("L12",), "3f_diff"),
+        ("2_DINO_FixedBG L6+12 (3f_diff)", "dino", "delta_fixed", ("L6", "L12"), "3f_diff"),
+        ("2_DINO_SlidingBG L6+12 (3f_diff)", "dino", "delta_sliding", ("L6", "L12"), "3f_diff"),
+        ("3_STATIC_UNION L6 (1f, 0-leak)", "dino", "delta_static_union", ("L6",), "1f"),
+        ("3_STATIC_UNION L6+12 (3f_diff)", "dino", "delta_static_union", ("L6", "L12"), "3f_diff"),
+    ]
+
+    cache_preds = {"frame": ds.df_test["frame"].to_numpy(), "t_s": t_te, "seg_id": ds.df_test["seg_id"].to_numpy(), "y_te": y_te}
+
+    for tr_tag, sname, df_tr, uv_tr in [
+        ("SUSTech_16to20", "tr16", ds.df_tr16, uv_tr16),
+        ("SUSTech_14to20", "tr14", ds.df_tr14, uv_tr14),
+    ]:
+        y_tr = df_tr["eta_mm"].to_numpy(dtype=np.float64)
+        f_tr = df_tr["frame"].to_numpy(dtype=int)
+
+        # Train-mean baseline
+        p_mean = np.full_like(y_te, float(np.mean(y_tr)))
+        mm = compute_metrics(p_mean[m_all], y_te[m_all])
+        summary_rows.append({
+            "dataset": tr_tag, "split": "26-36.2s (N=1391)", "method": "0_TrainMean",
+            "decoder": "Const", "RMSE": mm["RMSE"], "R2": mm["R2"], "r": 0.0, "AmpR": 0.0,
+            "WT_RMSE": mm["RMSE"], "WT_R2": mm["R2"],
+            "RMSE_sub1": compute_metrics(p_mean[m26_30], y_te[m26_30])["RMSE"],
+            "RMSE_sub2": compute_metrics(p_mean[m30], y_te[m30])["RMSE"],
+        })
+
+        print(f"\n  --- {tr_tag} (N_tr={len(df_tr)}, N_te_26_36={int(m_all.sum())}) ---", flush=True)
+        print(f"  {'Method':35s} | {'24-26':>6s} {'26-30':>6s} {'30-36':>6s} | {'26-36 RMSE':>10s} {'R2':>7s} {'r':>6s} {'AmpR':>5s} | {'WT_R2':>7s}", flush=True)
+        for label, kind, mode, layers, temp in baseline_exps:
+            Xtr = assemble_features(sampled_dino, sampled_pix, ds.sides, kind, mode, layers, temp, sname)
+            Xte = assemble_features(sampled_dino, sampled_pix, ds.sides, kind, mode, layers, temp, "te")
+            Xwt = assemble_features(sampled_dino, sampled_pix, ds.sides, kind, mode, layers, temp, "wt")
+
+            dec = RidgeDecoder(device=extractor.device).fit(Xtr, y_tr, f_tr)
+            pred = dec.predict(Xte)
+            pred_wt = dec.predict(Xwt)
+
+            r24 = compute_metrics(pred[m24], y_te[m24])["RMSE"]
+            r26 = compute_metrics(pred[m26_30], y_te[m26_30])["RMSE"]
+            r30 = compute_metrics(pred[m30], y_te[m30])["RMSE"]
+            ma = compute_metrics(pred[m_all], y_te[m_all])
+            mwt = compute_metrics(pred_wt[m_all], y_te[m_all])
+            print(
+                f"  {label:35s} | {r24:6.2f} {r26:6.2f} {r30:6.2f} | "
+                f"{ma['RMSE']:10.2f} {ma['R2']:7.4f} {ma['r']:6.3f} {ma['AmpR']:5.2f} | {mwt['R2']:7.3f}",
+                flush=True,
+            )
+            summary_rows.append({
+                "dataset": tr_tag, "split": "26-36.2s (N=1391)", "method": label,
+                "decoder": "D0_Ridge", "RMSE": ma["RMSE"], "R2": ma["R2"], "r": ma["r"], "AmpR": ma["AmpR"],
+                "WT_RMSE": mwt["RMSE"], "WT_R2": mwt["R2"], "RMSE_sub1": r26, "RMSE_sub2": r30,
+            })
+            if sname == "tr16":
+                key_map = {
+                    "Pixel_Delta (FixedBG, 3f_diff)": "pred_tr16_pixel3f",
+                    "1_MASK_ONLY L6+12 (3f_diff, leak)": "pred_tr16_mask3f",
+                    "2_DINO_FixedBG L6 (3f_diff)": "pred_tr16_dino_l6_3f",
+                    "2_DINO_FixedBG L6+12 (3f_diff)": "pred_tr16_dino_l612_3f",
+                    "3_STATIC_UNION L6+12 (3f_diff)": "pred_tr16_su_l612_3f",
+                }
+                if label in key_map:
+                    cache_preds[key_map[label]] = pred.astype(np.float32)
+
+        # Decoder ablation D0..D4 on both L6 (3f_diff) and L6+12 (3f_diff)
+        for feat_tag, layers in [("FixedBG_L6_3f", ("L6",)), ("FixedBG_L6+12_3f", ("L6", "L12"))]:
+            Xtr = assemble_features(sampled_dino, sampled_pix, ds.sides, "dino", "delta_fixed", layers, "3f_diff", sname)
+            Xte = assemble_features(sampled_dino, sampled_pix, ds.sides, "dino", "delta_fixed", layers, "3f_diff", "te")
+            Xwt = assemble_features(sampled_dino, sampled_pix, ds.sides, "dino", "delta_fixed", layers, "3f_diff", "wt")
+
+            print(f"\n  [Decoder Ablation] {tr_tag} | {feat_tag} (D={Xtr.shape[1]})", flush=True)
+            print(f"  {'Decoder':22s} | {'ValRMSE':>7s} | {'26-36 RMSE':>10s} {'R2':>7s} {'r':>6s} {'AmpR':>5s} {'30-36':>6s} | {'WT_R2':>7s}", flush=True)
+            for dec in build_decoder_suite(device=extractor.device):
+                dec.fit(Xtr, y_tr, f_tr, uv_tr=uv_tr)
+                pred = dec.predict(Xte, uv_te=uv_te)
+                pred_wt = dec.predict(Xwt, uv_te=uv_te)
+                ma = compute_metrics(pred[m_all], y_te[m_all])
+                m30_v = compute_metrics(pred[m30], y_te[m30])["RMSE"]
+                mwt = compute_metrics(pred_wt[m_all], y_te[m_all])
+                val_rmse = float(dec.info.get("val_rmse", np.nan))
+                print(
+                    f"  {dec.name:22s} | {_fmt(val_rmse):>7s} | {ma['RMSE']:10.2f} {ma['R2']:7.4f} "
+                    f"{ma['r']:6.3f} {ma['AmpR']:5.2f} {m30_v:6.2f} | {mwt['R2']:7.3f}",
+                    flush=True,
+                )
+                ablation_rows.append({
+                    "dataset": tr_tag, "feature": feat_tag, "decoder": dec.name,
+                    "val_RMSE": val_rmse, "RMSE": ma["RMSE"], "R2": ma["R2"],
+                    "r": ma["r"], "AmpR": ma["AmpR"], "RMSE_late": m30_v,
+                    "WT_RMSE": mwt["RMSE"], "WT_R2": mwt["R2"], "info": json.dumps(dec.info),
+                })
+                if sname == "tr16" and feat_tag == "FixedBG_L6_3f":
+                    cache_preds[f"ablate_tr16_l6_{dec.name}"] = pred.astype(np.float32)
+
+    np.savez_compressed(OUT_DIR / "cache_sustech_preds.npz", **cache_preds)
+    meta["sustech"] = {
+        "n_tr16": int(len(ds.df_tr16)),
+        "n_tr14": int(len(ds.df_tr14)),
+        "n_test_26_36": int(m_all.sum()),
+        "sides": side_stats,
+        "elapsed_s": round(time.time() - t0, 1),
+    }
+    del sampled_dino, sampled_pix
+    gc.collect()
+
+
+# =====================================================================
+# 2. For Liu 5000 Irregular Wave Benchmark & Spatial Anchor Fusion
+# =====================================================================
+
+def run_forliu_benchmark(
+    extractor: StreamingDinoExtractor,
+    summary_rows: list[dict],
+    ablation_rows: list[dict],
+    sparse_rows: list[dict],
+    meta: dict,
+) -> None:
+    t0 = time.time()
+    print("\n" + "=" * 78, flush=True)
+    print("[2/3] For Liu 5000 Irregular Wave: Cross-Block (B1->B2/3) & Sparse Hull Completion", flush=True)
+    print("=" * 78, flush=True)
+
+    ds = ForLiuAdapter()
+    nh, nw = compute_aligned_size(ds.h0, ds.w0, FORLIU_MASK.scale)
+    sx, sy = nw / ds.w0, nh / ds.h0
+
+    splits = [
+        ("b1", ds.df_b1, None),
+        ("b23", ds.df_b23, None),
+        ("wt", ds.df_b23, ds.wt_perm),
+    ]
+    b1_indices = np.array([ds.f2i[fr] for fr in ds.b1_frs], dtype=int)
+    all_f_arr = np.array(ds.all_frames, dtype=np.int64)
+
+    sampled_dino: dict = {}
+    sampled_pix: dict = {}
+    side_stats = {}
+
+    for side in ds.sides:
+        ts = time.time()
+        g_list, m_list = [], []
+        for fr in ds.all_frames:
+            a, b = mask_and_downscale(ds.read_raw(side, fr), FORLIU_MASK)
+            g_list.append(a)
+            m_list.append(b)
+        g_st = np.stack(g_list)
+        m_st = np.stack(m_list)
+        del g_list, m_list
+
+        # Strictly causal FixedBG fitted ONLY on Block 1 frames
+        bg = CausalBackgroundModel().fit(g_st[b1_indices], m_st[b1_indices])
+        q_dino = make_query_sets(splits, side, ds.f2i, sx, sy, nw, nh, ds.dt_frames, normalized=True)
+        q_pix = make_query_sets(splits, side, ds.f2i, sx, sy, nw, nh, ds.dt_frames, normalized=False)
+
+        u8 = bg.build_mask_only(m_st)
+        sampled_dino[("mask_only", side)] = extractor.extract_and_sample_streaming(u8, q_dino)
+        del u8
+
+        u8 = bg.build_delta_fixed(g_st, m_st)
+        sampled_pix[side] = sample_pixel_stats_streaming(u8, q_pix)
+        sampled_dino[("delta_fixed", side)] = extractor.extract_and_sample_streaming(u8, q_dino)
+        del u8
+
+        u8 = bg.build_delta_sliding(g_st, m_st, all_f_arr, window_frames=600)
+        sampled_dino[("delta_sliding", side)] = extractor.extract_and_sample_streaming(u8, q_dino)
+        del u8
+
+        side_stats[side] = {"mask_pct": float(m_st.mean() * 100.0), "delta_std": bg.d_std, "d_scale": bg.d_scale}
+        print(
+            f"  [{side}] 3 modes streamed in {time.time() - ts:.1f}s | tight mask={m_st.mean()*100:.1f}% | B1 delta_std={bg.d_std:.2f}",
+            flush=True,
+        )
+        del g_st, m_st
+        gc.collect()
+
+    # ---------- Scenario A: Cross-Block Extrapolation (B1 -> B2 & B3) ----------
+    y_tr = ds.df_b1["eta_dyn"].to_numpy(dtype=np.float64)
+    f_tr = ds.df_b1["frame"].to_numpy(dtype=int)
+    y_b2 = ds.df_b2["eta_dyn"].to_numpy(dtype=np.float64)
+    y_b3 = ds.df_b3["eta_dyn"].to_numpy(dtype=np.float64)
+    y_b23 = ds.df_b23["eta_dyn"].to_numpy(dtype=np.float64)
+    n2 = len(ds.df_b2)
+    uv_b1 = extract_uv_matrix(ds.df_b1, ds.sides, ds.w0, ds.h0)
+    uv_b23 = extract_uv_matrix(ds.df_b23, ds.sides, ds.w0, ds.h0)
+
+    # Train-mean baseline
+    p_m = np.full_like(y_b23, float(np.mean(y_tr)))
+    mm = compute_metrics(p_m, y_b23)
+    summary_rows.append({
+        "dataset": "ForLiu_CrossBlock", "split": "B1->B2/B3", "method": "0_TrainMean",
+        "decoder": "Const", "RMSE": mm["RMSE"], "R2": mm["R2"], "r": 0.0, "AmpR": 0.0,
+        "WT_RMSE": mm["RMSE"], "WT_R2": mm["R2"],
+        "RMSE_sub1": compute_metrics(p_m[:n2], y_b2)["RMSE"],
+        "RMSE_sub2": compute_metrics(p_m[n2:], y_b3)["RMSE"],
+    })
+
+    exps = [
+        ("Pixel_Delta (FixedBG, 1f)", "pixel", "delta_fixed", (), "1f"),
+        ("Pixel_Delta (FixedBG, 3f_diff)", "pixel", "delta_fixed", (), "3f_diff"),
+        ("1_MASK_ONLY L6 (1f, leak ceil)", "dino", "mask_only", ("L6",), "1f"),
+        ("1_MASK_ONLY L12 (1f, leak ceil)", "dino", "mask_only", ("L12",), "1f"),
+        ("1_MASK_ONLY L6+12 (3f_diff, leak)", "dino", "mask_only", ("L6", "L12"), "3f_diff"),
+        ("2_DINO_FixedBG L6 (1f)", "dino", "delta_fixed", ("L6",), "1f"),
+        ("2_DINO_FixedBG L12 (1f)", "dino", "delta_fixed", ("L12",), "1f"),
+        ("2_DINO_FixedBG L6+12 (1f)", "dino", "delta_fixed", ("L6", "L12"), "1f"),
+        ("2_DINO_FixedBG L6 (3f_diff)", "dino", "delta_fixed", ("L6",), "3f_diff"),
+        ("2_DINO_FixedBG L12 (3f_diff)", "dino", "delta_fixed", ("L12",), "3f_diff"),
+        ("2_DINO_FixedBG L6+12 (3f_diff)", "dino", "delta_fixed", ("L6", "L12"), "3f_diff"),
+        ("2_DINO_SlidingBG L6+12 (3f_diff)", "dino", "delta_sliding", ("L6", "L12"), "3f_diff"),
+    ]
+    print(f"\n  --- Scenario A: Cross-Block B1 -> B2/B3 (N_tr={len(y_tr)}, N_te={len(y_b23)}, std={y_b23.std():.2f}mm) ---", flush=True)
+    print(f"  {'Method':35s} | {'B2 RMSE':>7s} {'B3 RMSE':>7s} | {'B2+3 RMSE':>9s} {'R2':>7s} {'r':>6s} {'AmpR':>5s} | {'WT_R2':>7s}", flush=True)
+    for label, kind, mode, layers, temp in exps:
+        Xtr = assemble_features(sampled_dino, sampled_pix, ds.sides, kind, mode, layers, temp, "b1")
+        Xte = assemble_features(sampled_dino, sampled_pix, ds.sides, kind, mode, layers, temp, "b23")
+        Xwt = assemble_features(sampled_dino, sampled_pix, ds.sides, kind, mode, layers, temp, "wt")
+        dec = RidgeDecoder(device=extractor.device).fit(Xtr, y_tr, f_tr)
+        pred = dec.predict(Xte)
+        pred_wt = dec.predict(Xwt)
+        rm2 = compute_metrics(pred[:n2], y_b2)["RMSE"]
+        rm3 = compute_metrics(pred[n2:], y_b3)["RMSE"]
+        ma = compute_metrics(pred, y_b23)
+        mwt = compute_metrics(pred_wt, y_b23)
+        print(
+            f"  {label:35s} | {rm2:7.2f} {rm3:7.2f} | {ma['RMSE']:9.2f} {ma['R2']:7.4f} {ma['r']:6.3f} {ma['AmpR']:5.2f} | {mwt['R2']:7.3f}",
+            flush=True,
+        )
+        summary_rows.append({
+            "dataset": "ForLiu_CrossBlock", "split": "B1->B2/B3", "method": label,
+            "decoder": "D0_Ridge", "RMSE": ma["RMSE"], "R2": ma["R2"], "r": ma["r"], "AmpR": ma["AmpR"],
+            "WT_RMSE": mwt["RMSE"], "WT_R2": mwt["R2"], "RMSE_sub1": rm2, "RMSE_sub2": rm3,
+        })
+
+    # Decoder ablation D0..D4 on ForLiu Cross-Block FixedBG L6+12 3f_diff
+    Xtr = assemble_features(sampled_dino, sampled_pix, ds.sides, "dino", "delta_fixed", ("L6", "L12"), "3f_diff", "b1")
+    Xte = assemble_features(sampled_dino, sampled_pix, ds.sides, "dino", "delta_fixed", ("L6", "L12"), "3f_diff", "b23")
+    Xwt = assemble_features(sampled_dino, sampled_pix, ds.sides, "dino", "delta_fixed", ("L6", "L12"), "3f_diff", "wt")
+    print(f"\n  [Decoder Ablation] ForLiu_CrossBlock | FixedBG_L6+12_3f (D={Xtr.shape[1]})", flush=True)
+    print(f"  {'Decoder':22s} | {'ValRMSE':>7s} | {'B2+3 RMSE':>9s} {'R2':>7s} {'r':>6s} {'AmpR':>5s} | {'WT_R2':>7s}", flush=True)
+    for dec in build_decoder_suite(device=extractor.device):
+        dec.fit(Xtr, y_tr, f_tr, uv_tr=uv_b1)
+        pred = dec.predict(Xte, uv_te=uv_b23)
+        pred_wt = dec.predict(Xwt, uv_te=uv_b23)
+        ma = compute_metrics(pred, y_b23)
+        mwt = compute_metrics(pred_wt, y_b23)
+        val_rmse = float(dec.info.get("val_rmse", np.nan))
+        print(
+            f"  {dec.name:22s} | {_fmt(val_rmse):>7s} | {ma['RMSE']:9.2f} {ma['R2']:7.4f} "
+            f"{ma['r']:6.3f} {ma['AmpR']:5.2f} | {mwt['R2']:7.3f}",
+            flush=True,
+        )
+        ablation_rows.append({
+            "dataset": "ForLiu_CrossBlock", "feature": "FixedBG_L6+12_3f", "decoder": dec.name,
+            "val_RMSE": val_rmse, "RMSE": ma["RMSE"], "R2": ma["R2"],
+            "r": ma["r"], "AmpR": ma["AmpR"], "RMSE_late": compute_metrics(pred[n2:], y_b3)["RMSE"],
+            "WT_RMSE": mwt["RMSE"], "WT_R2": mwt["R2"], "info": json.dumps(dec.info),
+        })
+
+    # ---------- Scenario B: B1 Extreme Sparsity & Spatial Anchor Fusion ----------
+    print("\n  --- Scenario B: For Liu B1 Extreme Sparsity & Out-of-Convex-Hull Completion ---", flush=True)
+    all_tids = np.sort(ds.df_b1["track_id"].unique())
+    perm_tids = np.random.default_rng(42).permutation(all_tids)
+    te_tids = set(perm_tids[:int(0.25 * len(all_tids))])
+    pool_tids = perm_tids[int(0.25 * len(all_tids)):]
+    te_mask = ds.df_b1["track_id"].isin(te_tids).to_numpy()
+    df_te_b1 = ds.df_b1[te_mask].reset_index(drop=True)
+    y_te_b1 = df_te_b1["eta_dyn"].to_numpy(dtype=np.float64)
+
+    X_b1_pix = assemble_features(sampled_dino, sampled_pix, ds.sides, "pixel", "delta_fixed", (), "3f_diff", "b1")
+    X_b1_msk = assemble_features(sampled_dino, sampled_pix, ds.sides, "dino", "mask_only", ("L6", "L12"), "3f_diff", "b1")
+    X_b1_d1f = assemble_features(sampled_dino, sampled_pix, ds.sides, "dino", "delta_fixed", ("L6", "L12"), "1f", "b1")
+    X_b1_d3f = assemble_features(sampled_dino, sampled_pix, ds.sides, "dino", "delta_fixed", ("L6", "L12"), "3f_diff", "b1")
+
+    gblend = GaussianBlendFusion(sigma_mm=250.0)
+    res_fuse_260 = ResidualAnchorFusion(length_scale_mm=260.0, noise_reg=0.05)
+    res_fuse_350 = ResidualAnchorFusion(length_scale_mm=350.0, noise_reg=0.08)
+
+    for frac in (0.05, 0.10, 0.25, 1.00):
+        n_keep = max(15, int(round(len(pool_tids) * frac)))
+        keep_tids = set(pool_tids[:n_keep])
+        tr_m = ds.df_b1["track_id"].isin(keep_tids).to_numpy()
+        df_tr_s = ds.df_b1[tr_m].reset_index(drop=True)
+        y_tr_s = df_tr_s["eta_dyn"].to_numpy(dtype=np.float64)
+        f_tr_s = df_tr_s["frame"].to_numpy(dtype=int)
+
+        dec_pix = RidgeDecoder(device=extractor.device).fit(X_b1_pix[tr_m], y_tr_s, f_tr_s)
+        dec_msk = RidgeDecoder(device=extractor.device).fit(X_b1_msk[tr_m], y_tr_s, f_tr_s)
+        dec_d1f = RidgeDecoder(device=extractor.device).fit(X_b1_d1f[tr_m], y_tr_s, f_tr_s)
+        dec_d3f = RidgeDecoder(device=extractor.device).fit(X_b1_d3f[tr_m], y_tr_s, f_tr_s)
+
+        p_pix = dec_pix.predict(X_b1_pix[te_mask])
+        p_msk = dec_msk.predict(X_b1_msk[te_mask])
+        p_d1f = dec_d1f.predict(X_b1_d1f[te_mask])
+        p_d3f = dec_d3f.predict(X_b1_d3f[te_mask])
+        # Anchor visual predictions for ResidualAnchorFusion (in-sample anchors on current frame)
+        p_d3f_tr = dec_d3f.predict(X_b1_d3f[tr_m])
+
+        pred_del_fb = np.zeros(len(df_te_b1), dtype=np.float64)
+        pred_gblend = np.zeros(len(df_te_b1), dtype=np.float64)
+        pred_res260 = np.zeros(len(df_te_b1), dtype=np.float64)
+        pred_res350 = np.zeros(len(df_te_b1), dtype=np.float64)
+        in_hull = np.zeros(len(df_te_b1), dtype=bool)
+
+        for fr, gte in df_te_b1.groupby("frame"):
+            idx_te = gte.index.to_numpy()
+            tr_fr_mask = (df_tr_s["frame"].to_numpy() == fr)
+            xy_te = gte[["u_mm", "v_mm"]].to_numpy()
+            xy_tr = df_tr_s.loc[tr_fr_mask, ["u_mm", "v_mm"]].to_numpy()
+            z_tr = y_tr_s[tr_fr_mask]
+            zv_tr = p_d3f_tr[tr_fr_mask]
+
+            gb, dfb, ih = gblend.fuse_frame(xy_tr, z_tr, xy_te, p_d3f[idx_te])
+            pred_del_fb[idx_te] = dfb
+            pred_gblend[idx_te] = gb
+            in_hull[idx_te] = ih
+            pred_res260[idx_te] = res_fuse_260.fuse_frame(xy_tr, z_tr, zv_tr, xy_te, p_d3f[idx_te])
+            pred_res350[idx_te] = res_fuse_350.fuse_frame(xy_tr, z_tr, zv_tr, xy_te, p_d3f[idx_te])
+
+        out_hull = ~in_hull
+        avg_a = len(df_tr_s) / max(1, df_tr_s["frame"].nunique())
+        print(
+            f"\n  Sparsity {frac*100:4.0f}% ({n_keep} trks, ~{avg_a:.1f} anchors/f | "
+            f"InHull={in_hull.mean()*100:.1f}%, OutHull={out_hull.mean()*100:.1f}%)",
+            flush=True,
+        )
+        print(f"  {'Method':30s} | {'ALL RMSE':>8s} {'ALL R2':>7s} | {'InHull RMSE':>11s} {'R2':>7s} | {'OutHull RMSE':>12s} {'R2':>7s}", flush=True)
+        for ml, pp in [
+            ("Delaunay (+NN out-hull)", pred_del_fb),
+            ("Pixel_Delta (3f_diff)", p_pix),
+            ("1_MASK_ONLY (3f, leak ceil)", p_msk),
+            ("2_DINO_Delta (1f)", p_d1f),
+            ("2_DINO_Delta (3f_diff)", p_d3f),
+            ("3a_GaussianBlend (Anchor+DINO)", pred_gblend),
+            ("3b_ResidualKrig260 (Anchor+DINO)", pred_res260),
+            ("3c_ResidualKrig350 (Anchor+DINO)", pred_res350),
+        ]:
+            ma = compute_metrics(pp, y_te_b1)
+            mi = compute_metrics(pp[in_hull], y_te_b1[in_hull]) if in_hull.sum() > 10 else {"RMSE": np.nan, "R2": np.nan}
+            mo = compute_metrics(pp[out_hull], y_te_b1[out_hull]) if out_hull.sum() > 10 else {"RMSE": np.nan, "R2": np.nan}
+            print(
+                f"  {ml:30s} | {ma['RMSE']:8.2f} {ma['R2']:7.4f} | "
+                f"{_fmt(mi['RMSE']):>11s} {_fmt(mi['R2'], 4):>7s} | {_fmt(mo['RMSE']):>12s} {_fmt(mo['R2'], 4):>7s}",
+                flush=True,
+            )
+            sparse_rows.append({
+                "sparsity_pct": int(round(frac * 100)),
+                "n_train_tracks": int(n_keep),
+                "avg_anchors_per_frame": round(float(avg_a), 2),
+                "in_hull_pct": round(float(in_hull.mean() * 100.0), 2),
+                "method": ml,
+                "ALL_RMSE": ma["RMSE"], "ALL_R2": ma["R2"], "ALL_AmpR": ma["AmpR"],
+                "InHull_RMSE": mi["RMSE"], "InHull_R2": mi["R2"],
+                "OutHull_RMSE": mo["RMSE"], "OutHull_R2": mo["R2"],
+            })
+
+    meta["forliu"] = {
+        "n_b1": int(len(ds.df_b1)),
+        "n_b2": int(len(ds.df_b2)),
+        "n_b3": int(len(ds.df_b3)),
+        "sides": side_stats,
+        "elapsed_s": round(time.time() - t0, 1),
+    }
+    del sampled_dino, sampled_pix
+    gc.collect()
+
+
+# =====================================================================
+# 3. SJTU Regular Wave Right Raw View (80% -> 20% Extrap vs PINN)
+# =====================================================================
+
+def _run_sjtu_pinn_temporal_readonly(ds: SJTURegularAdapter, epochs: int = 2500) -> tuple[np.ndarray, dict]:
+    """Run read-only PINNWaveV2 on exact same 80%->20% split matching run_real_pinn_honest.py."""
+    wm_dir = str(PROJECT_ROOT / "wave_modeling")
+    if wm_dir not in sys.path:
+        sys.path.insert(0, wm_dir)
+    import run_real_pinn as rrp
+    from pinn_v2 import PINNWaveV2, train_pinn
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    md = rrp.measure_direction(ds.pinn_tr_series)
+    c_meas, n_dir = (None, None) if md is None else md
+    rotated = n_dir is not None
+
+    pts_tr = ds.pinn_tr_pts.copy()
+    pts_te = ds.pinn_te_pts.copy()
+    if rotated:
+        R = np.array([[n_dir[0], n_dir[1]], [-n_dir[1], n_dir[0]]])
+        pts_tr[:, :2] = pts_tr[:, :2] @ R.T
+        pts_te[:, :2] = pts_te[:, :2] @ R.T
+
+    c_prior = float(c_meas) if c_meas is not None else float(rrp.C_THEORY)
+    bounds = rrp.compute_bounds(pts_tr)
+    xyt = torch.tensor(pts_tr[:, [0, 1, 3]], dtype=torch.float32)
+    eta_t = torch.tensor(pts_tr[:, 2:3], dtype=torch.float32)
+    xyt_te = torch.tensor(pts_te[:, [0, 1, 3]], dtype=torch.float32)
+
+    sigmas = (0.5, 0.3, 8.0) if rotated else (0.5, 0.5, 8.0)
+    torch.manual_seed(0)
+    np.random.seed(0)
+    t_p0 = time.time()
+    model = PINNWaveV2(bounds, c_init=c_prior, learn_c=False, sigmas=sigmas)
+    model = train_pinn(
+        model, xyt, eta_t, bounds, epochs=epochs,
+        lambda_phys=1.0, n_colloc=2048, log_every=1000, device=device, seed=0,
+    )
+
+    model.eval()
+    with torch.no_grad():
+        pred_full = torch.cat(
+            [model.predict(xyt_te[i:i + 4096].to(device)) for i in range(0, len(xyt_te), 4096)]
+        ).cpu().numpy().ravel()
+    elapsed = time.time() - t_p0
+
+    m_full = compute_metrics(pred_full, ds.pinn_te_pts[:, 2])
+    pred_aligned = pred_full[ds.test_pinn_row_idx]
+    m_aligned = compute_metrics(pred_aligned, ds.df_test["eta_mm"].to_numpy(dtype=np.float64))
+    info = {
+        "c_prior": c_prior,
+        "dir_prior": None if n_dir is None else [float(n_dir[0]), float(n_dir[1])],
+        "full_test_N": int(len(ds.pinn_te_pts)),
+        "full_test_RMSE": m_full["RMSE"],
+        "full_test_R2": m_full["R2"],
+        "aligned_test_N": int(len(pred_aligned)),
+        "aligned_test_RMSE": m_aligned["RMSE"],
+        "aligned_test_R2": m_aligned["R2"],
+        "elapsed_s": round(elapsed, 1),
+    }
+    print(
+        f"  [PINNWaveV2 80%->20%] c={c_prior:.1f} | Full(N={len(pred_full)}): RMSE={m_full['RMSE']:.2f}mm, "
+        f"R2={m_full['R2']:.4f} | Aligned(N={len(pred_aligned)}): RMSE={m_aligned['RMSE']:.2f}mm, "
+        f"R2={m_aligned['R2']:.4f}, r={m_aligned['r']:.3f} ({elapsed:.1f}s)",
+        flush=True,
+    )
+    return pred_aligned, info
+
+
+def run_sjtu_benchmark(
+    extractor: StreamingDinoExtractor,
+    summary_rows: list[dict],
+    ablation_rows: list[dict],
+    meta: dict,
+    pinn_epochs: int = 2500,
+) -> None:
+    t0 = time.time()
+    print("\n" + "=" * 78, flush=True)
+    print("[3/3] SJTU Regular Wave Right Raw View: First 80% -> Last 20% Extrap vs PINN", flush=True)
+    print("=" * 78, flush=True)
+
+    ds = SJTURegularAdapter(train_frac=0.8, train_frame_step=5, test_frame_step=2)
+    nh, nw = compute_aligned_size(ds.h0, ds.w0, SJTU_RIGHT_MASK.scale)
+    sx, sy = nw / ds.w0, nh / ds.h0
+    print(
+        f"  Aligned split: f_split={ds.f_split} | Train={len(ds.df_train)} pts ({len(ds.tr_frames_sel)} frs) | "
+        f"Test={len(ds.df_test)} pts ({len(ds.te_frames_sel)} frs) | Image grid={nw}x{nh}",
+        flush=True,
+    )
+
+    y_tr = ds.df_train["eta_mm"].to_numpy(dtype=np.float64)
+    f_tr = ds.df_train["frame"].to_numpy(dtype=int)
+    y_te = ds.df_test["eta_mm"].to_numpy(dtype=np.float64)
+    uv_tr = extract_uv_matrix(ds.df_train, ds.sides, ds.w0, ds.h0)
+    uv_te = extract_uv_matrix(ds.df_test, ds.sides, ds.w0, ds.h0)
+
+    # 1. TrainMean baseline
+    p_mean = np.full_like(y_te, float(np.mean(y_tr)))
+    mm = compute_metrics(p_mean, y_te)
+    summary_rows.append({
+        "dataset": "SJTU_Temporal80_20", "split": "fr 0-799 -> 800-995", "method": "0_TrainMean",
+        "decoder": "Const", "RMSE": mm["RMSE"], "R2": mm["R2"], "r": 0.0, "AmpR": 0.0,
+        "WT_RMSE": mm["RMSE"], "WT_R2": mm["R2"], "RMSE_sub1": np.nan, "RMSE_sub2": np.nan,
+    })
+
+    # 2. Exact same-split PINNWaveV2 baseline (read-only)
+    pred_pinn, pinn_info = _run_sjtu_pinn_temporal_readonly(ds, epochs=pinn_epochs)
+    mp = compute_metrics(pred_pinn, y_te)
+    summary_rows.append({
+        "dataset": "SJTU_Temporal80_20", "split": "fr 0-799 -> 800-995", "method": "0_PINNWaveV2 (Temporal Extrap)",
+        "decoder": "PINN", "RMSE": mp["RMSE"], "R2": mp["R2"], "r": mp["r"], "AmpR": mp["AmpR"],
+        "WT_RMSE": np.nan, "WT_R2": np.nan, "RMSE_sub1": pinn_info["full_test_RMSE"], "RMSE_sub2": pinn_info["full_test_R2"],
+    })
+
+    # 3. Load & mask SJTU right raw images once (peak ~1.5 GB)
+    ts = time.time()
+    g_list, m_list = [], []
+    for fr in ds.all_frames:
+        a, b = mask_and_downscale(ds.read_raw("R", fr), SJTU_RIGHT_MASK)
+        g_list.append(a)
+        m_list.append(b)
+    g_st = np.stack(g_list)
+    m_st = np.stack(m_list)
+    del g_list, m_list
+
+    tr_indices = np.array([ds.f2i[fr] for fr in ds.tr_frames_sel], dtype=int)
+    bg = CausalBackgroundModel().fit(g_st[tr_indices], m_st[tr_indices])
+    mask_pct = float(m_st.mean() * 100.0)
+    print(
+        f"  [R] loaded {len(ds.all_frames)} frames in {time.time() - ts:.1f}s | "
+        f"tight mask={mask_pct:.1f}% | train delta_std={bg.d_std:.2f} gray",
+        flush=True,
+    )
+
+    splits = [("tr", ds.df_train, None), ("te", ds.df_test, None), ("wt", ds.df_test, ds.wt_perm)]
+    q_dino = make_query_sets(splits, "R", ds.f2i, sx, sy, nw, nh, ds.dt_frames, normalized=True)
+    q_pix = make_query_sets(splits, "R", ds.f2i, sx, sy, nw, nh, ds.dt_frames, normalized=False)
+
+    cache_sjtu = {
+        "frame": ds.df_test["frame"].to_numpy(),
+        "t_s": ds.df_test["t_s"].to_numpy(),
+        "u_mm": ds.df_test["u_mm"].to_numpy(),
+        "v_mm": ds.df_test["v_mm"].to_numpy(),
+        "y_te": y_te,
+        "pred_pinn": pred_pinn.astype(np.float32),
+    }
+
+    print(f"\n  --- SJTU Right View Extrapolation (N_tr={len(y_tr)}, N_te={len(y_te)}, std={y_te.std():.2f}mm) ---", flush=True)
+    print(f"  {'Method':35s} | {'RMSE':>8s} {'R2':>8s} {'r':>6s} {'AmpR':>5s} | {'WT_RMSE':>7s} {'WT_R2':>7s}", flush=True)
+
+    # Stream mode-by-mode so only ONE mode's float16 point cache resides in RAM at a time!
+    # Mode A: MASK_ONLY (anti-leakage ceiling)
+    u8_msk = bg.build_mask_only(m_st)
+    sd_msk = {("mask_only", "R"): extractor.extract_and_sample_streaming(u8_msk, q_dino)}
+    del u8_msk
+    for label, layers, temp in [
+        ("1_MASK_ONLY L6 (1f, leak ceil)", ("L6",), "1f"),
+        ("1_MASK_ONLY L12 (1f, leak ceil)", ("L12",), "1f"),
+        ("1_MASK_ONLY L6+12 (3f_diff, leak)", ("L6", "L12"), "3f_diff"),
+    ]:
+        Xtr = assemble_features(sd_msk, {}, ds.sides, "dino", "mask_only", layers, temp, "tr")
+        Xte = assemble_features(sd_msk, {}, ds.sides, "dino", "mask_only", layers, temp, "te")
+        Xwt = assemble_features(sd_msk, {}, ds.sides, "dino", "mask_only", layers, temp, "wt")
+        dec = RidgeDecoder(device=extractor.device).fit(Xtr, y_tr, f_tr)
+        pred = dec.predict(Xte)
+        pred_wt = dec.predict(Xwt)
+        ma = compute_metrics(pred, y_te)
+        mwt = compute_metrics(pred_wt, y_te)
+        print(
+            f"  {label:35s} | {ma['RMSE']:8.2f} {ma['R2']:8.4f} {ma['r']:6.3f} {ma['AmpR']:5.2f} | "
+            f"{mwt['RMSE']:7.2f} {mwt['R2']:7.3f}",
+            flush=True,
+        )
+        summary_rows.append({
+            "dataset": "SJTU_Temporal80_20", "split": "fr 0-799 -> 800-995", "method": label,
+            "decoder": "D0_Ridge", "RMSE": ma["RMSE"], "R2": ma["R2"], "r": ma["r"], "AmpR": ma["AmpR"],
+            "WT_RMSE": mwt["RMSE"], "WT_R2": mwt["R2"], "RMSE_sub1": np.nan, "RMSE_sub2": np.nan,
+        })
+        if label == "1_MASK_ONLY L6+12 (3f_diff, leak)":
+            cache_sjtu["pred_mask3f"] = pred.astype(np.float32)
+    del sd_msk
+    gc.collect()
+
+    # Mode B: DELTA_FIXED (Pixel_Delta + DINOv3 + D0..D4 Decoder Ablation)
+    u8_fix = bg.build_delta_fixed(g_st, m_st)
+    sp_fix = {"R": sample_pixel_stats_streaming(u8_fix, q_pix)}
+    sd_fix = {("delta_fixed", "R"): extractor.extract_and_sample_streaming(u8_fix, q_dino)}
+    del u8_fix, g_st, m_st
+    gc.collect()
+
+    for label, kind, layers, temp in [
+        ("Pixel_Delta (FixedBG, 1f)", "pixel", (), "1f"),
+        ("Pixel_Delta (FixedBG, 3f_diff)", "pixel", (), "3f_diff"),
+        ("2_DINO_FixedBG L6 (1f)", "dino", ("L6",), "1f"),
+        ("2_DINO_FixedBG L12 (1f)", "dino", ("L12",), "1f"),
+        ("2_DINO_FixedBG L6+12 (1f)", "dino", ("L6", "L12"), "1f"),
+        ("2_DINO_FixedBG L6 (3f_diff)", "dino", ("L6",), "3f_diff"),
+        ("2_DINO_FixedBG L12 (3f_diff)", "dino", ("L12",), "3f_diff"),
+        ("2_DINO_FixedBG L6+12 (3f_diff)", "dino", ("L6", "L12"), "3f_diff"),
+    ]:
+        Xtr = assemble_features(sd_fix, sp_fix, ds.sides, kind, "delta_fixed", layers, temp, "tr")
+        Xte = assemble_features(sd_fix, sp_fix, ds.sides, kind, "delta_fixed", layers, temp, "te")
+        Xwt = assemble_features(sd_fix, sp_fix, ds.sides, kind, "delta_fixed", layers, temp, "wt")
+        dec = RidgeDecoder(device=extractor.device).fit(Xtr, y_tr, f_tr)
+        pred = dec.predict(Xte)
+        pred_wt = dec.predict(Xwt)
+        ma = compute_metrics(pred, y_te)
+        mwt = compute_metrics(pred_wt, y_te)
+        print(
+            f"  {label:35s} | {ma['RMSE']:8.2f} {ma['R2']:8.4f} {ma['r']:6.3f} {ma['AmpR']:5.2f} | "
+            f"{mwt['RMSE']:7.2f} {mwt['R2']:7.3f}",
+            flush=True,
+        )
+        summary_rows.append({
+            "dataset": "SJTU_Temporal80_20", "split": "fr 0-799 -> 800-995", "method": label,
+            "decoder": "D0_Ridge", "RMSE": ma["RMSE"], "R2": ma["R2"], "r": ma["r"], "AmpR": ma["AmpR"],
+            "WT_RMSE": mwt["RMSE"], "WT_R2": mwt["R2"], "RMSE_sub1": np.nan, "RMSE_sub2": np.nan,
+        })
+        if label == "Pixel_Delta (FixedBG, 3f_diff)":
+            cache_sjtu["pred_pixel3f"] = pred.astype(np.float32)
+        elif label == "2_DINO_FixedBG L6+12 (3f_diff)":
+            cache_sjtu["pred_dino_l612_3f"] = pred.astype(np.float32)
+            cache_sjtu["pred_dino_wt"] = pred_wt.astype(np.float32)
+
+    # Decoder ablation D0..D4 on SJTU FixedBG L6+12 3f_diff
+    Xtr = assemble_features(sd_fix, sp_fix, ds.sides, "dino", "delta_fixed", ("L6", "L12"), "3f_diff", "tr")
+    Xte = assemble_features(sd_fix, sp_fix, ds.sides, "dino", "delta_fixed", ("L6", "L12"), "3f_diff", "te")
+    Xwt = assemble_features(sd_fix, sp_fix, ds.sides, "dino", "delta_fixed", ("L6", "L12"), "3f_diff", "wt")
+    print(f"\n  [Decoder Ablation] SJTU_Temporal80_20 | FixedBG_L6+12_3f (D={Xtr.shape[1]})", flush=True)
+    print(f"  {'Decoder':22s} | {'ValRMSE':>7s} | {'RMSE':>8s} {'R2':>8s} {'r':>6s} {'AmpR':>5s} | {'WT_R2':>7s}", flush=True)
+    for dec in build_decoder_suite(device=extractor.device):
+        dec.fit(Xtr, y_tr, f_tr, uv_tr=uv_tr)
+        pred = dec.predict(Xte, uv_te=uv_te)
+        pred_wt = dec.predict(Xwt, uv_te=uv_te)
+        ma = compute_metrics(pred, y_te)
+        mwt = compute_metrics(pred_wt, y_te)
+        val_rmse = float(dec.info.get("val_rmse", np.nan))
+        print(
+            f"  {dec.name:22s} | {_fmt(val_rmse):>7s} | {ma['RMSE']:8.2f} {ma['R2']:8.4f} "
+            f"{ma['r']:6.3f} {ma['AmpR']:5.2f} | {mwt['R2']:7.3f}",
+            flush=True,
+        )
+        ablation_rows.append({
+            "dataset": "SJTU_Temporal80_20", "feature": "FixedBG_L6+12_3f", "decoder": dec.name,
+            "val_RMSE": val_rmse, "RMSE": ma["RMSE"], "R2": ma["R2"],
+            "r": ma["r"], "AmpR": ma["AmpR"], "RMSE_late": np.nan,
+            "WT_RMSE": mwt["RMSE"], "WT_R2": mwt["R2"], "info": json.dumps(dec.info),
+        })
+        cache_sjtu[f"ablate_{dec.name}"] = pred.astype(np.float32)
+
+    np.savez_compressed(OUT_DIR / "cache_sjtu_extrap.npz", **cache_sjtu)
+    meta["sjtu"] = {
+        "f_split": int(ds.f_split),
+        "n_train": int(len(y_tr)),
+        "n_test": int(len(y_te)),
+        "mask_pct": mask_pct,
+        "delta_std": bg.d_std,
+        "pinn_baseline": pinn_info,
+        "elapsed_s": round(time.time() - t0, 1),
+    }
+    del sd_fix, sp_fix
+    gc.collect()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run unified 3-dataset visual wave benchmarks.")
+    parser.add_argument(
+        "--datasets",
+        nargs="+",
+        default=["sustech", "forliu", "sjtu"],
+        choices=["sustech", "forliu", "sjtu"],
+    )
+    parser.add_argument("--pinn-epochs", type=int, default=2500)
+    args = parser.parse_args()
+
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    t_all = time.time()
+    extractor = StreamingDinoExtractor()
+    print(f"StreamingDinoExtractor ready on {extractor.device} ({extractor.model_path})", flush=True)
+
+    summary_rows: list[dict] = []
+    ablation_rows: list[dict] = []
+    sparse_rows: list[dict] = []
+    meta: dict = {"device": str(extractor.device), "datasets": args.datasets}
+
+    if "sustech" in args.datasets:
+        run_sustech_benchmark(extractor, summary_rows, ablation_rows, meta)
+    if "forliu" in args.datasets:
+        run_forliu_benchmark(extractor, summary_rows, ablation_rows, sparse_rows, meta)
+    if "sjtu" in args.datasets:
+        run_sjtu_benchmark(extractor, summary_rows, ablation_rows, meta, pinn_epochs=args.pinn_epochs)
+
+    if summary_rows:
+        pd.DataFrame(summary_rows).to_csv(OUT_DIR / "benchmark_summary.csv", index=False)
+    if ablation_rows:
+        pd.DataFrame(ablation_rows).to_csv(OUT_DIR / "decoder_ablation.csv", index=False)
+    if sparse_rows:
+        pd.DataFrame(sparse_rows).to_csv(OUT_DIR / "forliu_sparse_summary.csv", index=False)
+
+    meta["total_elapsed_s"] = round(time.time() - t_all, 1)
+    (OUT_DIR / "benchmark_meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"\nALL BENCHMARKS DONE in {meta['total_elapsed_s']:.1f}s -> {OUT_DIR}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
