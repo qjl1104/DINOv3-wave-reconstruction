@@ -92,6 +92,11 @@ f=0.783Hz（本窗口实测，名义 0.79）；λ=2543mm（色散@0.783Hz 预测
   口径（仅求方向）；PINN 已用 --c 1992 重训验证（--tag c1992），
   R²=0.964 不变，产物 field_comparison_c1992.png / pinn_real_c1992.pt。
 
+- **PINN 可自行反演 c（2026-12-08，run_real_pinn_learnc.py）**：learn_c=True，
+  初值 500–6000、网络 seed 0/1/2 共 11 组全部收敛到 1986–1991mm/s（均值 1989，
+  在互谱诚实 CI 内），R² 不变。旧"c 反演不可靠"系幻影几何时代结论，已作废；
+  run_real_pinn.py 测向改为仅用 train 片段（去泄漏），过期注释已更新。
+
 ## 数据文件
 
 - pkl/npz 不进 git；重跑前备份 `data/trajectories/` 与 `wave_modeling/real_run/`。
