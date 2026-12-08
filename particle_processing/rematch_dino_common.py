@@ -52,6 +52,9 @@ def extended_candidates(rect_left, rect_right, td_l, td_r):
             il = [fl.index(f) for f in common]
             ir = [fr.index(f) for f in common]
             dy = pl[il, 1] - pr[ir, 1]
+            if getattr(rr, "LAST_DY0_CURVE", None) is not None:
+                c_arr = np.asarray(common, dtype=int)
+                dy = dy - rr.LAST_DY0_CURVE[np.clip(c_arr, 0, len(rr.LAST_DY0_CURVE) - 1)]
             disp = pl[il, 0] - pr[ir, 0]
             med_dy, med_disp, std_disp = np.median(np.abs(dy)), np.median(disp), disp.std()
             if med_dy > rr.MAX_MED_DY:

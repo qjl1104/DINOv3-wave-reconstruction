@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from diag_hovmoller_xcorr import (  # noqa: E402
     F_WAVE, compute_cross_spectral, fit_cn, peak_freq_interp,
 )
-from run_real_pinn import FPS, C_THEORY  # noqa: E402
+from run_real_pinn import FPS  # noqa: E402
 
 MIN_SEP = 300.0
 NEAR_SEP = 1000.0

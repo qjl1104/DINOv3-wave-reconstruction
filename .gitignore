@@ -58,6 +58,7 @@ Liu/SuperPoint-master/pretrained_models/
 
 # Virtual env & external repos
 .venv_fs/
+.venv_ppt/
 FoundationStereo/
 foundation_stereo_test/
 SuperGluePretrainedNetwork/

@@ -1,22 +1,22 @@
 # run_full_pipeline.py
 """
-波浪重建全链路端到端驱动（生产链，2026-07-29 切换为 v3 配方）：
+波浪重建全链路端到端驱动（生产链，2026-12-08 v3 物理修复版）：
 
-  [0] v3 检测（02c_detection_v3_localmax.py：顶帽+局部极大值+分水岭，零形状先验）
+  [0] v3 检测（02c_detection_v3_localmax.py：白顶帽 + 圆形峰距 r=6 +
+      skimage 强度图 -sm 掩膜分水岭，零形状先验）
       → data/detections/detections_{side}_v3.pkl
-  [1] 外观辅助重捕跟踪（03b_tracker_appearance.py --no-foam：紧门 12px +
-      NCC≥0.55 重捕；剔除 >1500px² 连通域来源的天然水沫检测点——连通域
-      面积判据已经核验精度 100%，亮度判据被数据推翻未采用）
+  [1] 物理外观跟踪（03b_tracker_appearance.py --no-foam：5px 紧门 + 轨道曲率
+      自适应重捕 + 距离/NCC≥0.55 联合代价；剔除天然水沫）
       → data/trajectories/trajectories_2d_{side}_v3nf.pkl
-  [2] 跳切清洗（clean_tracks_jumpcut.py）
+  [2] 物理跳切清洗（clean_tracks_jumpcut.py：5px 单帧 / 2.5px·gap+2）
       → data/trajectories/trajectories_2d_{side}_v3nf_jumpcut.pkl
-  [3] DINOv3 轨迹点描述子（compute_desc_tracks.py，已缓存且未过期则跳过）
-      → DINOv3/desc_v3nftracks_{side}.pkl
-  [4] DINO 辅助跨相机匹配（rematch_dino_v2.py --hung-only，匈牙利一对一最严口径）
+  [3] 跨相机几何匹配（rematch_dino_v2.py --hung-only：自适应时变极线漂移
+      dy0(t) + 视差平面 + 匈牙利一对一，不依赖 DINO 描述子）
       → data/trajectories/trajectories_3d_v3nf_hung_dino.pkl
-  [5] 相干性评估（eval_tracks.py：η std / 0.79Hz 主峰率 / 互谱相位 c）
-  [6] 方向先验 PINN（run_real_pinn.py）→ wave_modeling/real_run/pinn_real.pt
-  [7] 最终可视化（final_visualize.py）
+  [4] 相干性与基线评估（eval_tracks.py 欧拉/拉格朗日互谱 + eval_planewave_baseline.py）
+  [5] 方向先验 PINN（run_real_pinn.py：默认 learn_c=True 自主反演相速）
+      → wave_modeling/real_run/pinn_real.pt
+  [6] 最终可视化（final_visualize.py）
       → wave_modeling/real_run/final_result.png + final_field.npz
 
 各阶段按 mtime 判断：输入比产物新才重跑，否则跳过。
@@ -93,28 +93,28 @@ def main():
 
     # [0] v3 检测
     if stale(DET_V3.values(), sum(imgs.values(), [])):
-        run("0/7 v3 检测（双侧）",
+        run("0/6 v3 检测（双侧）",
             [PY, "particle_processing/02c_detection_v3_localmax.py", "both"])
     else:
-        print("[阶段 0/7] v3 检测已缓存且未过期，跳过")
+        print("[阶段 0/6] v3 检测已缓存且未过期，跳过")
 
-    # [1] 外观跟踪（--no-foam：剔除 >1500px² 连通域来源的天然水沫检测点）
+    # [1] 物理外观跟踪（--no-foam：剔除天然水沫检测点）
     if stale(TRAJ2D.values(), DET_V3.values()):
-        run("1/7 外观辅助重捕跟踪（泡沫过滤）",
+        run("1/6 物理外观跟踪（泡沫过滤）",
             [PY, "particle_processing/03b_tracker_appearance.py",
              DET_V3["left"], DET_V3["right"], TRAJ2D["left"], TRAJ2D["right"],
              "--no-foam"])
     else:
-        print("[阶段 1/7] 2D 轨迹已缓存且未过期，跳过")
+        print("[阶段 1/6] 2D 轨迹已缓存且未过期，跳过")
 
-    # [2] 跳切清洗
+    # [2] 物理跳切清洗
     if stale(TRAJ2D_JC.values(), TRAJ2D.values()):
-        run("2/7 跳切清洗",
+        run("2/6 跳切清洗",
             [PY, "particle_processing/clean_tracks_jumpcut.py",
              "--src", TRAJ2D["left"], TRAJ2D["right"],
              "--dst", TRAJ2D_JC["left"], TRAJ2D_JC["right"]])
     else:
-        print("[阶段 2/7] 跳切清洗已缓存且未过期，跳过")
+        print("[阶段 2/6] 跳切清洗已缓存且未过期，跳过")
 
     # [3] 跨相机几何匹配（匈牙利一对一，不依赖 DINO 描述子；DINO 消融对比见 rematch_dino_v2.py 不加 --hung-only）
     if stale([TRAJ_3D], list(TRAJ2D_JC.values())):

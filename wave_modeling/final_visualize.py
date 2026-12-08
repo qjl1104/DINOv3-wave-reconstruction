@@ -20,7 +20,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from diag_hovmoller_xcorr import peak_freq_interp, stokes_deep_water  # noqa: E402
 from pinn_v2 import PINNWaveV2  # noqa: E402
-from run_real_pinn import C_THEORY, FPS, OUT, PKL, prepare_data  # noqa: E402
+from run_real_pinn import C_THEORY, OUT, PKL, prepare_data  # noqa: E402
 
 F_WAVE_PAPER = 0.79   # 论文规则波频率 Hz
 

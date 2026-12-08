@@ -36,7 +36,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import run_real_pinn as rrp                          # noqa: E402 只读复用
-from diag_hovmoller_xcorr import compute_cross_spectral, stokes_deep_water  # noqa: E402
+from diag_hovmoller_xcorr import compute_cross_spectral  # noqa: E402
 from pinn_v2 import PINNWaveV2, sample_collocation   # noqa: E402
 
 DEVICE = rrp.DEVICE

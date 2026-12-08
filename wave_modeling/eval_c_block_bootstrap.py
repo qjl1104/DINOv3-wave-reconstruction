@@ -32,7 +32,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from diag_hovmoller_xcorr import compute_cross_spectral, fit_cn  # noqa: E402
 from eval_tracks import load_series  # noqa: E402
-from run_real_pinn import FPS, C_THEORY, PKL, OUT  # noqa: E402
+from run_real_pinn import FPS, PKL, OUT  # noqa: E402
 
 MIN_SEP = 300.0    # 同 eval_tracks
 NEAR_SEP = 1000.0  # 同 eval_tracks

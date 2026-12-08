@@ -59,6 +59,7 @@ COARSE_DY = 6.0         # 第一步估计极线漂移 dy0(t) 的粗纵向门 px
 COARSE_PLANE_TOL = 5.0  # 估计 dy0(t) 用的高置信视差平面容差 px
 DY0_BIN_FRAMES = 50     # 时变极线漂移 dy0(t) 分箱宽度（帧，50fps=1s）
 DY0_ADAPTIVE = True     # True：自适应估计 dy0(t)；False：退回 dy0=0（对照用）
+LAST_DY0_CURVE = None   # 最近一次 match_pairs 估计的 dy0(frame) 曲线（供 rematch_dino_common 同步去漂移）
 DISP_RANGE = (300, 1100)  # 视差合理范围（FoundationStereo 实测 413–1001 余量放宽）
 MAX_DISP_STD = 30.0     # 视差波动上限（波幅小 → 深度近似不变 → 视差近恒定）
 MIN_TRAJ_LEN = 30       # 参与匹配的最短轨迹
@@ -271,7 +272,9 @@ def match_pairs(rect_left, rect_right):
         print(f"[视差平面] d = {DISP_PLANE[0]:.3e}·x {DISP_PLANE[1]:+.3e}·y "
               f"{DISP_PLANE[2]:+.1f}，TOL={DISP_PLANE_TOL:.0f}px：拒绝 {n_plane_rej} 对")
 
+    global LAST_DY0_CURVE
     dy0_curve = _estimate_dy0_curve(coarse_items, max_frame)
+    LAST_DY0_CURVE = dy0_curve
 
     cost = np.full((nL, nR), np.inf)
     stats_grid = {}
