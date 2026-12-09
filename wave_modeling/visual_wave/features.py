@@ -164,7 +164,8 @@ class StreamingDinoExtractor:
                 for bi, otag in enumerate(offsets):
                     f0 = F.grid_sample(grid[bi:bi + 1], pts, mode="bilinear", align_corners=False)[0, :, 0, :].T
                     f1 = F.grid_sample(grid_avg[bi:bi + 1], pts, mode="bilinear", align_corners=False)[0, :, 0, :].T
-                    per_off[otag].append(torch.cat([f0, f1], dim=1).cpu().numpy())
+                    # Match the point-feature quantization used to fit the decoder.
+                    per_off[otag].append(torch.cat([f0, f1], dim=1).to(torch.float16).cpu().numpy())
             del grids
 
         f_0 = np.hstack(per_off["0"]).astype(np.float32)

@@ -12,7 +12,6 @@
 """
 
 import os
-import pickle
 import sys
 
 import numpy as np
@@ -21,7 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from diag_hovmoller_xcorr import (  # noqa: E402
     F_WAVE, compute_cross_spectral, fit_cn, peak_freq_interp,
 )
-from run_real_pinn import FPS  # noqa: E402
+from run_real_pinn import FPS, load_trajectories, pca_plane_coords  # noqa: E402
 
 MIN_SEP = 300.0
 NEAR_SEP = 1000.0
@@ -45,31 +44,29 @@ def _regrid_uniform(fr, et, max_interp_gap=4):
 
 
 def load_series(pkl_path, min_len=30):
-    with open(pkl_path, "rb") as f:
-        trajs = pickle.load(f)
-    trajs = [np.asarray(t, dtype=np.float64) for t in trajs if len(t) >= min_len]
-    allpts = np.vstack([t[:, 1:4] for t in trajs])
-    c0 = allpts.mean(axis=0)
-    _, _, vt = np.linalg.svd(allpts - c0, full_matrices=False)
-    series = []
-    for t in trajs:
-        d = t[:, 1:4] - c0
-        series.append(np.c_[d @ vt[0], d @ vt[1], d @ vt[2], t[:, 0] / FPS])
-    return series
+    trajs = load_trajectories(pkl_path, min_len)
+    if not trajs:
+        raise ValueError(f"No 3D segment in {pkl_path} has at least {min_len} observations")
+    return pca_plane_coords(trajs)[0]
 
 
 def evaluate(pkl_path, label):
-    series = load_series(pkl_path)
+    tracks = load_trajectories(pkl_path, min_len=30)
+    if not tracks:
+        print(f"\n=== {label} ===\n[量] 片段 0 条（≥30 帧）| 总点 0")
+        return
+    series = pca_plane_coords(tracks)[0]
     lens = np.array([len(s) for s in series])
     allpts = np.vstack(series)
     # MAD 离群剔除
     eta = allpts[:, 2]
-    mad = 1.4826 * np.median(np.abs(eta - np.median(eta)))
+    med = np.median(eta)
+    mad = 1.4826 * np.median(np.abs(eta - med))
     thr = 5 * max(mad, 1e-6)
-    series = [s[np.abs(s[:, 2] - np.median(eta)) < thr] for s in series]
+    series = [s[np.abs(s[:, 2] - med) < thr] for s in series]
     series = [s for s in series if len(s) > 0]   # MAD 可能整段剔空
     if not series:
-        print(f"\n=== {label} ===\n[质] MAD 剔除后无剩余片段，跳过评估")
+        print(f"\n=== {label} ===\n[量] 片段 0 条（MAD 后）| 总点 0\n[质] MAD 剔除后无剩余片段，跳过评估")
         return
     # 逐片段 debias（每片段减自身中位数：一个常数，不跨片段共享信息）
     offsets = np.array([np.median(s[:, 2]) for s in series])

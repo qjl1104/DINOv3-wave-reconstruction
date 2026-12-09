@@ -3,10 +3,10 @@
 欧拉平面波留出基线评估（与 run_real_pinn.py 同划分、同预处理）：
 在粒子瞬时位置 (u_p(t), v_p(t), t) 上用训练片段拟合：
   1. 一阶平面波（5 参数）：η = a1·cos(θ) + b1·sin(θ), θ = kx·u + ky·v − ω·t
-  2. 二阶 Stokes 平面波（7 参数）：+ a2·cos(2θ) + b2·sin(2θ)
+  2. 双谐波平面波（7 参数）：+ a2·cos(2θ) + b2·sin(2θ)，二次谐波的幅相自由拟合。
 
 用途：
-  - 给出欧拉参考系下的全局自由拟合 (f_E, λ, c_E, A1, A2)，与互谱法/浪高仪独立对照；
+  - 对同批轨迹全局拟合 (f_E, λ, c_E, A1, A2)，互谱结果用于初始化，浪高仪用于外部频率对照；
   - 给出 PINN 留出 R² 的解析基线（防规则波上夸大神经网络增益）。
 
 用法：.venv_fs/Scripts/python.exe wave_modeling/eval_planewave_baseline.py [pkl]
@@ -23,7 +23,8 @@ from diag_hovmoller_xcorr import compute_cross_spectral, stokes_deep_water  # no
 import run_real_pinn as rrp  # noqa: E402
 
 
-def fit_planewave(pts_tr, pts_te, k_init, n_init, f_init, order=2, max_fit_pts=80000, seed=0):
+def fit_planewave(pts_tr, pts_te, k_init, n_init, f_init, order=2, max_fit_pts=80000,
+                  seed=0, test_transform=None, return_predictions=False):
     """pts_*: [N, 4] = [u, v, eta, t]。在训练集上非线性最小二乘拟合，留出集评 R²/RMSE。"""
     if len(pts_tr) > max_fit_pts:
         rng = np.random.default_rng(seed)
@@ -77,13 +78,17 @@ def fit_planewave(pts_tr, pts_te, k_init, n_init, f_init, order=2, max_fit_pts=8
 
     y_te = pts_te[:, 2]
     yhat = pred(p, pts_te)
+    if test_transform is not None:
+        yhat = test_transform(yhat)
     mse = float(np.mean((yhat - y_te) ** 2))
     r2 = 1.0 - mse / float(np.var(y_te))
     rmse = float(np.sqrt(mse))
     return {
         "order": order, "f_E": f_E, "lam": lam, "c_E": c_E,
         "n": (kx / k, ky / k), "A1": A1, "A2": A2,
+        "parameters": p.tolist(),
         "r2": r2, "rmse": rmse,
+        **({"predictions": yhat} if return_predictions else {}),
     }
 
 
@@ -98,7 +103,7 @@ def main():
     for order in (1, 2):
         res = fit_planewave(d["dedup_tr"], d["dedup_te"], k0, n0, f0, order=order)
         ref = stokes_deep_water(res["f_E"], res["A1"])
-        tag = "一阶平面波(5参)" if order == 1 else "二阶Stokes波(7参)"
+        tag = "一阶平面波(5参)" if order == 1 else "双谐波平面波(7参)"
         print(f"[{tag}] 欧拉 f_E={res['f_E']:.4f} Hz | λ={res['lam']:.1f} mm "
               f"(Stokes {ref['lam_stokes']:.1f}) | c_E={res['c_E']:.1f} mm/s "
               f"(Stokes {ref['c_stokes']:.1f}, 线性 {ref['c_lin']:.1f}) | "

@@ -290,6 +290,22 @@ def test_edge_cases():
     print("  [PASS] 边界场景处理正确")
 
 
+def test_pca_height_translation_gradient():
+    points = torch.randn(1, 40, 3, generator=torch.Generator().manual_seed(6))
+    points = (points * torch.tensor([400., 300., 25.]) + torch.tensor([0., 0., 4000.])).requires_grad_()
+    scores = torch.ones(1, 40)
+    cfg = Config()
+    for limit in (40, 20):
+        cfg.MAX_PINN_POINTS = limit
+        _, _, zero_mean = PINNPhysicsLoss(cfg).compute_pinn_loss(points, scores)
+        gradient, = torch.autograd.grad(zero_mean, points)
+        if limit == 40:
+            assert zero_mean.item() == 0 and torch.count_nonzero(gradient) == 0
+        else:
+            assert gradient.abs().max() > 0
+            torch.testing.assert_close(gradient.sum(dim=1), torch.zeros(1, 3), atol=1e-8, rtol=0)
+
+
 if __name__ == "__main__":
     print("=" * 60)
     print("反捷径损失单元功能测试")
@@ -300,6 +316,7 @@ if __name__ == "__main__":
     test_lr_consistency_loss()
     test_full_forward_backward()
     test_edge_cases()
+    test_pca_height_translation_gradient()
 
     print("\n" + "=" * 60)
     print("所有测试通过！")

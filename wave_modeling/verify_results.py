@@ -10,6 +10,7 @@
 输出：wave_modeling/real_run/verify_results.png
 """
 
+import argparse
 import os
 import sys
 
@@ -18,7 +19,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pinn_v2 import PINNWaveV2  # noqa: E402
-from run_real_pinn import C_THEORY, FPS, OUT, PKL, prepare_data  # noqa: E402
+from run_real_pinn import C_THEORY, FPS, OUT, PKL, checkpoint_basis, elevation_sign, prepare_data  # noqa: E402
 
 F_WAVE = 0.79
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
@@ -52,12 +53,17 @@ def main():
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    pkl = sys.argv[1] if len(sys.argv) > 1 else PKL
-    ck = torch.load(os.path.join(OUT, "pinn_real.pt"), map_location="cpu",
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pkl", nargs="?", default=PKL)
+    parser.add_argument("--checkpoint", default=os.path.join(OUT, "pinn_real.pt"))
+    parser.add_argument("--output-dir", default=OUT)
+    args = parser.parse_args()
+    os.makedirs(args.output_dir, exist_ok=True)
+    pkl = args.pkl
+    ck = torch.load(args.checkpoint, map_location="cpu",
                     weights_only=False)
-    if "pca_vt" not in ck or "plane_centroid" not in ck:
-        raise RuntimeError("checkpoint 缺少 pca_vt/plane_centroid，请用当前 run_real_pinn.py 重新生成模型")
-    basis = (ck["plane_centroid"], ck["pca_vt"])
+    basis = checkpoint_basis(ck, pkl)
+    sign = elevation_sign(basis[0], basis[1][2])
     series, allpts, _ = prepare_data(pkl, basis=basis)
     rot = ck.get("rot", np.eye(2))
     model = PINNWaveV2(ck["bounds"], c_init=C_THEORY, learn_c=False)
@@ -79,11 +85,11 @@ def main():
         s = series[si]
         s_rot = s.copy()
         s_rot[:, :2] = s_rot[:, :2] @ rot.T
-        t_, eta_ = s_rot[:, 3], s_rot[:, 2]
+        t_, eta_ = s_rot[:, 3], s_rot[:, 2] * sign
         # PINN 先在相同（缺帧）采样点上预测，再与数据一起插回均匀帧时间基
         q = torch.tensor(s_rot[:, [0, 1, 3]], dtype=torch.float32).to(DEVICE)
         with torch.no_grad():
-            pred = model.predict(q).cpu().numpy().ravel()
+            pred = model.predict(q).cpu().numpy().ravel() * sign
         # 帧号含缺帧：带通/FFT 前把数据与 PINN 序列重采样到均匀帧网格
         t_u, eta_u, pred_u = _regrid_uniform(t_, eta_, pred)
         eta_w = bandpass(eta_u)
@@ -124,7 +130,7 @@ def main():
               f"（低频漂移，师兄论文亦记载此现象）；带通后主峰 {fq[kw]:.3f} Hz、"
               f"振幅 {amp:.1f} mm")
     fig.tight_layout()
-    png = os.path.join(OUT, "verify_results.png")
+    png = os.path.join(args.output_dir, "verify_results.png")
     fig.savefig(png, dpi=140)
     print(f"[输出] {png}")
     print(f"复算全量指标：.venv_fs/Scripts/python.exe wave_modeling/eval_tracks.py "

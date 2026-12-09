@@ -24,7 +24,12 @@ sys.path.insert(0, PP_DIR)
 
 # 2D 轨迹 pkl 反序列化需要 Track 等类定义（与 stage_gallery.py 相同的补丁）
 import __main__  # noqa: E402
+from detection_output import load_detections_pair
+from frame_identity import file_revision
+from archive_pairs import pair_is_current
 import rematch_rectified as rr  # noqa: E402
+from wave_modeling.production_paths import OUT as REAL_RUN, PKL as TRAJ3D
+from wave_modeling.run_real_pinn import checkpoint_basis, elevation_sign, file_sha256
 
 for _n in ["Track", "UltraTrack", "WaveParticleTrack", "StrictTrack",
            "SimpleKalmanFilter", "ImprovedKalmanFilter",
@@ -39,10 +44,8 @@ DISP_PLANE_TOL = rr.DISP_PLANE_TOL
 
 CALIB = os.path.join(ROOT, "camera_calibration/params/stereo_calib_params_from_matlab_full.npz")
 TRAJ2D = {s: os.path.join(ROOT, f"data/trajectories/trajectories_2d_{s}_v3nf_jumpcut.pkl") for s in ("left", "right")}
-TRAJ3D = os.path.join(ROOT, "data/trajectories/trajectories_3d_v3nf_hung_dino.pkl")
-PINN_PT = os.path.join(ROOT, "wave_modeling/real_run/pinn_real.pt")
-FIELD_NPZ = os.path.join(ROOT, "wave_modeling/real_run/final_field.npz")
-REAL_RUN = os.path.join(ROOT, "wave_modeling/real_run")
+PINN_PT = os.path.join(REAL_RUN, "pinn_real.pt")
+FIELD_NPZ = os.path.join(REAL_RUN, "final_field.npz")
 YAN_DIR = os.path.join(ROOT, "data/reference/yan2021_gauge")
 FPS = 50.0
 F_WAVE = 0.79
@@ -58,19 +61,13 @@ def load_calib():
 
 
 @st.cache_data
-def load_detections_meta(side):
-    """v3 检测的 meta(area/peak/contrast/big_comp)，无则返回 None。"""
-    p = os.path.join(ROOT, f"data/detections/detections_{side}_v3_meta.pkl")
-    if not os.path.exists(p):
-        return None
-    with open(p, "rb") as f:
-        return pickle.load(f)
+def _load_v3_detection_pair(path, primary_revision, side_revision):
+    return load_detections_pair(path)
 
 
 @st.cache_data
-def load_detections(side, version="v1"):
-    suffix = "" if version == "v1" else f"_{version}"
-    with open(os.path.join(ROOT, f"data/detections/detections_{side}{suffix}.pkl"), "rb") as f:
+def _load_detection_points(path, revision):
+    with open(path, "rb") as f:
         return pickle.load(f)
 
 
@@ -80,9 +77,14 @@ def load_tracks2d(side, variant="v3nf"):
         return pickle.load(f)
 
 
-@st.cache_data
 def load_traj3d(variant="v3nf_hung"):
-    with open(os.path.join(ROOT, f"data/trajectories/trajectories_3d_{variant}_dino.pkl"), "rb") as f:
+    path = TRAJ3D if variant == "v3nf_hung" else os.path.join(ROOT, f"data/trajectories/trajectories_3d_{variant}_dino.pkl")
+    return _read_traj3d(path, file_revision(path))
+
+
+@st.cache_data
+def _read_traj3d(path, revision):
+    with open(path, "rb") as f:
         return pickle.load(f)
 
 
@@ -90,10 +92,50 @@ TRAJ2D_VARIANTS = {"v3nf (泡沫过滤, 生产)": "v3nf", "v3app (含泡沫, 对
 TRAJ3D_VARIANTS = {"v3nf_hung (泡沫过滤, 生产)": "v3nf_hung", "v3app_hung (含泡沫, 对照)": "v3app_hung"}
 
 
-@st.cache_data
 def load_field():
-    f = np.load(FIELD_NPZ)
-    return {k: f[k] for k in f.files}
+    def optional_revision(path):
+        try:
+            return file_revision(path)
+        except FileNotFoundError:
+            return None
+
+    return _read_field(file_revision(FIELD_NPZ), optional_revision(PINN_PT), optional_revision(TRAJ3D))
+
+
+@st.cache_data
+def _read_field(field_revision, checkpoint_revision, trajectory_revision):
+    with np.load(FIELD_NPZ) as data:
+        field = {k: data[k] for k in data.files}
+    if "eta_positive" in field:
+        if str(field["eta_positive"]) != "toward_camera":
+            raise ValueError("场文件的高程方向未知，请用 final_visualize.py 重新导出")
+        for key, path, stamp in (("checkpoint_sha256", PINN_PT, checkpoint_revision),
+                                 ("trajectory_sha256", TRAJ3D, trajectory_revision)):
+            if key not in field:
+                raise ValueError(f"场文件缺少 {key}，请从配对的权重和轨迹重新导出")
+            if stamp is not None and str(field[key]) != file_sha256(path):
+                raise ValueError(f"场文件的输入指纹与 {os.path.basename(path)} 不匹配，请检查产物配对")
+        return field
+    # Legacy NPZ has no checkpoint hash. Verify raw grid predictions before
+    # applying a sign from the checkpoint currently beside the export.
+    import torch
+    from wave_modeling.pinn_v2 import PINNWaveV2
+    ck = torch.load(PINN_PT, map_location="cpu", weights_only=False)
+    checkpoint_basis(ck, TRAJ3D)
+    model = PINNWaveV2(ck["bounds"], learn_c=False)
+    model.load_state_dict(ck["model"])
+    model.eval()
+    eta = field["eta"]
+    idx = np.unravel_index(np.linspace(0, eta.size-1, 29, dtype=int), eta.shape)
+    coords = np.column_stack([field[k][i] for k, i in zip(("xi", "zeta", "t"), idx)])
+    with torch.no_grad():
+        predicted = model.predict(torch.tensor(coords, dtype=torch.float32)).numpy().ravel()
+    if not np.allclose(eta[idx], predicted, rtol=1e-4, atol=0.02):
+        raise ValueError("场文件与当前 PINN 权重不匹配，请从对应 checkpoint 重新导出")
+    sign = elevation_sign(ck["plane_centroid"], ck["plane_normal"])
+    field["eta"] *= sign
+    field["eta_wave"] *= sign
+    return field
 
 
 @st.cache_data
@@ -161,7 +203,7 @@ def plane_vt(pts):
 
 def fit_plane(pts):
     c, vt = plane_vt(pts)
-    nvec = vt[2] * np.sign(vt[2][2])
+    nvec = vt[2] * elevation_sign(c, vt[2])
     return c, nvec
 
 
@@ -215,12 +257,20 @@ def tab_overview():
     st.markdown("""每道工序的交互检视见上方页签。本页做**产物新鲜度体检**：
 若产物的修改时间早于其输入（红色），说明该环节在输入更新后未重跑，看到的图是旧数据。""")
 
-    chain = [
-        ("v3 检测 (左)", os.path.join(ROOT, "data/detections/detections_left_v3.pkl"), []),
-        ("v3 检测 (右)", os.path.join(ROOT, "data/detections/detections_right_v3.pkl"), []),
-        ("2D 轨迹 jumpcut (左)", TRAJ2D["left"], [os.path.join(ROOT, "data/detections/detections_left_v3.pkl")]),
-        ("2D 轨迹 jumpcut (右)", TRAJ2D["right"], [os.path.join(ROOT, "data/detections/detections_right_v3.pkl")]),
-        ("3D 轨迹 (v3nf_hung, 生产)", TRAJ3D, [TRAJ2D["left"], TRAJ2D["right"]]),
+    chain = []
+    for side, label in (("left", "左"), ("right", "右")):
+        det = os.path.join(ROOT, f"data/detections/detections_{side}_v3.pkl")
+        meta = os.path.splitext(det)[0] + "_meta.pkl"
+        tracks = os.path.join(ROOT, f"data/trajectories/trajectories_2d_{side}_v3nf.pkl")
+        chain.extend([
+            (f"v3 检测 ({label})", det, [CALIB]),
+            (f"v3 检测元数据 ({label})", meta, [det]),
+            (f"2D 轨迹 ({label})", tracks, [det, meta, CALIB]),
+            (f"2D 轨迹 jumpcut ({label})", TRAJ2D[side], [tracks]),
+        ])
+    chain += [
+        ("3D 轨迹 (v3nf_hung, 生产)", TRAJ3D, [*TRAJ2D.values(), CALIB]),
+        ("3D 粒子 ID 边车", os.path.splitext(TRAJ3D)[0] + "_ids.pkl", [TRAJ3D]),
         ("PINN 模型 (learn_c=True)", PINN_PT, [TRAJ3D]),
         ("最终场 npz", FIELD_NPZ, [PINN_PT]),
         ("最终成果图", os.path.join(REAL_RUN, "final_result.png"), [PINN_PT]),
@@ -233,8 +283,11 @@ def tab_overview():
             rows.append((name, "缺失", "-", "-"))
             continue
         mt = os.path.getmtime(path)
-        stale = [os.path.basename(d) for d in deps if os.path.exists(d) and os.path.getmtime(d) > mt]
-        status = "🔴 过期(早于: " + ", ".join(stale) + ")" if stale else "🟢 最新"
+        issues = [os.path.basename(d) for d in deps if not os.path.isfile(d) or os.path.getmtime(d) > mt]
+        status = "🔴 输入缺失或已更新 (" + ", ".join(issues) + ")" if issues else "🟢 与所列输入一致"
+        for suffix in ("_meta", "_ids"):
+            if path.endswith(suffix + ".pkl") and not pair_is_current(deps[0], suffix):
+                status = "🔴 主文件与边车内容不匹配"
         rows.append((name, time.strftime("%m-%d %H:%M", time.localtime(mt)),
                      f"{os.path.getsize(path) / 1e6:.1f} MB", status))
     st.table({"产物": [r[0] for r in rows], "修改时间": [r[1] for r in rows],
@@ -296,10 +349,29 @@ def tab_detection():
     st.header("② 粒子检测")
     col_s, col_v = st.columns(2)
     side = col_s.radio("相机", ["left", "right"], horizontal=True, key="det_side")
-    version = col_v.radio("检测版本", ["v1", "v2", "v3"], horizontal=True, key="det_ver",
-                          help="v1=生产严格形状过滤 | v2=放宽形状过滤 | v3=局部极大值(零形状先验)")
-    dets = load_detections(side, version)
-    metas = load_detections_meta(side) if version == "v3" else None
+    version = col_v.radio("检测版本", ["v1", "v2", "v3"], index=2, horizontal=True, key="det_ver",
+                          help="v1=严格形状过滤 | v2=放宽形状过滤 | v3=生产局部极大值检测")
+    suffix = "" if version == "v1" else f"_{version}"
+    path = os.path.join(ROOT, f"data/detections/detections_{side}{suffix}.pkl")
+    metas = None
+    read_errors = (OSError, ValueError, pickle.UnpicklingError, EOFError)
+    try:
+        stamp = file_revision(path)
+        if version == "v3":
+            meta = os.path.splitext(path)[0] + "_meta.pkl"
+            try:
+                dets, metas = _load_v3_detection_pair(path, stamp, file_revision(meta))
+            except read_errors as exc:
+                st.warning(f"水沫标记缺失或未通过配对校验，仅显示检测坐标。{exc}")
+                dets = _load_detection_points(path, stamp)
+        else:
+            dets = _load_detection_points(path, stamp)
+    except read_errors as exc:
+        st.warning(f"无法读取 {side} 的 {version} 检测点。{exc}")
+        return
+    if not len(dets):
+        st.info("检测文件中没有帧。")
+        return
     frame0, playing, fps = frame_player("det", "帧号(0基)", list(range(len(dets))))
     hide_foam = False
     if version == "v3" and metas is not None:
@@ -322,9 +394,11 @@ def tab_detection():
             n_clean += 1
             col = (0, 255, 0)
         cv2.circle(rect, (int(x), int(y)), 8, col, 2, cv2.LINE_AA)
-    cv2.putText(rect, f"{n_clean} markers + {n_foam} foam @f{frame0} [{version}]", (20, 50),
+    count_label = f"{n_clean} markers + {n_foam} foam" if mm is not None else f"{len(pts)} detections"
+    cv2.putText(rect, f"{count_label} @f{frame0} [{version}]", (20, 50),
                 cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 255, 255), 3)
-    st.image(bgr2rgb(rect), caption=f"检测点叠加 frame {frame0} ({version})：绿=标识物 红=巨型水沫域 橙=带内水沫", width='stretch')
+    legend = "绿=标识物 红=巨型水沫域 橙=带内水沫" if mm is not None else "绿=未分类检测点"
+    st.image(bgr2rgb(rect), caption=f"检测点叠加 frame {frame0} ({version})，{legend}", width='stretch')
     counts = np.array([len(d) for d in dets])
     st.line_chart({"每帧检测数": counts})
     st.caption(f"{version} 全序列: 均值 {counts.mean():.0f}, 最小 {counts.min()}, 最大 {counts.max()}。"
@@ -546,21 +620,25 @@ def tab_pointcloud():
     else:
         # 单帧波剖面：复用训练 PCA 基底 + 按整条轨迹求中位数去偏 + 沿实测传播向 ξ
         ck = None
-        if os.path.exists(PINN_PT):
+        if TRAJ3D_VARIANTS[variant] == "v3nf_hung" and os.path.exists(PINN_PT):
             import torch
             ck = torch.load(PINN_PT, map_location="cpu", weights_only=False)
         pts_all = np.vstack([t[:, 1:4] for t in trajs if len(t)])
-        if ck is not None and "pca_vt" in ck and "plane_centroid" in ck:
-            c = np.asarray(ck["plane_centroid"], dtype=np.float64)
-            vt = np.asarray(ck["pca_vt"], dtype=np.float64)
-            nvec = vt[2]
+        if ck is not None:
+            try:
+                c, vt = checkpoint_basis(ck, TRAJ3D)
+            except ValueError as exc:
+                st.warning(str(exc))
+                return
         else:
-            c, nvec = fit_plane(pts_all)
-            _, vt = plane_vt(pts_all)
+            c, vt = plane_vt(pts_all)
+        nvec = vt[2] * elevation_sign(c, vt[2])
         if ck is not None and "rot" in ck:
             n2 = np.asarray(ck["rot"], dtype=np.float64)[0]
+            axis_title = "传播方向 ξ (mm)"
         else:
             n2 = np.array([1.0, 0.0], dtype=np.float64)
+            axis_title = "第一平面主轴 (mm)"
         xs, ys = [], []
         for t in trajs:
             sel = (t[:, 0] == frame0)
@@ -590,8 +668,8 @@ def tab_pointcloud():
             yy = coef[0] * np.sin(2 * np.pi * xx / Lw) + coef[1] * np.cos(2 * np.pi * xx / Lw) + coef[2]
             fig.add_trace(go.Scatter(x=xx, y=yy, mode="lines",
                                      name=f"拟合 λ={Lw:.0f} A={A_fit:.0f} R²={r2:.2f}"))
-            st.caption(f"正弦拟合: λ={Lw:.0f} mm（理论 2502）, A={A_fit:.1f} mm（理论 40）, R²={r2:.2f}")
-        fig.update_layout(height=450, xaxis_title="ξ mm", yaxis_title="η mm")
+            st.caption(f"沿所选轴的拟合周期 {Lw:.0f} mm，振幅 {A_fit:.1f} mm，R²={r2:.2f}")
+        fig.update_layout(height=450, xaxis_title=axis_title, yaxis_title="η mm")
         st.plotly_chart(fig, width='stretch')
     if mode != "全序列点云(抽稀)":
         frame_player_tick("pc", fr_has, fps)
@@ -599,9 +677,9 @@ def tab_pointcloud():
 
 def tab_judge():
     st.header("⑥ 互谱相位裁判")
-    st.markdown("互谱相位法从轨迹对的重叠窗口平均位置测波数与传播方向，结合漂移/Hilbert 分离欧拉频率 "
-                "`f_E = 0.7898 Hz`（与浪高仪 `0.78994 Hz` 吻合到约 0.05%；Hilbert 与 Doppler 代数等价 "
-                "`c_E = c_L + U`，独立欧拉旁证为全局平面波拟合 `f_E = 0.7895 Hz`）。三阶深水 Stokes 理论相速：**1997 mm/s**，"
+    st.markdown("由轨迹对在重叠窗口内的平均位置和互谱相位估计波数与方向。结合漂移，Hilbert 和 Doppler 分别给出欧拉频率 "
+                "`0.7898 Hz` 和 `0.7896 Hz`，两者满足同一关系 `c_E = c_L + U`。用训练段互谱初始化，在同批轨迹上拟合平面波得 "
+                "`0.7895 Hz`。外部浪高仪主频为 `0.78994 Hz`。三阶深水 Stokes 理论相速为 **1997 mm/s**，"
                 "线性深水理论 **1977 mm/s**（当前生产基线 `c_E = 1996 mm/s`，与三阶 Stokes 在标定尺度系统误差 ~0.4% 内吻合）。")
 
     st.subheader("泡沫影响与版本演进对比（eval_tracks 同一杆秤）")
@@ -610,19 +688,25 @@ def tab_judge():
     _n30 = sum(1 for x in _prod if len(x) >= 30)
     _npts = sum(len(x) for x in _prod if len(x) >= 30)
     _n100 = sum(1 for x in _prod if len(x) >= 100)
-    _r2_str = "0.9732"
+    _r2_str = "—"
     if os.path.exists(PINN_PT):
         import torch
         _ck = torch.load(PINN_PT, map_location="cpu", weights_only=False)
-        if "r2_test" in _ck:
-            _r2_str = f"{float(_ck['r2_test']):.4f}"
+        try:
+            checkpoint_basis(_ck, TRAJ3D)
+        except ValueError as exc:
+            st.warning(str(exc))
+        else:
+            if "r2_test" in _ck:
+                _r2_str = f"{float(_ck['r2_test']):.4f}"
     st.table({
         "指标": ["3D 段数(≥30帧)", "总 3D 点数(≥30帧)", "≥100帧片段", "主峰率", "相位残差 RMS",
-               "欧拉 c_E (mm/s)", "片段级 95% CI", "PINN 留出 R²"],
+               "欧拉 c_E (mm/s)", "95% CI（按行口径）", "PINN 留出 R²"],
         "v1 旧生产(历史口径)": ["190", "10747", "21", "71%", "24 ms", "2033*", "[2000,2070]*", "0.456"],
         "v3 含泡沫(历史对照组)": ["1474", "335819", "421", "93%", "—", "2007*", "[2006,2008]*", "0.854"],
-        "v3nf 物理修复(2026-12-08 生产)": [f"{_n30}", f"{_npts}", f"{_n100}", "100%", "14.9 ms",
-                                    "1996 (-0.09% Stokes)", "[1993,1998]", _r2_str],
+        "v3nf 归档 (7b30b86)": ["937", "375174", "427", "100%", "14.9 ms",
+                              "1996", "[1993,1998]（粒子级）", "0.9744"],
+        "v3nf 当前磁盘": [f"{_n30}", f"{_npts}", f"{_n100}", "—", "—", "—", "—", _r2_str],
         "DINO门控(历史多对一对照)": ["2578", "472396", "841", "88%", "61 ms", "1997*", "[1996,1997]*", "—"],
     })
     st.caption("注：带 * 列为 2026-07/08 历史口径（未改窗口平均位置/未分离欧拉系/对级 CI），仅作演进趋势参考；"
@@ -666,7 +750,11 @@ def tab_pinn():
     if os.path.exists(FIELD_NPZ):
         st.subheader("波面场交互浏览")
         import plotly.graph_objects as go
-        f = load_field()
+        try:
+            f = load_field()
+        except (FileNotFoundError, ValueError) as exc:
+            st.warning(str(exc))
+            return
         xi, zeta, tt = f["xi"], f["zeta"], f["t"]
         comp = st.radio("分量", ["波动成分 eta_wave", "全量 eta", "覆盖率 coverage"], horizontal=True)
         if comp == "覆盖率 coverage":

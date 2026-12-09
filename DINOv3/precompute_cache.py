@@ -3,7 +3,7 @@ DINOv3 Wave Reconstruction - Dense Feature Map Pre-computation
 ================================================================
 Caches DINOv3 dense feature maps + blob keypoints for all stereo pairs.
 
-Cache format (v4 - dense):
+Cache format (v5 - ImageNet-normalized, model and calibration specific):
   feat_left:  [C, Hf, Wf] fp16   dense DINOv3 feature map
   feat_right: [C, Hf, Wf] fp16
   keypoints_left:  [N, 2] float32
@@ -21,7 +21,6 @@ Usage:
 
 import os
 import sys
-import glob
 import argparse
 
 import cv2
@@ -32,7 +31,8 @@ from tqdm import tqdm
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from config import Config, check_path
-from utils import normalize_dino_rgb
+from dense_cache import source_images, DenseFeatureCache
+from utils import infer_right_path, normalize_dino_rgb
 
 try:
     from transformers import AutoModel
@@ -89,7 +89,8 @@ def main():
     map1_r = calib['map1_right']
     map2_r = calib['map2_right']
 
-    os.makedirs(cfg.FEATURE_CACHE_DIR, exist_ok=True)
+    cache = DenseFeatureCache(cfg)
+    cache.prepare()
 
     print(f"[Cache] Loading DINOv3 from: {cfg.DINO_LOCAL_PATH}")
     try:
@@ -107,30 +108,19 @@ def main():
     feat_dim = dino.config.hidden_size
     print(f"[Cache] DINOv3: patch_size={patch_size}, feat_dim={feat_dim}")
 
-    left_images = sorted(glob.glob(os.path.join(cfg.LEFT_IMAGE_DIR, "*.*")))
+    left_images = [str(p) for p in source_images(cfg.LEFT_IMAGE_DIR)]
     print(f"[Cache] Found {len(left_images)} left images")
 
     cached = 0
     skipped = 0
 
     for l_path in tqdm(left_images, desc="Precomputing"):
-        basename = os.path.splitext(os.path.basename(l_path))[0]
-        cache_path = os.path.join(cfg.FEATURE_CACHE_DIR, f"{basename}.pt")
-
-        if os.path.exists(cache_path) and not args.force:
-            skipped += 1
-            continue
-
-        filename = os.path.basename(l_path)
-        if "left" in filename:
-            r_name = filename.replace("left", "right")
-        elif "Left" in filename:
-            r_name = filename.replace("Left", "Right")
-        else:
-            r_name = filename
-        r_path = os.path.join(cfg.RIGHT_IMAGE_DIR, r_name)
-
+        r_path = infer_right_path(l_path, cfg.RIGHT_IMAGE_DIR)
         if not os.path.exists(r_path):
+            continue
+        cache_path = cache.pair_path(l_path)
+        if cache_path.is_file() and not args.force:
+            skipped += 1
             continue
 
         l_raw = cv2.imread(l_path, 0)
@@ -184,11 +174,11 @@ def main():
             'mask': mask_t,
         }
 
-        torch.save(cache_data, cache_path)
+        cache.save(cache_path, cache_data)
         cached += 1
 
     print(f"\n[Cache] Done! Cached: {cached}, Skipped (existing): {skipped}")
-    print(f"[Cache] Cache dir: {cfg.FEATURE_CACHE_DIR}")
+    print(f"[Cache] Cache dir: {cache.directory}")
 
 
 if __name__ == "__main__":

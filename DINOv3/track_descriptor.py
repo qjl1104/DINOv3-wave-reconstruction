@@ -16,10 +16,8 @@
 用法：../.venv_fs/Scripts/python.exe track_descriptor.py
 """
 
-import glob
 import os
 import pickle
-import re
 import sys
 import time
 
@@ -28,6 +26,8 @@ import torch
 from scipy.optimize import linear_sum_assignment
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config import Config
+from dense_cache import DenseFeatureCache, load_dense_frame
 from match_descriptor_nn import sample_desc  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -61,7 +61,7 @@ def track_camera(side, files):
     tracks, next_id = [], 0
     active = []
     for fi, fp in enumerate(files):
-        d = torch.load(fp, map_location="cpu", weights_only=False)
+        d = load_dense_frame(fp)
         kps = d[f"keypoints_{side}"].float()
         descs = sample_desc(d[f"feat_{side}"], kps).numpy()
         pts = kps.numpy()
@@ -123,8 +123,10 @@ def track_camera(side, files):
 
 
 def main():
-    files = sorted(glob.glob(os.path.join(HERE, "feature_cache/left*.pt")),
-                   key=lambda p: int(re.search(r"(\d+)", os.path.basename(p)).group(1)))
+    cfg = Config()
+    files = DenseFeatureCache(cfg).files(require_complete=True)
+    if not files:
+        raise FileNotFoundError("Run precompute_cache.py before tracking.")
     print(f"缓存帧数: {len(files)}")
     t0 = time.time()
     for side in ["left", "right"]:

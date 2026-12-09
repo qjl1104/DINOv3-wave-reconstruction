@@ -1,15 +1,15 @@
 """Unified read-only dataset adapters for the three benchmark datasets:
-  1. SUSTech 11/23 (16-20s & 14.1-20s -> 26-36.2s <1% sparse long-horizon extrapolation)
+  1. SUSTech 11/23 (16–20 s and 14.1–20 s training; 26–36.2 s held-out markers)
   2. For Liu 5000 irregular wave stereo pairs (B1 -> B2/B3 cross-block & B1 5%-100% hull completion)
   3. SJTU regular wave right raw view (first 80% -> last 20% temporal extrapolation vs PINN)
 
-All mean water planes, coordinate bases, background statistics, and test-only
-wrong-time permutations are strictly constructed without test leakage.
+Sparse B1 settings fit their own training plane and share one test cohort per seed.
+All three datasets query marker-conditioned geometry; see audit_geometric_leak.py.
 """
 from __future__ import annotations
 
+import hashlib
 import pickle
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -17,33 +17,62 @@ from typing import Callable, Optional
 import cv2
 import numpy as np
 import pandas as pd
+from scipy.optimize import linear_sum_assignment
+
+from wave_modeling.production_paths import PKL
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+BENCHMARK_OUTPUTS = Path(__file__).resolve().parent / "outputs" / "train_pool_score"
 DEFAULT_SUSTECH_CALIB = Path(r"D:\Research\data\SUSTech_calibration_20261119\sustech_20261119_burst_pose_mm.npz")
 DEFAULT_SUSTECH_BASE = Path(r"D:\Research\data\SUSTech_usability_20261123")
-DEFAULT_SUSTECH_RAW_L = Path(r"D:\Research\data\SUSTech\test-1-1123\left-1\2026-11-23 150016-run2")
-DEFAULT_SUSTECH_RAW_R = Path(r"D:\Research\data\SUSTech\test-1-1123\right-2\2026-11-23 150016-run1")
+# This is the acquisition recorded in size10/stereo_summary.json.
+DEFAULT_SUSTECH_RAW_L = Path(r"D:\Research\data\SUSTech\test-1-1123-20cm\left-1\2026-11-23 150016")
+DEFAULT_SUSTECH_RAW_R = Path(r"D:\Research\data\SUSTech\test-1-1123-20cm\right-2\2026-11-23 150016")
 
 DEFAULT_FORLIU_DATA = Path(r"D:\Research\data\SJTU_ForLiu_irregular_trial")
 DEFAULT_FORLIU_RAW_L = Path(r"D:\zuchuan\For Liu\LEFT")
 DEFAULT_FORLIU_RAW_R = Path(r"D:\zuchuan\For Liu\RIGHT")
 
 DEFAULT_SJTU_CALIB = PROJECT_ROOT / "camera_calibration" / "params" / "stereo_calib_params_from_matlab_full.npz"
-DEFAULT_SJTU_PKL = PROJECT_ROOT / "data" / "trajectories" / "trajectories_3d_v3nf_hung_dino.pkl"
+DEFAULT_SJTU_PKL = Path(PKL)
 DEFAULT_SJTU_RAW_R = PROJECT_ROOT / "data" / "right_images"
+
+
+class BenchmarkInputError(ValueError):
+    """Benchmark artifacts are incomplete or belong to another experiment."""
+
+
+def benchmark_output_dir(pkl_path: Path, out_dir: Path | None = None) -> Path:
+    """Keep runs on alternate SJTU trajectories separate from production results."""
+    if out_dir is not None:
+        return out_dir
+    if pkl_path.resolve() == DEFAULT_SJTU_PKL.resolve():
+        return BENCHMARK_OUTPUTS
+    from wave_modeling.run_real_pinn import file_sha256
+    return BENCHMARK_OUTPUTS / f"sjtu_{file_sha256(pkl_path)[:12]}"
 
 
 def fit_mean_plane(xyz: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Two-pass robust SVD mean water plane (normal pointing camera-up, n[1] < 0)."""
+    xyz = np.asarray(xyz, dtype=float)
+    if xyz.ndim != 2 or xyz.shape[1] != 3 or len(xyz) < 3 or not np.isfinite(xyz).all():
+        raise ValueError("A mean plane needs at least three finite XYZ points.")
     c = np.median(xyz, axis=0)
     n = np.array([0.0, -1.0, 0.0])
     for it in range(2):
         pts = xyz - c
         if it == 1:
             d = np.abs(pts @ n)
-            keep = d < np.percentile(d, 90)
+            cutoff = np.percentile(d, 90)
+            keep = d < cutoff
+            if keep.sum() < 3:
+                keep = d <= cutoff  # include tied residuals for an exactly coplanar cloud
+            if keep.sum() < 3:
+                keep = np.ones(len(xyz), dtype=bool)
             c = xyz[keep].mean(axis=0)
             pts = xyz[keep] - c
+        if np.linalg.matrix_rank(pts - pts.mean(axis=0)) < 2:
+            raise ValueError("A mean plane needs non-collinear XYZ points.")
         _, _, vt = np.linalg.svd(pts, full_matrices=False)
         n = vt[-1]
         if n[1] > 0:
@@ -64,15 +93,17 @@ def plane_tangent_basis(n0: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 def make_wrong_time_perm(unique_frames: np.ndarray, min_shift: int, seed: int) -> dict[int, int]:
     """Strict test-only frame permutation ensuring every frame shifts by >= min_shift."""
-    u = np.sort(np.asarray(unique_frames, dtype=int))
-    rng = np.random.default_rng(seed)
-    shuf = u.copy()
-    eff_shift = min(min_shift, max(1, (int(u[-1] - u[0])) // 4)) if len(u) > 1 else 0
-    for _ in range(300):
-        rng.shuffle(shuf)
-        if np.all(np.abs(shuf - u) >= eff_shift):
-            break
-    return {int(a): int(b) for a, b in zip(u, shuf)}
+    u = np.unique(np.asarray(unique_frames, dtype=int))
+    if not len(u) or min_shift <= 0:
+        raise ValueError("A wrong-time control needs test frames and a positive minimum shift.")
+    gap = np.abs(u[:, None] - u[None, :])
+    costs = np.random.default_rng(seed).random(gap.shape)
+    costs[gap < min_shift] = np.inf
+    try:
+        src, dst = linear_sum_assignment(costs)
+    except ValueError as exc:
+        raise ValueError(f"No test-frame permutation satisfies min_shift={min_shift}.") from exc
+    return dict(zip(u[src].tolist(), u[dst].tolist()))
 
 
 def index_sustech_bmp(folder: Path) -> dict[int, Path]:
@@ -206,6 +237,7 @@ class SUSTech1123Adapter:
     ) -> None:
         self.calib = np.load(calib_path)
         self.base_dir = base_dir
+        self.raw_l, self.raw_r = raw_l, raw_r
         self.map_l = index_sustech_bmp(raw_l)
         self.map_r = index_sustech_bmp(raw_r)
 
@@ -253,7 +285,8 @@ class SUSTech1123Adapter:
         self.df_tr16 = self._keep_3f(df_tr16_raw)
         self.df_tr14 = self._keep_3f(df_tr14_raw)
         self.df_test = self._keep_3f(df_test_raw)
-        self.test_wt_perm = make_wrong_time_perm(self.df_test["frame"].unique(), min_shift=40, seed=77)
+        self.df_primary = self.df_test.loc[self.df_test["t_s"].between(26.0, 36.2)].copy()
+        self.test_wt_perm = make_wrong_time_perm(self.df_primary["frame"].unique(), min_shift=40, seed=77)
 
         sample_img = cv2.imread(str(self.map_l[self.all_frames[0]]), 0)
         self.h0, self.w0 = sample_img.shape
@@ -302,6 +335,28 @@ class SUSTech1123Adapter:
 
 # ==================== 2. For Liu 5000 Irregular Wave Adapter ====================
 
+@dataclass
+class ForLiuSparseSplit:
+    seed: int
+    fraction: float
+    pool_size: int
+    selected_tracks: int
+    center: np.ndarray
+    normal: np.ndarray
+    e1: np.ndarray
+    e2: np.ndarray
+    train: pd.DataFrame
+    test: pd.DataFrame
+    score_normal: np.ndarray
+
+    def score_predictions(self, predictions: np.ndarray, rows: pd.DataFrame | None = None) -> np.ndarray:
+        """Express local dynamic heights in the seed's fixed scoring frame."""
+        if rows is None:
+            rows = self.test
+        return (predictions * np.dot(self.normal, self.score_normal)
+                + rows["score_tangent"].to_numpy())
+
+
 class ForLiuAdapter:
     """5,000 raw stereo pairs: cross-block B1->B2/B3 & B1 extreme-sparsity hull completion."""
 
@@ -313,11 +368,14 @@ class ForLiuAdapter:
         fl_data: Path = DEFAULT_FORLIU_DATA,
         raw_l: Path = DEFAULT_FORLIU_RAW_L,
         raw_r: Path = DEFAULT_FORLIU_RAW_R,
+        *,
+        sparse_only: bool = False,
     ) -> None:
         self.fl_data = fl_data
         self.raw_l = raw_l
         self.raw_r = raw_r
-        self.calib = np.load(fl_data / "calibration" / "forliu_1280x800.npz")
+        with np.load(fl_data / "calibration" / "forliu_1280x800.npz") as calib:
+            self.calib = dict(calib)
         self.rvec_r = cv2.Rodrigues(self.calib["R"])[0]
         self.tvec_r = self.calib["T"]
 
@@ -325,12 +383,15 @@ class ForLiuAdapter:
         self.h0, self.w0 = sample_img.shape
 
         # Fit static mean plane STRICTLY on Block 1 training tracks (zero B2/B3 leakage)
-        b1_tracks = pickle.load((fl_data / "stereo" / "tracks_3d.pkl").open("rb"))
+        with (fl_data / "stereo" / "tracks_3d.pkl").open("rb") as stream:
+            b1_tracks = pickle.load(stream)
         self.b1_tracks_raw = b1_tracks
+        self.b1_frs = list(range(10, 1525, 15))
+        if sparse_only:
+            return  # sparse_splits fits each plane using only its retained B1 anchors
         self.c0, self.n0 = fit_mean_plane(np.vstack([t[:, 1:4] for t in b1_tracks]))
         self.e1, self.e2 = plane_tangent_basis(self.n0)
 
-        self.b1_frs = list(range(10, 1525, 15))
         self.b2_frs = list(range(1550, 3255, 25))
         self.b3_frs = list(range(3280, 4985, 25))
         core_frs = set(self.b1_frs) | set(self.b2_frs) | set(self.b3_frs)
@@ -357,7 +418,8 @@ class ForLiuAdapter:
         return cv2.projectPoints(xyz, self.rvec_r, self.tvec_r, self.calib["K2"], self.calib["D2"])[0].reshape(-1, 2)
 
     def _load_block_df(self, block_id: int, pkl_path: Path, raw_offset: int, sampled_frames: set[int]) -> pd.DataFrame:
-        tracks = pickle.load(pkl_path.open("rb"))
+        with pkl_path.open("rb") as stream:
+            tracks = pickle.load(stream)
         rows = []
         for tid, tr in enumerate(tracks):
             if len(tr) < 30:
@@ -365,6 +427,8 @@ class ForLiuAdapter:
             gfr = tr[:, 0].astype(int) + raw_offset
             xyz = tr[:, 1:4].astype(np.float64)
             eta = (xyz - self.c0) @ self.n0
+            # Offline reference target for cross-block evaluation. The cross-block
+            # score measures track-centered dynamics, not instantaneous absolute height.
             eta_dyn = eta - np.mean(eta)
             xyz_p = xyz - np.outer(eta, self.n0)
             u_mm = (xyz_p - self.c0) @ self.e1
@@ -393,6 +457,90 @@ class ForLiuAdapter:
             raise FileNotFoundError(f"Missing ForLiu image side={side} frame={frame}")
         return img
 
+    def sparse_splits(self, seed: int, fractions=(0.05, 0.10, 0.25, 1.0)) -> list[ForLiuSparseSplit]:
+        """B1 same-window experiment with independent geometry per retained track set.
+
+        Eligibility uses raw camera observations and the fixed sample times, before
+        plane fitting. Only available sampled points participate in fitting and
+        per-track temporal centering. The entire training pool defines the
+        scoring normal even when a run requests only one sparse fraction.
+        """
+        fractions = tuple(fractions)
+        if not fractions or any(not 0 < f <= 1 for f in fractions):
+            raise ValueError("Sparse fractions must be in (0, 1].")
+        samples = []
+        for tid, tr in enumerate(self.b1_tracks_raw):
+            if len(tr) < 30:
+                continue
+            obs = tr[np.isin(tr[:, 0], self.b1_frs), :4]
+            if len(obs):
+                samples.append(np.column_stack((np.full(len(obs), 100000 + tid), obs)))
+        if not samples:
+            raise ValueError("No eligible ForLiu B1 tracks at the sampled times.")
+        raw = pd.DataFrame(np.vstack(samples), columns=["track_id", "frame", "x", "y", "z"])
+        raw = raw.astype({"track_id": int, "frame": int})
+        # Assign IDs before any geometry-dependent visibility filter.
+        tids = np.random.default_rng(seed).permutation(np.sort(raw.track_id.unique()))
+        def in_view(uv):
+            return ((uv[:, 0] >= 20) & (uv[:, 0] < self.w0 - 20)
+                    & (uv[:, 1] >= 20) & (uv[:, 1] < self.h0 - 20))
+        xyz_cols = ["x", "y", "z"]
+        xyz = raw[xyz_cols].to_numpy()
+        raw = raw.loc[in_view(self.project_left(xyz)) & in_view(self.project_right(xyz))].copy()
+        # Keep original row indices throughout to align held-out samples between settings.
+        mean_xyz = raw.groupby("track_id")[xyz_cols].transform("mean")
+        raw[["dx", "dy", "dz"]] = raw[xyz_cols].to_numpy() - mean_xyz.to_numpy()
+        n_test = int(0.25 * len(tids))
+        test = raw[raw.track_id.isin(tids[:n_test])]
+        pool = tids[n_test:]
+        def fit_setting(frac):
+            count = round(len(pool) * frac)
+            train = raw[raw.track_id.isin(pool[:count])]
+            try:
+                anchors = train.groupby("track_id")[xyz_cols].mean().to_numpy()
+                if len(anchors) < 3 or np.linalg.matrix_rank(anchors - anchors.mean(axis=0)) < 2:
+                    raise ValueError("A spatial mean plane needs three non-collinear track locations.")
+                center, normal = fit_mean_plane(train[xyz_cols].to_numpy())
+            except ValueError as exc:
+                raise ValueError(f"ForLiu seed {seed}, fraction {frac:g}, {count}/{len(pool)} "
+                                 f"selected tracks, {len(train)} visible samples: {exc}") from exc
+            return count, train, center, normal
+        settings = {frac: fit_setting(frac) for frac in fractions}
+        full_pool = settings[1.0] if 1.0 in settings else fit_setting(1.0)
+        score_normal = full_pool[3]
+        splits = []
+        for frac in fractions:
+            count, train, center, normal = settings[frac]
+            e1, e2 = plane_tangent_basis(normal)
+            def project_rows(rows):
+                positions = rows[xyz_cols].to_numpy() - center
+                offsets = rows[["dx", "dy", "dz"]].to_numpy()
+                heights = positions @ normal
+                feet = positions + center - np.outer(heights, normal)
+                left, right = self.project_left(feet), self.project_right(feet)
+                out = rows[["track_id", "frame"]].copy()
+                out["eta_raw"] = heights
+                out["eta_dyn"] = offsets @ normal
+                out["u_mm"], out["v_mm"] = positions @ e1, positions @ e2
+                out["u_L"], out["v_L"] = left.T
+                out["u_R"], out["v_R"] = right.T
+                out["score_truth"] = offsets @ score_normal
+                # Tangential component comes only from mean-plane query coordinates.
+                out["score_tangent"] = ((offsets @ e1) * (e1 @ score_normal)
+                                        + (offsets @ e2) * (e2 @ score_normal))
+                return out.loc[in_view(left) & in_view(right)]
+            splits.append(ForLiuSparseSplit(seed, frac, len(pool), count, center, normal, e1, e2,
+                                            project_rows(train), project_rows(test), score_normal))
+        common = test.index
+        for split in splits:
+            common = common.intersection(split.test.index, sort=False)
+        if common.empty:
+            raise ValueError(f"No common visible ForLiu B1 test points for seed {seed}.")
+        for split in splits:
+            split.test = split.test.loc[common].reset_index(drop=True)
+            split.train = split.train.reset_index(drop=True)
+        return splits
+
 
 # ==================== 3. SJTU Regular Wave Right-View Adapter ====================
 
@@ -418,15 +566,16 @@ class SJTURegularAdapter:
     ) -> None:
         self.calib = np.load(calib_path)
         self.raw_r = raw_r
-        self.pkl_path = pkl_path
+        self.pkl_path = Path(pkl_path).resolve()
+        if not self.pkl_path.is_file():
+            raise FileNotFoundError(f"SJTU trajectories missing at {self.pkl_path}. Supply the desired "
+                                    "3D trajectory pickle with --sjtu-pkl.")
         self.train_frac = float(train_frac)
         self.rvec_r = cv2.Rodrigues(self.calib["R"])[0]
         self.tvec_r = self.calib["T"]
 
-        wm_dir = str(PROJECT_ROOT / "wave_modeling")
-        if wm_dir not in sys.path:
-            sys.path.insert(0, wm_dir)
-        from run_real_pinn_honest import prepare_temporal_split  # read-only reuse
+        from wave_modeling.run_real_pinn_honest import prepare_temporal_split
+        from wave_modeling.run_real_pinn import file_sha256, load_trajectories, pca_plane_coords
 
         split_dict = prepare_temporal_split(str(pkl_path), train_frac=train_frac, min_len=20, verbose=False)
         self.pinn_tr_pts = split_dict["dedup_tr"]
@@ -438,8 +587,6 @@ class SJTURegularAdapter:
         }
 
         # Reconstruct exact train-fitted PCA basis (c0, e_u, e_v, n) matching prepare_temporal_split
-        from run_real_pinn import load_trajectories, pca_plane_coords
-
         trajs = load_trajectories(str(pkl_path), min_len=20)
         f_split = float(split_dict["f_split"])
         tr_nonempty = [t[t[:, 0] <= f_split] for t in trajs if (t[:, 0] <= f_split).sum() >= 2]
@@ -482,6 +629,47 @@ class SJTURegularAdapter:
         )
         self.f2i = {fr: i for i, fr in enumerate(self.all_frames)}
         self.wt_perm = make_wrong_time_perm(self.df_test["frame"].unique(), min_shift=35, seed=101)
+        cohort = self.df_test[["orig_idx", "frame", "u_mm", "v_mm", "eta_mm"]].to_numpy(dtype="<f8")
+        self.provenance = {
+            "trajectory_path": str(self.pkl_path),
+            "trajectory_sha256": file_sha256(self.pkl_path),
+            "calibration_sha256": file_sha256(calib_path),
+            "cohort_sha256": hashlib.sha256(cohort.tobytes()).hexdigest(),
+            "N": len(self.df_test),
+        }
+
+    def verify_result_rows(self, rows: pd.DataFrame) -> None:
+        for key in ("trajectory_sha256", "calibration_sha256", "cohort_sha256", "N"):
+            if rows.empty or key not in rows or not rows[key].eq(self.provenance[key]).all():
+                raise BenchmarkInputError(f"SJTU result {key} missing or mismatched for {self.pkl_path}.")
+
+    def verify_prediction_cache(self, cache, cache_path, checkpoint_path, height_sign=1):
+        """Bind figure/control inputs to the evaluated trajectories, rows and model weights."""
+        from wave_modeling.run_real_pinn import file_sha256
+        checkpoint_hash = file_sha256(checkpoint_path)
+        if "trajectory_sha256" in cache:
+            for key in ("trajectory_sha256", "calibration_sha256", "cohort_sha256", "N"):
+                if key not in cache or cache[key].item() != self.provenance[key]:
+                    raise ValueError(f"SJTU prediction cache {key} mismatches the selected trajectories.")
+            if "checkpoint_sha256" not in cache or cache["checkpoint_sha256"].item() != checkpoint_hash:
+                raise ValueError("SJTU checkpoint does not match the prediction cache.")
+        else:
+            # The original, pre-signature export used the opposite height convention.
+            # These exact archived files were replayed on the archived trajectory set.
+            archived = (
+                "603029249b408f0332db4753a9a9eb84ebfbcb5a73d6ebb43f1e16c6e5bdc195",
+                "bca2887ef026f37d64d3f383a2ba328765cbf6b3d90666edc47e74b3a67e0982",
+                "72c3711526c1f41d1405b0c4022eb2eac6d884ee0c1fa5b3880d17b88d94e493",
+                "39dd3711121a1377e24a76aea31da060294a110d725cbc2d2ec64fd5cda1b8ec",
+            )
+            if (self.provenance["trajectory_sha256"], self.provenance["calibration_sha256"],
+                    file_sha256(cache_path), checkpoint_hash) != archived:
+                raise ValueError("Unsigned SJTU prediction cache has no verified pairing with these inputs. "
+                                 "Regenerate it with --datasets sjtu --sjtu-pkl.")
+        for col in ("frame", "u_mm", "v_mm"):
+            np.testing.assert_array_equal(cache[col], self.df_test[col].to_numpy())
+        np.testing.assert_allclose(height_sign * cache["y_te"], self.df_test.eta_mm.to_numpy(), atol=1e-5)
+        return checkpoint_hash
 
     def project_right(self, xyz: np.ndarray) -> np.ndarray:
         return cv2.projectPoints(

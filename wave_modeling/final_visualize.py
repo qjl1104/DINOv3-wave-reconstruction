@@ -11,6 +11,7 @@
 用法：.venv_fs/Scripts/python.exe wave_modeling/final_visualize.py [traj_pkl]
 """
 
+import argparse
 import os
 import sys
 
@@ -20,7 +21,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from diag_hovmoller_xcorr import peak_freq_interp, stokes_deep_water  # noqa: E402
 from pinn_v2 import PINNWaveV2  # noqa: E402
-from run_real_pinn import C_THEORY, OUT, PKL, prepare_data  # noqa: E402
+from run_real_pinn import C_THEORY, OUT, PKL, checkpoint_basis, elevation_sign, file_sha256, prepare_data  # noqa: E402
 
 F_WAVE_PAPER = 0.79   # 论文规则波频率 Hz
 
@@ -28,8 +29,8 @@ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 T_SPAN_SNAPSHOTS = 4   # 快照个数（跨一个周期）
 
 
-def load_model():
-    ck = torch.load(os.path.join(OUT, "pinn_real.pt"), map_location="cpu",
+def load_model(path=None):
+    ck = torch.load(path or os.path.join(OUT, "pinn_real.pt"), map_location="cpu",
                     weights_only=False)
     model = PINNWaveV2(ck["bounds"], c_init=C_THEORY, learn_c=False)
     model.load_state_dict(ck["model"])
@@ -54,22 +55,28 @@ def main():
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    traj_pkl = sys.argv[1] if len(sys.argv) > 1 else PKL
-    model, ck = load_model()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pkl", nargs="?", default=PKL)
+    parser.add_argument("--checkpoint", default=os.path.join(OUT, "pinn_real.pt"))
+    parser.add_argument("--output-dir", default=OUT)
+    args = parser.parse_args()
+    os.makedirs(args.output_dir, exist_ok=True)
+    traj_pkl = args.pkl
+    model, ck = load_model(args.checkpoint)
     rot = ck.get("rot", np.eye(2))
-    # 必须复用训练侧 checkpoint 的 PCA 基底 (c0, vt)，禁止静默回退全量 SVD（有符号翻转与 ~4° 旋转错位）
-    if "pca_vt" not in ck or "plane_centroid" not in ck:
-        raise RuntimeError("checkpoint 缺少 pca_vt/plane_centroid，请用当前 run_real_pinn.py 重新生成模型")
-    basis = (ck["plane_centroid"], ck["pca_vt"])
+    basis = checkpoint_basis(ck, traj_pkl)
+    c0, vt = basis
+    sign = elevation_sign(c0, vt[2])
     series, allpts, _ = prepare_data(traj_pkl, basis=basis)
     allpts = allpts.copy()
+    allpts[:, 2] *= sign
     allpts[:, :2] = allpts[:, :2] @ rot.T   # 与训练一致的传播坐标系
     b = ck["bounds"]
     xi = np.linspace(b["x"][0], b["x"][1], 120)
     zeta = np.linspace(b["y"][0], b["y"][1], 80)
     ts = np.linspace(b["t"][0], b["t"][1], 200)
     print(f"[重建] 网格 {len(xi)}×{len(zeta)}×{len(ts)}")
-    eta_g = predict_grid(model, xi, zeta, ts)
+    eta_g = predict_grid(model, xi, zeta, ts) * sign
 
     # ---- 波成分提取：PINN 在数据稀疏/边缘区会生成慢变结构（~0.1Hz，
     # 全场 rms 可达 100mm），而数据本身 std 仅 40mm。波信号在 0.79Hz，
@@ -147,7 +154,7 @@ def main():
                           c=allpts[:, 2], cmap="RdBu_r", s=3,
                           vmin=-vlim, vmax=vlim)
     ax[0, 0].set_title(f"data, all {len(allpts)} pts (mm)")
-    fig.colorbar(sc, ax=ax[0, 0])
+    fig.colorbar(sc, ax=ax[0, 0], label="elevation (mm, positive toward camera)")
 
     # (0,1) 原始 PINN 场（覆盖掩模外留白）
     raw_show = np.where(cov, eta_g[:, :, mid], np.nan)
@@ -209,14 +216,21 @@ def main():
     ax[1, 2].set_xlabel("f (Hz)"); ax[1, 2].set_title("spectrum at field center")
     ax[1, 2].legend()
     fig.tight_layout()
-    png = os.path.join(OUT, "final_result.png")
+    png = os.path.join(args.output_dir, "final_result.png")
     fig.savefig(png, dpi=140)
     print(f"[输出] {png}")
 
-    np.savez_compressed(os.path.join(OUT, "final_field.npz"),
+    field_path = os.path.join(args.output_dir, "final_field.npz")
+    np.savez_compressed(field_path,
                         xi=xi, zeta=zeta, t=ts, eta=eta_g, eta_wave=eta_w,
-                        coverage=cov, rot=rot)
-    print(f"[输出] {os.path.join(OUT, 'final_field.npz')}")
+                        coverage=cov, coverage_definition="within 400 mm of any observed horizontal position across all frames",
+                        rot=rot, eta_positive="toward_camera",
+                        model_to_up_sign=sign, plane_centroid=c0, pca_vt=vt,
+                        elevation_normal=sign * vt[2], xi_axis=rot[0] @ vt[:2],
+                        zeta_axis=rot[1] @ vt[:2], checkpoint_name=os.path.basename(args.checkpoint),
+                        checkpoint_sha256=file_sha256(args.checkpoint),
+                        trajectory_sha256=file_sha256(traj_pkl), trajectory_name=os.path.basename(traj_pkl))
+    print(f"[输出] {field_path}")
 
 
 if __name__ == "__main__":

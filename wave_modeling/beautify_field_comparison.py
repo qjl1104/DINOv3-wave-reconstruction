@@ -19,6 +19,7 @@
 用法：.venv_fs/Scripts/python.exe wave_modeling/beautify_field_comparison.py
 """
 
+import argparse
 import os
 import sys
 
@@ -27,7 +28,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pinn_v2 import PINNWaveV2  # noqa: E402
-from run_real_pinn import OUT, PKL, prepare_data_split  # noqa: E402
+from run_real_pinn import OUT, PKL, checkpoint_basis, elevation_sign, prepare_data_split  # noqa: E402
 
 CKPT = os.path.join(OUT, "pinn_real_c1992.pt")
 PNG_OUT = os.path.join(OUT, "field_comparison_c1992_beauty.png")
@@ -35,18 +36,26 @@ T_HALF_WIN = 0.05  # 左面板快照半窗宽（s）：|t − t_mid| ≤ 0.05 �
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", default=CKPT)
+    parser.add_argument("--pkl", default=os.path.join(os.path.dirname(PKL), "_baseline_v3", os.path.basename(PKL)))
+    parser.add_argument("--output", default=PNG_OUT)
+    args = parser.parse_args()
     # 已保存模型：bounds/rot 与训练时完全一致，直接复用
-    ck = torch.load(CKPT, map_location="cpu", weights_only=False)
+    ck = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     bounds, R = ck["bounds"], ck["rot"]
     rotated = not np.allclose(R, np.eye(2))
 
     # 数据：与 run_real_pinn.py 相同的加载/预处理链路（确定性，seed=0）
-    d = prepare_data_split(PKL)
+    basis = checkpoint_basis(ck, args.pkl)
+    sign = elevation_sign(basis[0], basis[1][2])
+    d = prepare_data_split(args.pkl, basis=basis)
     pts_tr, pts_te = d["dedup_tr"].copy(), d["dedup_te"].copy()
     if rotated:  # (u,v) → 传播坐标 (ξ,ζ)，与原逻辑一致：右乘 R.T
         pts_tr[:, :2] = pts_tr[:, :2] @ R.T
         pts_te[:, :2] = pts_te[:, :2] @ R.T
     allpts = np.vstack([pts_tr, pts_te])
+    allpts[:, 2] *= sign
     eta = allpts[:, 2]
 
     # 中面板：加载已训练模型，在 t_mid 的 60×60 网格上重预测（同原脚本）
@@ -61,7 +70,7 @@ def main():
                               np.full(gx.size, t_mid)], dtype=torch.float32)
     with torch.no_grad():
         zg = torch.cat([model.predict(grid[i:i + 8192])
-                        for i in range(0, len(grid), 8192)]).numpy()
+                        for i in range(0, len(grid), 8192)]).numpy() * sign
 
     # 左面板：t_mid 瞬时快照（核心改动，不再叠全部帧）
     snap = np.abs(allpts[:, 3] - t_mid) <= T_HALF_WIN
@@ -117,8 +126,8 @@ def main():
     else:
         ax[2].text(0.5, 0.5, "band too sparse", ha="center", va="center")
     fig.tight_layout()
-    fig.savefig(PNG_OUT, dpi=200)
-    print(f"[输出] {PNG_OUT} 已保存")
+    fig.savefig(args.output, dpi=200)
+    print(f"[输出] {args.output} 已保存")
 
 
 if __name__ == "__main__":

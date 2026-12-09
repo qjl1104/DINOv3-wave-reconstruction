@@ -14,10 +14,11 @@
 同时统计测试点到掩膜的距离分布，以 ViT patch（16/scale 原生像素）为单位。
 
 用法：.venv_fs/Scripts/python.exe -m wave_modeling.visual_wave.audit_geometric_leak
-产物：wave_modeling/visual_wave/outputs/geometric_leak_audit.csv
+产物：wave_modeling/visual_wave/outputs/train_pool_score/geometric_leak_audit.csv
 """
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
@@ -32,7 +33,7 @@ if str(HERE.parent.parent) not in sys.path:
     sys.path.insert(0, str(HERE.parent.parent))
 
 from wave_modeling.visual_wave.datasets import (  # noqa: E402
-    ForLiuAdapter, SJTURegularAdapter, SUSTech1123Adapter,
+    DEFAULT_SJTU_PKL, ForLiuAdapter, SJTURegularAdapter, SUSTech1123Adapter, benchmark_output_dir,
 )
 from wave_modeling.visual_wave.decoders import compute_metrics  # noqa: E402
 from wave_modeling.visual_wave.preprocess import (  # noqa: E402
@@ -40,7 +41,6 @@ from wave_modeling.visual_wave.preprocess import (  # noqa: E402
 )
 
 K_NN = 3
-OUT_DIR = HERE / "outputs"
 
 
 def frame_centroids(ds, side, frames, cfg):
@@ -123,16 +123,25 @@ def audit(name, ds, cfg, df_tr, df_te, ycol, sides, rows):
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Audit geometric leakage in the marker-conditioned benchmarks.")
+    parser.add_argument("--sjtu-pkl", type=Path, default=DEFAULT_SJTU_PKL)
+    parser.add_argument("--out-dir", type=Path, help="Override the trajectory-specific output directory.")
+    args = parser.parse_args()
+    out_dir = benchmark_output_dir(args.sjtu_pkl, args.out_dir)
     rows: list[dict] = []
     ds = SUSTech1123Adapter()
-    audit("SUSTech_16to20", ds, SUSTECH_1123_MASK, ds.df_tr16, ds.df_test, "eta_mm", ds.sides, rows)
+    audit("SUSTech_16to20", ds, SUSTECH_1123_MASK, ds.df_tr16, ds.df_primary, "eta_mm", ds.sides, rows)
+    audit("SUSTech_14to20", ds, SUSTECH_1123_MASK, ds.df_tr14, ds.df_primary, "eta_mm", ds.sides, rows)
     ds = ForLiuAdapter()
     audit("ForLiu_B1toB23", ds, FORLIU_MASK, ds.df_b1, ds.df_b23, "eta_dyn", ds.sides, rows)
-    ds = SJTURegularAdapter(train_frac=0.8, train_frame_step=5, test_frame_step=2)
+    ds = SJTURegularAdapter(pkl_path=args.sjtu_pkl, train_frac=0.8, train_frame_step=5, test_frame_step=2)
     audit("SJTU_Temporal80_20", ds, SJTU_RIGHT_MASK, ds.df_train, ds.df_test, "eta_mm", ds.sides, rows)
-    OUT_DIR.mkdir(exist_ok=True)
-    pd.DataFrame(rows).to_csv(OUT_DIR / "geometric_leak_audit.csv", index=False)
-    print(f"\n[输出] {OUT_DIR / 'geometric_leak_audit.csv'}")
+    for row in rows:
+        if row["dataset"] == "SJTU_Temporal80_20":
+            row.update(ds.provenance)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_csv(out_dir / "geometric_leak_audit.csv", index=False)
+    print(f"\n[输出] {out_dir / 'geometric_leak_audit.csv'}")
 
 
 if __name__ == "__main__":

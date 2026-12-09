@@ -215,7 +215,6 @@ def main():
 
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     cfg = Config()
-    use_cached = cfg.USE_FEATURE_CACHE
 
     # ---- 加载模型 ----
     print(f"\n[加载] Checkpoint: {args.checkpoint}")
@@ -225,6 +224,7 @@ def main():
 
     # ---- 验证数据集 ----
     val_ds = RectifiedWaveStereoDataset(cfg, is_validation=True)
+    use_cached = val_ds.use_cache
     val_loader = DataLoader(val_ds, batch_size=1, shuffle=False,
                             collate_fn=stereo_collate_fn, num_workers=0)
 

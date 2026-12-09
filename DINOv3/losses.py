@@ -73,8 +73,8 @@ class PINNPhysicsLoss(nn.Module):
             p_valid_m = p_valid / 1000.0
             # 先按当前有效 3D 点云 PCA 估计倾斜水面平均平面坐标系 (u, v, eta)，
             # 避免把俯拍倾斜相机的 Y 轴直接当成重力竖直高程造成平面掰弯。
+            c_plane = p_valid_m.mean(dim=0, keepdim=True)
             with torch.no_grad():
-                c_plane = p_valid_m.mean(dim=0, keepdim=True)
                 centered_ng = p_valid_m - c_plane
                 cov = centered_ng.T @ centered_ng / max(centered_ng.shape[0] - 1, 1)
                 _, evecs = torch.linalg.eigh(cov.float())  # 升序：col 0 为法向，col 1/2 为面内基
@@ -107,9 +107,12 @@ class PINNPhysicsLoss(nn.Module):
             slope_penalty = F.relu(slopes - self.slope_threshold)
             l_slope = slope_penalty.mean()
 
-            # 注：未触发 max_pinn_points 随机子采样时，rel_m 已减去均值 c_plane，l_zeromean 恒为 0（死项）；
-            # 仅在点数 > max_pinn_points 子采样时约束子集均值不偏离整体平面。
-            l_zeromean = height_m.mean().abs()
+            # The full centered cloud has zero mean by construction. Only a subset
+            # can depart from its plane, including in the backward pass.
+            if p_valid_m.shape[0] > self.max_pinn_points:
+                l_zeromean = height_m.mean().abs()
+            else:
+                l_zeromean = height_m.sum() * 0.0
 
             loss_smooth += l_smooth
             loss_slope += l_slope

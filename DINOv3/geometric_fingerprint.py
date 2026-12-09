@@ -16,7 +16,6 @@
 
 import os
 import sys
-import glob
 import gc
 
 import numpy as np
@@ -29,6 +28,7 @@ from tqdm import tqdm
 from scipy.spatial.distance import cdist
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from dense_cache import DenseFeatureCache, load_dense_frame
 from config import Config
 
 
@@ -252,8 +252,9 @@ def analyze_fingerprint_cross_view(points_l, points_r, K=8, image_height=None, s
 
 def main():
     cfg = Config()
-    cache_dir = cfg.FEATURE_CACHE_DIR
-    cache_files = sorted(glob.glob(os.path.join(cache_dir, "*.pt")))
+    cache = DenseFeatureCache(cfg)
+    cache_dir = cache.directory
+    cache_files = cache.files()
 
     if not cache_files:
         print("[错误] 未找到缓存文件")
@@ -275,7 +276,7 @@ def main():
 
     for fpath in tqdm(sample_files, desc="分析"):
         fname = os.path.splitext(os.path.basename(fpath))[0]
-        c = torch.load(fpath, map_location='cpu', weights_only=False)
+        c = load_dense_frame(fpath)
         kp_l = c['keypoints_left'].numpy()
         kp_r = c['keypoints_right'].numpy()
         feat_l = c['feat_left']

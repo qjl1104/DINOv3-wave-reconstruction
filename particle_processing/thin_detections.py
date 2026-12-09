@@ -21,11 +21,15 @@
   例：thin_detections.py 0.5 1        # p=0.5, seed=1, 双侧
 """
 
+import argparse
 import os
-import pickle
-import sys
 
 import numpy as np
+
+if __package__:
+    from .detection_output import load_detections_pair, save_detections_pair
+else:
+    from detection_output import load_detections_pair, save_detections_pair
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -34,23 +38,20 @@ OUT_DIR = os.path.join(SRC_DIR, "thin")
 
 
 def pct_str(p):
-    return str(int(round(p * 100)))
+    if not np.isfinite(p) or not 0 <= p <= 1:
+        raise ValueError("p must be finite and in [0, 1]")
+    percent = round(p * 100)
+    return str(percent) if p == percent / 100 else "p" + repr(float(p))
 
 
-def thin_side(side, p, seed):
+def thin_side(side, p, seed, output_dir=OUT_DIR):
     det_pkl = os.path.join(SRC_DIR, f"detections_{side}_v3.pkl")
-    meta_pkl = det_pkl.replace(".pkl", "_meta.pkl")
-    with open(det_pkl, "rb") as f:
-        dets = pickle.load(f)
-    with open(meta_pkl, "rb") as f:
-        metas = pickle.load(f)
-    assert len(dets) == len(metas), f"{side}: det/meta 帧数不一致"
+    dets, metas = load_detections_pair(det_pkl)
 
     # 同 seed、两侧独立随机流（side 编码进 entropy，左右不共享序列）
     rng = np.random.default_rng([seed, 0 if side == "left" else 1])
     tag = f"thin{pct_str(p)}_s{seed}"
-    out_det = os.path.join(OUT_DIR, f"detections_{side}_v3_{tag}.pkl")
-    out_meta = out_det.replace(".pkl", "_meta.pkl")
+    out_det = os.path.join(output_dir, f"detections_{side}_v3_{tag}.pkl")
 
     dets_out, metas_out = [], []
     n_tot = n_foam = n_keep = n_keep_nonfoam = 0
@@ -67,11 +68,7 @@ def thin_side(side, p, seed):
         n_keep += int(keep.sum())
         n_keep_nonfoam += int((keep & ~foam).sum())
 
-    os.makedirs(OUT_DIR, exist_ok=True)
-    with open(out_det, "wb") as f:
-        pickle.dump(dets_out, f)
-    with open(out_meta, "wb") as f:
-        pickle.dump(metas_out, f)
+    save_detections_pair(out_det, dets_out, metas_out)
     print(f"[thin] {side}: p={p} seed={seed} | 总检测 {n_tot} → 保留 {n_keep}"
           f"（非水沫 {n_keep_nonfoam}/{n_tot - n_foam} ≈ "
           f"{n_keep_nonfoam / max(n_tot - n_foam, 1):.3f}，水沫 {n_foam} 全保留）"
@@ -80,13 +77,17 @@ def thin_side(side, p, seed):
 
 
 def main():
-    p = float(sys.argv[1])
-    seed = int(sys.argv[2])
-    sides = sys.argv[3:] if len(sys.argv) > 3 else ["left", "right"]
-    if sides == ["both"]:
-        sides = ["left", "right"]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("p", type=float)
+    parser.add_argument("seed", type=int)
+    parser.add_argument("sides", nargs="*", default=["both"])
+    parser.add_argument("--output-dir", default=OUT_DIR)
+    args = parser.parse_args()
+    sides = ["left", "right"] if not args.sides or args.sides == ["both"] else args.sides
+    if args.seed < 0 or any(side not in ("left", "right") for side in sides):
+        parser.error("Expected a nonnegative seed and left, right, or both")
     for side in sides:
-        thin_side(side, p, seed)
+        thin_side(side, args.p, args.seed, args.output_dir)
 
 
 if __name__ == "__main__":

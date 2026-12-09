@@ -20,6 +20,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
+from archive_pairs import save_pair, sidecar_path
 import rematch_rectified as rr  # noqa: E402
 import rematch_dino_common as dc  # noqa: E402
 import __main__  # noqa: E402
@@ -90,12 +91,10 @@ def main():
         raw_right = [t for t in raw_right if len(t.points) >= rr.MIN_TRAJ_LEN]
         td_l = td_r = None
     else:
-        with open(desc_l, "rb") as f:
-            td_l = pickle.load(f)
-        with open(desc_r, "rb") as f:
-            td_r = pickle.load(f)
-        assert len(raw_left) == len(td_l) and len(raw_right) == len(td_r), (
-            f"轨迹与描述子数量不一致: L {len(raw_left)}/{len(td_l)}, R {len(raw_right)}/{len(td_r)}")
+        sys.path.insert(0, os.path.join(ROOT, "DINOv3"))
+        from track_descriptor_cache import load as load_descriptors
+        td_l = load_descriptors(desc_l, "left", traj_l, raw_left, CALIB, ROOT)
+        td_r = load_descriptors(desc_r, "right", traj_r, raw_right, CALIB, ROOT)
         # 轨迹与描述子按同一顺序联合过滤（MIN_TRAJ_LEN），保持索引对齐
         pl_ = [(t, d) for t, d in zip(raw_left, td_l) if len(t.points) >= rr.MIN_TRAJ_LEN]
         raw_left, td_l = [t for t, _ in pl_], [d for _, d in pl_]
@@ -136,17 +135,14 @@ def main():
     kept, keep_mask = dc.quality_filter(trajs_3d, return_mask=True)
     print(f"三角化后质量过滤：{len(kept)}/{len(trajs_3d)} 条保留，"
           f"总点 {sum(len(t) for t in kept)}（基线 v2：46 条 / 9866 点）")
-    with open(out_pkl, "wb") as f:
-        pickle.dump(kept, f)
-    print(f"[输出] {out_pkl}")
     # 边车文件：每条 3D 片段对应的左/右跳切前原始跟踪 ID（物理粒子聚类 bootstrap 用，
     # 跳切把同一粒子切成多段并赋新 id，按片段重采样会伪重复）
     ids = [(int(getattr(raw_left[i], "orig_id", raw_left[i].id)),
             int(getattr(raw_right[j], "orig_id", raw_right[j].id)))
            for (i, j, _st), ok in zip(pairs, keep_mask) if ok]
-    ids_pkl = os.path.splitext(out_pkl)[0] + "_ids.pkl"
-    with open(ids_pkl, "wb") as f:
-        pickle.dump(ids, f)
+    ids_pkl = sidecar_path(out_pkl, "_ids")
+    save_pair(out_pkl, "_ids", kept, ids)
+    print(f"[输出] {out_pkl}")
     print(f"[输出] {ids_pkl}（{len(ids)} 条片段 ID，左原始轨迹 {len({a for a, _ in ids})} 条）")
 
 

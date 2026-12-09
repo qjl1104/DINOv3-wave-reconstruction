@@ -90,6 +90,14 @@ class Track:
     velocity: np.ndarray
 
 
+def water_bbox(side, width=1280, height=1024):
+    """Padded crop used to estimate the local background on the raw sensor."""
+    poly = np.asarray(WATER[side], dtype=np.int32)
+    x, y = np.maximum(poly.min(axis=0) - 22, 0)
+    stop_x, stop_y = np.minimum(poly.max(axis=0) + 24, [width, height])
+    return int(x), int(y), int(stop_x - x), int(stop_y - y)
+
+
 def masked_background(raw, box):
     x, y, w, h = box
     patch = raw[y : y + h, x : x + w]
@@ -286,13 +294,8 @@ def process_side(
     check_frames=CHECK,
 ):
     whole_poly = np.array(WATER[side], dtype=np.int32)
-    x, y, w, h = cv.boundingRect(whole_poly)
-    # Convolve a little farther than the accepted polygon to avoid border bias.
-    x = max(0, x - 22)
-    y = max(0, y - 22)
-    bw = min(1280 - x, int(whole_poly[:, 0].max() - x + 24))
-    bh = min(1024 - y, int(whole_poly[:, 1].max() - y + 24))
-    bbox = (x, y, bw, bh)
+    bbox = water_bbox(side)
+    x, y, bw, bh = bbox
     mask = np.zeros((bh, bw), np.uint8)
     cv.fillConvexPoly(mask, whole_poly - [x, y], 1)
     mask = mask.astype(bool)

@@ -6,7 +6,6 @@ Stereo image dataset with rectification and train/val splitting.
 
 import os
 import sys
-import glob
 
 import cv2
 import numpy as np
@@ -15,6 +14,8 @@ from torch.utils.data import Dataset
 from tqdm import tqdm
 
 from config import check_path
+from dense_cache import DenseFeatureCache, load_dense_frame, source_images
+from utils import infer_right_path
 
 
 class RectifiedWaveStereoDataset(Dataset):
@@ -36,7 +37,7 @@ class RectifiedWaveStereoDataset(Dataset):
         calib_path = cfg.CALIBRATION_FILE
         check_path(calib_path, "标定文件")
 
-        self.left_images = sorted(glob.glob(os.path.join(cfg.LEFT_IMAGE_DIR, "*.*")))
+        self.left_images = [str(p) for p in source_images(cfg.LEFT_IMAGE_DIR)]
         if not self.left_images:
             sys.exit(f"[Dataset] No images found in {cfg.LEFT_IMAGE_DIR}")
 
@@ -60,37 +61,21 @@ class RectifiedWaveStereoDataset(Dataset):
         split_name = "Validation" if is_validation else "Training"
 
         if self.use_cache:
-            cache_dir = cfg.FEATURE_CACHE_DIR
-            valid_indices = []
+            cache = DenseFeatureCache(cfg)
+            self.cache_paths = {}
             for idx in self.indices:
-                basename = os.path.splitext(os.path.basename(self.left_images[idx]))[0]
-                cache_path = os.path.join(cache_dir, f"{basename}.pt")
-                if os.path.exists(cache_path):
-                    valid_indices.append(idx)
-            if len(valid_indices) < len(self.indices):
-                missing = len(self.indices) - len(valid_indices)
-                print(f"[Dataset] WARNING: {missing} images have no cache, using {len(valid_indices)} cached images")
-                if len(valid_indices) == 0:
-                    print("[Dataset] No cache found! Run: python precompute_cache.py")
-                    print("[Dataset] Falling back to non-cached mode.")
-                    self.use_cache = False
-                else:
-                    self.indices = np.array(valid_indices)
-
+                try:
+                    path = cache.pair_path(self.left_images[idx])
+                except FileNotFoundError:
+                    continue
+                if path.is_file():
+                    self.cache_paths[idx] = path
+            missing = len(self.indices) - len(self.cache_paths)
+            if missing:
+                # Keep a complete, homogeneous split while a new cache is being built.
+                print(f"[Dataset] {missing} frames lack compatible features; using raw {split_name} images.")
+                self.use_cache = False
             if self.use_cache:
-                self.cache_paths = {}
-                missing_cache = 0
-                for idx in self.indices:
-                    basename = os.path.splitext(os.path.basename(self.left_images[idx]))[0]
-                    cache_path = os.path.join(cache_dir, f"{basename}.pt")
-                    if os.path.exists(cache_path):
-                        self.cache_paths[idx] = cache_path
-                    else:
-                        missing_cache += 1
-                if missing_cache > 0:
-                    print(f"[Dataset] WARNING: {missing_cache} cache files missing, will skip those samples")
-                self._cache_dir = cache_dir
-
                 if is_validation:
                     print(f"[Dataset] {split_name}: {len(self.indices)} images (lazy-load from disk)")
                     self.mem_cache = None
@@ -101,7 +86,7 @@ class RectifiedWaveStereoDataset(Dataset):
                         cache_path = self.cache_paths.get(idx)
                         if cache_path is None:
                             continue
-                        full_cache = torch.load(cache_path, map_location='cpu', weights_only=False)
+                        full_cache = load_dense_frame(cache_path)
                         self.mem_cache[idx] = {
                             'feat_left': full_cache['feat_left'].clone(),
                             'feat_right': full_cache['feat_right'].clone(),
@@ -126,15 +111,11 @@ class RectifiedWaveStereoDataset(Dataset):
 
     def __getitem__(self, idx):
         idx = self.indices[idx]
-        l_path = self.left_images[idx]
-        filename = os.path.basename(l_path)
-        basename = os.path.splitext(filename)[0]
-
         if self.use_cache:
-            return self._load_cached(idx, l_path, basename)
-        return self._load_raw(idx, l_path, filename)
+            return self._load_cached(idx)
+        return self._load_raw(self.left_images[idx])
 
-    def _load_cached(self, idx, l_path, basename):
+    def _load_cached(self, idx):
         if self.mem_cache is not None:
             cached_feats = self.mem_cache.get(idx)
             if cached_feats is None:
@@ -152,7 +133,7 @@ class RectifiedWaveStereoDataset(Dataset):
             cache_path = self.cache_paths.get(idx)
             if cache_path is None:
                 return None
-            cache = torch.load(cache_path, map_location='cpu', weights_only=False)
+            cache = load_dense_frame(cache_path)
             feat_left = cache['feat_left'].clone()
             feat_right = cache['feat_right'].clone()
             kpl = cache['keypoints_left'].clone()
@@ -183,17 +164,8 @@ class RectifiedWaveStereoDataset(Dataset):
             'scores_right': sr,
         }
 
-    def _load_raw(self, idx, l_path, filename):
-
-        # Infer right image filename
-        if "left" in filename:
-            r_name = filename.replace("left", "right")
-        elif "Left" in filename:
-            r_name = filename.replace("Left", "Right")
-        else:
-            r_name = filename
-        r_path = os.path.join(self.cfg.RIGHT_IMAGE_DIR, r_name)
-
+    def _load_raw(self, l_path):
+        r_path = infer_right_path(l_path, self.cfg.RIGHT_IMAGE_DIR)
         if not os.path.exists(r_path):
             return None
 
@@ -233,7 +205,7 @@ class RectifiedWaveStereoDataset(Dataset):
 
 
 def stereo_collate_fn(batch):
-    """Custom collate that filters out None samples, handles mixed cached/raw."""
+    """Collate a split in its selected mode, keeping the mode flag scalar at any batch size."""
     batch = [b for b in batch if b is not None]
     if not batch:
         return None
@@ -258,4 +230,6 @@ def stereo_collate_fn(batch):
                 else:
                     result[key] = torch.stack([b[key] for b in batch])
         return result
-    return torch.utils.data.dataloader.default_collate(batch)
+    result = torch.utils.data.dataloader.default_collate(batch)
+    result["cached"] = False
+    return result

@@ -18,6 +18,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
+from detection_output import load_detections_pair
 import rematch_rectified as rr  # noqa: E402
 import __main__  # noqa: E402
 for _n in ["Track", "UltraTrack", "WaveParticleTrack", "StrictTrack",
@@ -58,9 +59,11 @@ def stage2(calib):
     det_pkl = os.path.join(ROOT, "data/detections/detections_left_v3.pkl")
     meta_pkl = os.path.join(ROOT, "data/detections/detections_left_v3_meta.pkl")
     if os.path.exists(det_pkl):
-        with open(det_pkl, "rb") as f:
-            dets = pickle.load(f)
-        metas = pickle.load(open(meta_pkl, "rb")) if os.path.exists(meta_pkl) else None
+        if os.path.exists(meta_pkl):
+            dets, metas = load_detections_pair(det_pkl)
+        else:
+            with open(det_pkl, "rb") as f:
+                dets, metas = pickle.load(f), None
         pts0 = dets[0] if dets else []
         mm0 = metas[0] if (metas and len(metas) > 0) else None
         n_clean, n_foam = 0, 0
@@ -154,7 +157,8 @@ def stage5(calib):
     import matplotlib.pyplot as plt
     plt.rcParams["font.sans-serif"] = ["SimHei", "Microsoft YaHei", "DejaVu Sans"]
     plt.rcParams["axes.unicode_minus"] = False
-    with open(os.path.join(ROOT, "data/trajectories/trajectories_3d_v3nf_hung_dino.pkl"), "rb") as f:
+    traj_path = os.path.join(ROOT, "data/trajectories/trajectories_3d_v3nf_hung_dino.pkl")
+    with open(traj_path, "rb") as f:
         trajs = pickle.load(f)
     pts = np.vstack([t[:, 1:4] for t in trajs if len(t) > 0])
     fr_all = np.concatenate([t[:, 0] for t in trajs if len(t) > 0])
@@ -176,17 +180,10 @@ def stage5(calib):
             cnt[fr] += 1
     frame_best = cnt.most_common(1)[0][0]
     n2 = np.asarray(ck["rot"])[0]  # 实测传播方向（run_real_pinn 训练时存）
-    if "pca_vt" in ck and "plane_centroid" in ck:
-        c3 = np.asarray(ck["plane_centroid"], dtype=np.float64)
-        vt = np.asarray(ck["pca_vt"], dtype=np.float64)
-        nvec = vt[2]
-    else:
-        c3 = pts.mean(0)
-        # 用协方差 eigh 求基，避免对大点云做完整 SVD 的 (N,N) 内存爆炸
-        cov = np.cov((pts - c3).T)
-        _, ev = np.linalg.eigh(cov)  # 列向量，特征值升序
-        vt = ev[:, ::-1].T           # 行基降序：[最大方差, 次大, 法向]
-        nvec = vt[2] * np.sign(vt[2][2])
+    sys.path.insert(0, os.path.join(ROOT, "wave_modeling"))
+    from run_real_pinn import checkpoint_basis, elevation_sign
+    c3, vt = checkpoint_basis(ck, traj_path)
+    nvec = vt[2] * elevation_sign(c3, vt[2])
     xs, ys = [], []
     for t in trajs:
         sel = t[:, 0] == frame_best

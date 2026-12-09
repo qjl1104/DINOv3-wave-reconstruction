@@ -9,7 +9,6 @@ hires 检测 + 只开①水沫闸（删 big_comp>0：大连通域沫团+带内GN
 import os
 import sys
 import glob
-import pickle
 import importlib.util
 
 import cv2
@@ -18,7 +17,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 spec = importlib.util.spec_from_file_location(
-    "det_v3", os.path.join(HERE, "02c_detection_v3_localmax.py"))
+    "det_v3", os.path.join(HERE, "02c_detection_v3_hires_exp.py"))
 det = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(det)
 S = det.HIRES_SCALE
@@ -65,12 +64,7 @@ def run(side, max_frames=None):
 
     counts = np.array([len(d) for d in dets])
     print(f"{side}: mean={counts.mean():.0f} min={counts.min()} max={counts.max()}")
-    out = os.path.join(ROOT, f"data/detections/detections_{side}_v3h3.pkl")
-    with open(out, "wb") as fp:
-        pickle.dump(dets, fp)
-    with open(out.replace("_v3h3.pkl", "_v3h3_meta.pkl"), "wb") as fp:
-        pickle.dump(metas, fp)
-    print("saved", out)
+    det.save_detections(ROOT, side, "v3h3", max_frames, dets, metas)
 
 
 if __name__ == "__main__":

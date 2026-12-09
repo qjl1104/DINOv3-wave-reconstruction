@@ -79,7 +79,7 @@
 | **视差正则** `L_disp` | 2.0 | `F.relu(-disp) × 0.1`，惩罚负视差 | [losses.py](losses.py) `compute_photometric` |
 | **平滑损失** `L_smooth` | 2.0 | 3D 点转米后 KNN(k=5) 邻居均值 smooth-L1 | [losses.py](losses.py) `compute_pinn_loss` |
 | **斜率惩罚** `L_slope` | 0.5 | `F.relu(slope − 0.4).mean()`，限制水面陡度 | [losses.py](losses.py) `compute_pinn_loss` |
-| **零均值** `L_zeromean` | 0.1 | `|height.mean()|`，锚定平均水位 | [losses.py](losses.py) `compute_pinn_loss` |
+| **零均值** `L_zeromean` | 0.1 | 子样本相对整云 PCA 平面的平均法向偏移绝对值；使用整云时此项及其梯度均为零 | [losses.py](losses.py) `compute_pinn_loss` |
 
 **说明**：
 - 极线约束由架构隐式强制（匹配只在同一 patch 行内进行），所以损失里没有显式极线项。
@@ -133,8 +133,12 @@ wave_reconstruction_project/
     ├── dinov3-base-model/     # DINOv3 ViT-B/16 权重（本地）
     ├── 1128/
     │   └── paper_params_recalculated.npz   # 标定文件
-    └── feature_cache/         # 预计算缓存 (*.pt)
+    └── feature_cache/v5-*/    # profile.json + 按双目输入版本生成的 *.pt
 ```
+
+执行 `python DINOv3/precompute_cache.py` 生成当前归一化特征。命名空间由 ImageNet 归一化参数、模型和标定文件指纹、图像目录及检测参数共同确定。每对输入图的大小和修改时间参与帧缓存键。训练和验证分别检查整个划分，缺帧时该划分直接读原图。旧的未版本化缓存可留作归档。
+
+跨相机消融的轨迹描述子由 `compute_desc_tracks.py` 生成。描述子文件记录所用原图的内容 SHA-256。首次校验读原图并将摘要索引保存在 Windows 的 `%LOCALAPPDATA%/wave_reconstruction/` 或其他系统的用户缓存目录。后续进程按文件标识、大小、修改时间和文件系统变更时间复用摘要，变更的帧重新计算。早期无版本描述子缺少归一化与输入记录，需要用原图重新提取。
 
 ### 标定文件内容
 

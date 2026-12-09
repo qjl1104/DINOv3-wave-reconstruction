@@ -21,7 +21,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 from scipy.interpolate import LinearNDInterpolator
-from scipy.spatial import cKDTree
+from scipy.spatial import QhullError, cKDTree
 
 
 def compute_metrics(pred: np.ndarray, y: np.ndarray) -> dict[str, float]:
@@ -187,13 +187,20 @@ class RidgeDecoder(BaseDecoder):
             ym_in = y[in_tr].mean()
             y_in = y[in_tr] - ym_in
             y_va = y[in_va] - ym_in
+            dual = A_in.shape[0] < A_in.shape[1]
+            gram = A_in @ A_in.T if dual else A_in.T @ A_in
+            rhs = y_in if dual else A_in.T @ y_in
+            val_design = A_va @ A_in.T if dual else A_va
+            system = None
             for a in self.alphas:
-                w = _solve_ridge_torch(A_in, y_in, a)
-                pv = A_va @ w
+                system = gram.clone()
+                system.diagonal().add_(a)
+                pv = val_design @ torch.linalg.solve(system, rhs)
                 mse = float(((pv - y_va) ** 2).mean().item())
                 if mse < best_mse:
                     best_mse, best_a = mse, a
                     best_va_pred = (pv + ym_in).cpu().numpy()
+            del A_in, A_va, gram, val_design, system
 
         # Refit cleanly on ALL training frames using selected best_a
         Xs, mu, sd_safe, active = _standardize_fit(X)
@@ -634,7 +641,7 @@ class PCAMLPDecoder(BaseDecoder):
     @classmethod
     def load_checkpoint(cls, path: str | Any, device: Optional[str | torch.device] = None) -> "PCAMLPDecoder":
         dev = torch.device(device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu"))
-        p = torch.load(path, map_location=dev, weights_only=False)
+        p = torch.load(path, map_location=dev, weights_only=True)
         obj = cls(
             hidden_dim=int(p["hidden_dim"]),
             dropout=float(p["dropout"]),
@@ -743,21 +750,18 @@ class GaussianBlendFusion:
         n_q = len(xy_qry)
         in_hull = np.zeros(n_q, dtype=bool)
         pred_del = np.full(n_q, np.nan, dtype=np.float64)
-        pred_nn = np.zeros(n_q, dtype=np.float64)
-        dist_nn = np.full(n_q, 1e6, dtype=np.float64)
-
-        if len(xy_anc) >= 1:
-            d, ii = cKDTree(xy_anc).query(xy_qry, k=1)
-            dist_nn = np.asarray(d, dtype=np.float64)
-            pred_nn = z_anc[ii]
-            if len(xy_anc) >= 4:
-                try:
-                    vals = LinearNDInterpolator(xy_anc, z_anc)(xy_qry)
-                    ok = np.isfinite(vals)
-                    pred_del[ok] = vals[ok]
-                    in_hull[ok] = True
-                except Exception:
-                    pass
+        if not len(xy_anc):
+            return np.asarray(z_vis_qry).copy(), pred_del, in_hull
+        dist_nn, ii = cKDTree(xy_anc).query(xy_qry, k=1)
+        pred_nn = z_anc[ii]
+        if len(xy_anc) >= 3:
+            try:
+                vals = LinearNDInterpolator(xy_anc, z_anc)(xy_qry)
+                ok = np.isfinite(vals)
+                pred_del[ok] = vals[ok]
+                in_hull[ok] = True
+            except QhullError:
+                pass  # Collinear/coincident points admit nearest-neighbour support only.
 
         del_fb = np.where(in_hull, pred_del, pred_nn)
         w_anc = np.where(in_hull, np.exp(-((dist_nn / self.sigma_mm) ** 2)), 0.0)

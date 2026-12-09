@@ -1,8 +1,8 @@
 """Render publication-grade dense full-water-domain wave reconstruction figures.
 
-Generates 4 high-resolution (300 DPI) figures under ``wave_modeling/visual_wave/outputs/``:
+Generates the available 300 DPI figures under ``outputs/train_pool_score/``:
   1. fig1_sustech1123_dense_extrap.png:
-       <1% sparse SUSTech 11/23 frame dense visual reconstruction + long-horizon tracks
+       SUSTech 11/23 dense visual reconstruction and later held-out tracks
   2. fig2_forliu_hull_completion.png:
        For Liu irregular wave 10%-sparse out-of-hull completion (Delaunay vs DINO vs Hybrid) + curves
   3. fig3_sjtu_temporal_extrap.png:
@@ -15,6 +15,7 @@ Usage:
 """
 from __future__ import annotations
 
+import argparse
 import gc
 import sys
 import time
@@ -34,9 +35,13 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from wave_modeling.visual_wave.datasets import (
+    BENCHMARK_OUTPUTS,
+    BenchmarkInputError,
+    DEFAULT_SJTU_PKL,
     ForLiuAdapter,
     SJTURegularAdapter,
     SUSTech1123Adapter,
+    benchmark_output_dir,
     build_physical_dense_grid,
     make_query_sets,
 )
@@ -56,7 +61,7 @@ from wave_modeling.visual_wave.preprocess import (
     mask_and_downscale,
 )
 
-OUT_DIR = PKG_DIR / "outputs"
+OUT_DIR = BENCHMARK_OUTPUTS
 
 # Clean publication styling (ASCII-safe + CJK fallback where supported)
 plt.rcParams.update({
@@ -79,13 +84,18 @@ def _render_field_2d(valid_mask_2d: np.ndarray, vals_valid: np.ndarray) -> np.nd
 
 
 # =====================================================================
-# Figure 1: SUSTech 11/23 <1% Sparse Dense Field + Long-Horizon Tracks
+# Figure 1: SUSTech 11/23 Dense Field + Long-Horizon Tracks
 # =====================================================================
 
 def render_fig1_sustech(extractor: StreamingDinoExtractor) -> Path:
     t0 = time.time()
     print("\n[Fig 1] Rendering SUSTech 11/23 dense sparse-extrapolation figure...", flush=True)
     ds = SUSTech1123Adapter()
+    with np.load(OUT_DIR / "cache_sustech_preds.npz") as saved:
+        cache = dict(saved)
+    for key, col in (("frame", "frame"), ("t_s", "t_s"), ("seg_id", "seg_id"), ("y_te", "eta_mm")):
+        if key not in cache or not np.array_equal(cache[key], ds.df_test[col].to_numpy()):
+            raise BenchmarkInputError(f"SUSTech prediction cache has a different test cohort ({key}).")
     nh, nw = compute_aligned_size(ds.h0, ds.w0, SUSTECH_1123_MASK.scale)
     sx, sy = nw / ds.w0, nh / ds.h0
 
@@ -167,7 +177,6 @@ def render_fig1_sustech(extractor: StreamingDinoExtractor) -> Path:
     field_2d = _render_field_2d(grid_spec.valid_mask_2d, eta_dense)
 
     # Load benchmark cached test predictions for scatter & long-horizon curves
-    cache = np.load(OUT_DIR / "cache_sustech_preds.npz")
     t_te = cache["t_s"]
     y_te = cache["y_te"]
     seg_te = cache["seg_id"]
@@ -183,12 +192,12 @@ def render_fig1_sustech(extractor: StreamingDinoExtractor) -> Path:
     fig = plt.figure(figsize=(16.0, 8.8))
     gs = fig.add_gridspec(2, 4, height_ratios=[1.15, 1.0], hspace=0.35, wspace=0.42)
 
-    # (a) Raw left frame + <1% sparse measured markers
+    # (a) Raw left frame + measured markers
     ax0 = fig.add_subplot(gs[0, 0])
     ax0.imshow(rep_raw_l, cmap="gray", vmin=0, vmax=200)
     ax0.scatter(rep_pts["u_L"], rep_pts["v_L"], s=55, facecolors="none", edgecolors="#00e5ff", lw=1.6,
-                label=f"Measured 3D ({len(rep_pts)} pts)")
-    ax0.set_title(f"(a) Raw Left Frame (t={rep_t:.2f}s)\n<1% Sparse Stereo Points Only")
+                label=f"Mean-plane queries ({len(rep_pts)} pts)")
+    ax0.set_title(f"(a) Raw Left Frame (t={rep_t:.2f}s)\nHeld-Out Marker Queries")
     ax0.set_xticks([])
     ax0.set_yticks([])
     ax0.legend(loc="lower left", framealpha=0.85)
@@ -216,7 +225,7 @@ def render_fig1_sustech(extractor: StreamingDinoExtractor) -> Path:
     ax2.set_ylim(grid_spec.v_axis_mm[valid_rows[0]], grid_spec.v_axis_mm[valid_rows[-1]])
     ax2.scatter(
         rep_pts["u_mm"], rep_pts["v_mm"], c=rep_pts["eta_mm"], cmap="RdBu_r", vmin=-vmax, vmax=vmax,
-        s=68, edgecolors="k", linewidths=1.2, zorder=5, label="Indep. 3D GT",
+        s=68, edgecolors="k", linewidths=1.2, zorder=5, label="Held-out stereo markers",
     )
     cb2 = fig.colorbar(im2, ax=ax2, fraction=0.048, pad=0.03)
     cb2.set_label(r"$\eta$ (mm)", labelpad=2)
@@ -256,7 +265,7 @@ def render_fig1_sustech(extractor: StreamingDinoExtractor) -> Path:
         ax_b.plot(tt, yy, "k-", lw=2.0, label=f"Stereo 3D GT (seg #{sid}, n={len(tt)})")
         for pred_arr, lbl, col, ls in [
             (p_l6_2fc, "DINOv3 L6 (2f_causal)", "#d62728", "-"),
-            (p_su, "STATIC_UNION (0 mask motion)", "#1f77b4", "--"),
+            (p_su, "STATIC_UNION (offline)", "#1f77b4", "--"),
             (p_pix, "Pixel_Delta 3f", "#2ca02c", ":"),
             (p_msk, "MASK_ONLY 3f (leak ceil)", "#7f7f7f", "-."),
         ]:
@@ -267,12 +276,12 @@ def render_fig1_sustech(extractor: StreamingDinoExtractor) -> Path:
             ax_b.axvline(rep_t, color="#ff7f0e", ls=":", lw=1.3, label=f"Frame t={rep_t:.2f}s")
         ax_b.set_xlabel("t (s)  [6-16s after 16-20s training window]")
         ax_b.set_ylabel(r"$\eta$ (mm)")
-        ax_b.set_title(f"({'e' if idx_s == 0 else 'f'}) Long-Horizon Extrapolation Track #{sid} (<1% Sparse Window)")
+        ax_b.set_title(f"({'e' if idx_s == 0 else 'f'}) Later Held-Out Track #{sid}")
         ax_b.grid(alpha=0.3)
         ax_b.legend(loc="upper right", ncol=2, fontsize=7.3, framealpha=0.88)
 
     fig.suptitle(
-        "SUSTech 11/23: Full-Domain Dense Visual Reconstruction & 6-16s Extrapolation Under <1% Marker Sparsity",
+        "SUSTech 11/23: Dense Visual Reconstruction on Later Frames, Evaluated at Sparse Markers",
         fontsize=12.5, fontweight="bold", y=0.985,
     )
     out_path = OUT_DIR / "fig1_sustech1123_dense_extrap.png"
@@ -289,30 +298,22 @@ def render_fig1_sustech(extractor: StreamingDinoExtractor) -> Path:
 def render_fig2_forliu(extractor: StreamingDinoExtractor) -> Path:
     t0 = time.time()
     print("\n[Fig 2] Rendering For Liu out-of-convex-hull dense completion figure...", flush=True)
-    ds = ForLiuAdapter()
+    ds = ForLiuAdapter(sparse_only=True)
+    sp_df = pd.read_csv(OUT_DIR / "forliu_sparse_summary.csv")
+    if sp_df.empty or "score_plane" not in sp_df or not sp_df.score_plane.eq("full_training_pool").all():
+        raise BenchmarkInputError("The ForLiu results need the full training-pool scoring normal.")
     nh, nw = compute_aligned_size(ds.h0, ds.w0, FORLIU_MASK.scale)
     sx, sy = nw / ds.w0, nh / ds.h0
 
     # Exact same track split as Scenario B (seed=42, 25% test tracks, 10% sparse anchors ~5-6 pts/f)
-    all_tids = np.sort(ds.df_b1["track_id"].unique())
-    perm_tids = np.random.default_rng(42).permutation(all_tids)
-    te_tids = set(perm_tids[:int(0.25 * len(all_tids))])
-    pool_tids = perm_tids[int(0.25 * len(all_tids)):]
-    n_keep_10 = max(15, int(round(len(pool_tids) * 0.10)))
-    keep_10 = set(pool_tids[:n_keep_10])
+    setting = next(s for s in ds.sparse_splits(42) if s.fraction == 0.10)
+    df_tr10, df_te = setting.train, setting.test
 
-    df_tr10 = ds.df_b1[ds.df_b1["track_id"].isin(keep_10)].reset_index(drop=True)
-    df_te = ds.df_b1[ds.df_b1["track_id"].isin(te_tids)].reset_index(drop=True)
-
-    # Pick a representative B1 frame with >=5 anchors (clear convex hull) and >=12 test pts with large range
-    best_fr, best_sc = ds.b1_frs[len(ds.b1_frs) // 2], -1.0
-    for fr in ds.b1_frs:
-        ga = df_tr10[df_tr10["frame"] == fr]
-        gt = df_te[df_te["frame"] == fr]
-        if len(ga) >= 5 and len(gt) >= 10:
-            sc = float(gt["eta_dyn"].std()) + 0.5 * len(gt) + 0.4 * len(ga)
-            if sc > best_sc:
-                best_sc, best_fr = sc, int(fr)
+    # Select the supported frame closest to the window midpoint, without reading test heights.
+    midpoint = np.median(ds.b1_frs)
+    candidates = [fr for fr in ds.b1_frs if (df_tr10.frame == fr).sum() >= 5
+                  and (df_te.frame == fr).sum() >= 10]
+    best_fr = min(candidates, key=lambda fr: abs(fr - midpoint))
     ga_rep = df_tr10[df_tr10["frame"] == best_fr].copy()
     gt_rep = df_te[df_te["frame"] == best_fr].copy()
     print(f"  Selected For Liu B1 frame={best_fr} (10%-sparse anchors={len(ga_rep)}, held-out test pts={len(gt_rep)})", flush=True)
@@ -355,10 +356,10 @@ def render_fig2_forliu(extractor: StreamingDinoExtractor) -> Path:
     p_te_vis = dec.predict(X_te)
 
     # Dense physical water-plane mesh
-    u_lo, u_hi = float(ds.df_b1["u_mm"].quantile(0.01) - 60.0), float(ds.df_b1["u_mm"].quantile(0.99) + 60.0)
-    v_lo, v_hi = float(ds.df_b1["v_mm"].quantile(0.01) - 60.0), float(ds.df_b1["v_mm"].quantile(0.99) + 60.0)
+    u_lo, u_hi = float(df_tr10["u_mm"].quantile(0.01) - 60.0), float(df_tr10["u_mm"].quantile(0.99) + 60.0)
+    v_lo, v_hi = float(df_tr10["v_mm"].quantile(0.01) - 60.0), float(df_tr10["v_mm"].quantile(0.99) + 60.0)
     grid_spec = build_physical_dense_grid(
-        ds.c0, ds.e1, ds.e2, (u_lo, u_hi), (v_lo, v_hi), step_mm=20.0,
+        setting.center, setting.e1, setting.e2, (u_lo, u_hi), (v_lo, v_hi), step_mm=20.0,
         project_fns={"L": ds.project_left, "R": ds.project_right},
         sides=ds.sides, w0=ds.w0, h0=ds.h0, sx=sx, sy=sy, nw=nw, nh=nh, margin_px=20,
     )
@@ -378,9 +379,10 @@ def render_fig2_forliu(extractor: StreamingDinoExtractor) -> Path:
     xy_te_r = gt_rep[["u_mm", "v_mm"]].to_numpy()
     z_te_r = gt_rep["eta_dyn"].to_numpy()
     hyb_r, del_r, ih_r = gblend.fuse_frame(xy_anc, z_anc, xy_te_r, p_te_vis[rep_te_mask])
-    rmse_del_r = compute_metrics(del_r, z_te_r)["RMSE"]
-    rmse_vis_r = compute_metrics(p_te_vis[rep_te_mask], z_te_r)["RMSE"]
-    rmse_hyb_r = compute_metrics(hyb_r, z_te_r)["RMSE"]
+    def frame_rmse(pred):
+        height = setting.score_predictions(pred, gt_rep)
+        return compute_metrics(height, gt_rep.score_truth.to_numpy())["RMSE"]
+    rmse_del_r, rmse_vis_r, rmse_hyb_r = map(frame_rmse, (del_r, p_te_vis[rep_te_mask], hyb_r))
 
     # Convex hull boundary polygon of sparse anchors
     hull_xy = None
@@ -395,14 +397,12 @@ def render_fig2_forliu(extractor: StreamingDinoExtractor) -> Path:
     ext = [grid_spec.u_axis_mm[0], grid_spec.u_axis_mm[-1], grid_spec.v_axis_mm[0], grid_spec.v_axis_mm[-1]]
     vmax = max(65.0, float(np.nanpercentile(np.abs(z_te_r), 98)))
 
-    sp_df = pd.read_csv(OUT_DIR / "forliu_sparse_summary.csv")
-
     fig = plt.figure(figsize=(15.4, 8.8))
     gs = fig.add_gridspec(2, 6, height_ratios=[1.15, 1.0], hspace=0.36, wspace=0.34)
 
     panels = [
-        (0, 2, f_del_2d, f"(a) Delaunay Convex Hull Only\n(Blind Outside Hull; Frame NN RMSE={rmse_del_r:.1f}mm)"),
-        (2, 4, f_vis_2d, f"(b) Pure DINOv3 Visual Field (3f_diff)\n(Full-Domain Recovery; Frame RMSE={rmse_vis_r:.1f}mm)"),
+        (0, 2, f_del_2d, f"(a) Delaunay Field Shown Inside Hull\nFrame RMSE incl. NN outside hull: {rmse_del_r:.1f} mm"),
+        (2, 4, f_vis_2d, f"(b) DINOv3 Field (3f_diff)\n(Marker-Based Evaluation; Frame RMSE={rmse_vis_r:.1f}mm)"),
         (4, 6, f_hyb_2d, f"(c) Hybrid (GaussianBlend Anchor+DINO)\n(Anchors In-Hull + Visual Out-Hull; RMSE={rmse_hyb_r:.1f}mm)"),
     ]
     top_axes = []
@@ -465,17 +465,17 @@ def render_fig2_forliu(extractor: StreamingDinoExtractor) -> Path:
         if len(sub) == 0:
             continue
         x_v = sub["sparsity_pct"].to_numpy()
-        y_v = sub["ALL_RMSE"].to_numpy()
+        y_v = sub["Common_RMSE"].to_numpy()
         ax_br.plot(x_v, y_v, color=col, marker=mk, ls=ls, lw=1.8, ms=5.5, label=mlbl)
-        if "ALL_RMSE_std" in sub.columns and mkey in ("Delaunay (+NN out-hull)", "3a_GaussianBlend (Anchor+DINO)"):
-            sd_v = sub["ALL_RMSE_std"].to_numpy()
+        if mkey in ("Delaunay (+NN out-hull)", "3a_GaussianBlend (Anchor+DINO)"):
+            sd_v = sub["Common_RMSE_std"].to_numpy()
             ax_br.fill_between(x_v, y_v - sd_v, y_v + sd_v, color=col, alpha=0.14)
     # Annotate 100% Hybrid champion point cleanly above the curve
     h100 = sp_df[(sp_df["method"] == "3a_GaussianBlend (Anchor+DINO)") & (sp_df["sparsity_pct"] == 100)].iloc[0]
-    h100_sd = float(h100["ALL_RMSE_std"]) if "ALL_RMSE_std" in sp_df.columns else 0.0
+    h100_sd = float(h100["Common_RMSE_std"])
     ax_br.annotate(
-        f"100% Hybrid (3-seed):\n{h100['ALL_RMSE']:.2f}$\\pm${h100_sd:.2f}mm ($R^2$={h100['ALL_R2']:.3f})",
-        xy=(100, h100["ALL_RMSE"]), xytext=(28, 17.5),
+        f"100% Hybrid (3-seed):\n{h100['Common_RMSE']:.2f}$\\pm${h100_sd:.2f}mm ($R^2$={h100['Common_R2']:.3f})",
+        xy=(100, h100["Common_RMSE"]), xytext=(28, 17.5),
         arrowprops={"arrowstyle": "->", "color": "#d62728", "lw": 1.3},
         fontsize=7.8, fontweight="bold", color="#d62728",
         bbox={"boxstyle": "round,pad=0.25", "fc": "white", "ec": "#d62728", "alpha": 0.9},
@@ -484,13 +484,13 @@ def render_fig2_forliu(extractor: StreamingDinoExtractor) -> Path:
     ax_br.set_xticks([5, 10, 25, 100])
     ax_br.get_xaxis().set_major_formatter(matplotlib.ticker.ScalarFormatter())
     ax_br.set_xlabel("Retained 3D Anchor Track Fraction (%) [Same-Window B1 Evaluation]")
-    ax_br.set_ylabel("Overall Held-Out Track RMSE (mm)")
-    ax_br.set_title("(e) Overall Same-Window Reconstruction Error (25% Held-Out Tracks, 3 Seeds)")
+    ax_br.set_ylabel("Common-Support Held-Out RMSE (mm)")
+    ax_br.set_title("(e) Same-Window Error on Fixed Common Support (3 Seeds)")
     ax_br.grid(alpha=0.3)
     ax_br.legend(loc="upper right", ncol=2, fontsize=7.3, framealpha=0.9)
 
     fig.suptitle(
-        "For Liu Irregular Wave (Block 1): Same-Window Sparse 3D Anchor Spatial Completion & Out-of-Hull Recovery",
+        "For Liu Irregular Wave (Block 1): Same-Window Sparse Anchor Completion, Evaluated at Held-Out Markers",
         fontsize=12.2, fontweight="bold", y=0.985,
     )
     out_path = OUT_DIR / "fig2_forliu_hull_completion.png"
@@ -504,26 +504,39 @@ def render_fig2_forliu(extractor: StreamingDinoExtractor) -> Path:
 # Figure 3: SJTU Regular Wave 80%->20% Temporal Extrapolation vs PINN
 # =====================================================================
 
-def render_fig3_sjtu(extractor: StreamingDinoExtractor) -> Path:
+def sjtu_cache_paths(directory: Path) -> tuple[Path, Path]:
+    names = ("cache_sjtu_extrap.npz", "cache_sjtu_mlp.pt")
+    cache, checkpoint = (directory / name for name in names)
+    if directory.resolve() == BENCHMARK_OUTPUTS.resolve() and not (cache.exists() or checkpoint.exists()):
+        archived = tuple(BENCHMARK_OUTPUTS.parent / name for name in names)
+        if all(path.is_file() for path in archived):
+            return archived
+    return cache, checkpoint
+
+
+def render_fig3_sjtu(extractor: StreamingDinoExtractor, pkl_path: Path = DEFAULT_SJTU_PKL) -> Path:
     t0 = time.time()
     print("\n[Fig 3] Rendering SJTU 80%->20% temporal extrapolation vs PINN figure...", flush=True)
-    ds = SJTURegularAdapter(train_frac=0.8, train_frame_step=5, test_frame_step=2)
+    ds = SJTURegularAdapter(pkl_path=pkl_path, train_frac=0.8, train_frame_step=5, test_frame_step=2)
     nh, nw = compute_aligned_size(ds.h0, ds.w0, SJTU_RIGHT_MASK.scale)
     sx, sy = nw / ds.w0, nh / ds.h0
 
-    cache = np.load(OUT_DIR / "cache_sjtu_extrap.npz")
-    fr_te = cache["frame"]
-    t_te = cache["t_s"]
-    u_te = cache["u_mm"]
-    v_te = cache["v_mm"]
-    y_te = cache["y_te"]
-    p_pinn = cache["pred_pinn"]
-    p_causal = cache["pred_dino_l612_2fc"]
-    p_ridge = cache["pred_dino_l612_3f"]
-    p_mlp = cache["ablate_D2b_PCAResMLP_Huber"]
-    p_msk = cache["pred_mask3f"]
-    p_pix = cache["pred_pixel3f"]
-    p_wt = cache["pred_dino_wt"]
+    cache_path, ckpt_path = sjtu_cache_paths(OUT_DIR)
+    with np.load(cache_path) as cache:
+        archived = "trajectory_sha256" not in cache
+        sign = -1 if archived else 1
+        try:
+            ds.verify_prediction_cache(cache, cache_path, ckpt_path, height_sign=sign)
+        except (KeyError, ValueError, AssertionError) as exc:
+            raise BenchmarkInputError(f"SJTU inputs {cache_path} and {ckpt_path} failed validation: {exc}") from exc
+        print(f"  Verified dense predictions and checkpoint in {cache_path.parent} for {ds.pkl_path} "
+              f"(N={len(ds.df_test):,}).", flush=True)
+        fr_te, u_te, v_te = (cache[col] for col in ("frame", "u_mm", "v_mm"))
+        y_te, p_pinn, p_causal, p_ridge, p_mlp, p_msk, p_pix, p_wt = (
+            sign * cache[col] for col in ("y_te", "pred_pinn", "pred_dino_l612_2fc",
+                                          "pred_dino_l612_3f", "ablate_D2b_PCAResMLP_Huber",
+                                          "pred_mask3f", "pred_pixel3f", "pred_dino_wt")
+        )
 
     # Pick a representative future frame deep inside last 20% (~t=17.6s, frame ~880)
     avail_frs = np.unique(fr_te)
@@ -543,7 +556,6 @@ def render_fig3_sjtu(extractor: StreamingDinoExtractor) -> Path:
     gc.collect()
 
     # Load EXACT benchmark-evaluated PCAMLP checkpoint (100% weight consistency with time-series!)
-    ckpt_path = OUT_DIR / "cache_sjtu_mlp.pt"
     if ckpt_path.exists():
         dec_mlp = PCAMLPDecoder.load_checkpoint(ckpt_path, device=extractor.device)
         print(f"  Loaded exact evaluated checkpoint: {ckpt_path.name}", flush=True)
@@ -572,7 +584,7 @@ def render_fig3_sjtu(extractor: StreamingDinoExtractor) -> Path:
     X_dense = extractor.extract_dense_frame_points(
         {"R": (trip[0], trip[1], trip[2])}, grid_spec.side_uv_norm, ("R",), layers=("L6", "L12"), temporal="3f_diff"
     )
-    field_2d = _render_field_2d(grid_spec.valid_mask_2d, dec_mlp.predict(X_dense))
+    field_2d = _render_field_2d(grid_spec.valid_mask_2d, sign * dec_mlp.predict(X_dense))
     ext = [grid_spec.u_axis_mm[0], grid_spec.u_axis_mm[-1], grid_spec.v_axis_mm[0], grid_spec.v_axis_mm[-1]]
     vmax = 48.0
 
@@ -609,7 +621,7 @@ def render_fig3_sjtu(extractor: StreamingDinoExtractor) -> Path:
     rgb_r = np.stack([rep_delta_r, rep_delta_r, rep_delta_r], axis=-1)
     rgb_r[rep_mask_r] = np.array([215, 190, 125], dtype=np.uint8)
     ax0.imshow(rgb_r)
-    ax0.set_title(f"(a) SJTU Right-View Delta-BG (t={rep_t:.2f}s)\nTight Foam Mask (15.5%) -> Neutral Gray")
+    ax0.set_title(f"(a) SJTU Right-View Delta-BG (t={rep_t:.2f}s)\nFoam Mask ({rep_mask_r.mean():.1%}) -> Neutral Gray")
     ax0.set_xticks([])
     ax0.set_yticks([])
 
@@ -651,17 +663,17 @@ def render_fig3_sjtu(extractor: StreamingDinoExtractor) -> Path:
     ax3.plot(ts_arr[:, 0], ts_arr[:, 5], "#7f7f7f", ls=":", lw=1.3, label=f"MASK_ONLY 3f ({m_msk['RMSE']:.2f}mm, leak ceil)")
     ax3.axvline(rep_t, color="#1f77b4", ls=":", lw=1.2, alpha=0.8)
     ax3.set_ylim(-50, 72)
-    ax3.set_xlabel("t (s)  [Guard-Banded Unseen Last 20% Window: fr 804-994]")
+    ax3.set_xlabel(f"t (s)  [Guard-Banded Unseen Last 20% Window: fr {fr_te.min()}-{fr_te.max()}]")
     ax3.set_ylabel(r"Center Surface $\eta$ (mm)")
-    ax3.set_title("(d) Unseen Last-20% Time Series: Real-Time Visual Recon vs. Blind PINN Extrapolation")
+    ax3.set_title("(d) Unseen Last-20% Time Series: Visual Reconstruction vs. Blind PINN Extrapolation")
     ax3.grid(alpha=0.3)
     ax3.legend(loc="upper right", ncol=2, fontsize=7.2, framealpha=0.92)
 
-    # (e) Bar summary on all N=37,460 guard-banded future points
+    # (e) Bar summary on the guard-banded test cohort
     ax4 = fig.add_subplot(gs[1, 4:6])
     bars = [
         ("PINN\n(Blind)", m_pinn["RMSE"], m_pinn["R2"], "#9467bd"),
-        ("TestWT\n(Perm)", m_wt["RMSE"], m_wt["R2"], "#bdbdbd"),
+        ("Archive\nTestWT" if archived else "TestWT\n(Perm)", m_wt["RMSE"], m_wt["R2"], "#bdbdbd"),
         ("Pixel\nDelta", m_pix["RMSE"], m_pix["R2"], "#2ca02c"),
         ("MASK\nONLY 3f", m_msk["RMSE"], m_msk["R2"], "#7f7f7f"),
         ("DINO\nCausal 2f", m_causal["RMSE"], m_causal["R2"], "#ff7f0e"),
@@ -681,7 +693,7 @@ def render_fig3_sjtu(extractor: StreamingDinoExtractor) -> Path:
     ax4.grid(axis="y", alpha=0.3)
 
     fig.suptitle(
-        "SJTU Regular Wave (Right Raw View, Guard-Banded Last 20%): Real-Time Visual Recon vs. Blind PINN Extrap",
+        "SJTU Regular Wave (Guard-Banded Last 20%): Right-View Reconstruction vs. Blind PINN Extrapolation",
         fontsize=12.1, fontweight="bold", y=0.985,
     )
     out_path = OUT_DIR / "fig3_sjtu_temporal_extrap.png"
@@ -695,18 +707,28 @@ def render_fig3_sjtu(extractor: StreamingDinoExtractor) -> Path:
 # Figure 4: Three-Dataset Anti-Leakage Benchmark Ladder
 # =====================================================================
 
-def render_fig4_overview() -> Path:
+def render_fig4_overview(pkl_path: Path = DEFAULT_SJTU_PKL) -> Path:
     t0 = time.time()
     print("\n[Fig 4] Rendering three-dataset anti-leakage overview figure...", flush=True)
-    df = pd.read_csv(OUT_DIR / "benchmark_summary.csv")
-    abl = pd.read_csv(OUT_DIR / "decoder_ablation.csv")
+    run_command = (f'.venv_fs/Scripts/python.exe -m wave_modeling.visual_wave.run_benchmarks '
+                   f'--sjtu-pkl "{pkl_path}" --out-dir "{OUT_DIR}" --datasets')
+    summary_path = OUT_DIR / "benchmark_summary.csv"
+    if not summary_path.exists():
+        raise FileNotFoundError(f"Generate SUSTech and ForLiu scores with: {run_command} sustech forliu")
+    df = pd.read_csv(summary_path)
 
-    def _pick(dataset: str, method: str) -> tuple[float, float]:
-        row = df[(df["dataset"] == dataset) & (df["method"] == method)].iloc[0]
+    def _row(dataset, method):
+        matches = df[(df["dataset"] == dataset) & (df["method"] == method)]
+        if len(matches) != 1:
+            raise BenchmarkInputError(f"Expected one row for {dataset}, {method}.")
+        return matches.iloc[0]
+
+    def _pick(dataset, method):
+        row = _row(dataset, method)
         return float(row["RMSE"]), float(row["R2"])
 
-    def _pick_wt(dataset: str, method: str) -> tuple[float, float]:
-        row = df[(df["dataset"] == dataset) & (df["method"] == method)].iloc[0]
+    def _pick_wt(dataset, method):
+        row = _row(dataset, method)
         return float(row["WT_RMSE"]), float(row["WT_R2"])
 
     fig, axes = plt.subplots(1, 3, figsize=(15.6, 4.9))
@@ -734,21 +756,52 @@ def render_fig4_overview() -> Path:
     ]
 
     # Panel 3: SJTU Right View (Guard-Banded 80% -> 20% vs Blind PINN)
-    sj_mlp = abl[(abl["dataset"] == "SJTU_Temporal80_20") & (abl["decoder"] == "D2b_PCAResMLP_Huber")].iloc[0]
-    sj_items = [
-        ("PINN\n(Blind)", *_pick("SJTU_Temporal80_20", "0_PINNWaveV2 (Blind Coord Extrap)"), "#9467bd"),
-        ("TestWT\n(Perm)", *_pick_wt("SJTU_Temporal80_20", "2_DINO_FixedBG L6+12 (2f_causal)"), "#c7c7c7"),
-        ("MASK\n1f L6", *_pick("SJTU_Temporal80_20", "1_MASK_ONLY L6 (1f, leak ceil)"), "#969696"),
-        ("Pixel\nDelta 2f", *_pick("SJTU_Temporal80_20", "Pixel_Delta (FixedBG, 2f_causal)"), "#2ca02c"),
-        ("MASK\n3f L6+12", *_pick("SJTU_Temporal80_20", "1_MASK_ONLY L6+12 (3f_diff, leak)"), "#737373"),
-        ("DINO\nCausal 2f", *_pick("SJTU_Temporal80_20", "2_DINO_FixedBG L6+12 (2f_causal)"), "#ff7f0e"),
-        ("DINO\nResMLP", float(sj_mlp["RMSE"]), float(sj_mlp["R2"]), "#d62728"),
-    ]
+    abl_path = OUT_DIR / "decoder_ablation.csv"
+    abl = pd.read_csv(abl_path) if abl_path.exists() else pd.DataFrame(columns=["dataset", "decoder"])
+    ds = SJTURegularAdapter(pkl_path=pkl_path, train_frac=0.8, train_frame_step=5, test_frame_step=2)
+    sj_ablation = abl[(abl["dataset"] == "SJTU_Temporal80_20") & (abl["decoder"] == "D2b_PCAResMLP_Huber")]
+    sj_summary = df[df["dataset"] == "SJTU_Temporal80_20"]
+    full_rows = pd.concat([sj_summary, sj_ablation], ignore_index=True)
+    # Partial reruns may leave a full benchmark and a focused control for different geometries.
+    if (not sj_summary.empty and len(sj_ablation) == 1 and "trajectory_sha256" in full_rows
+            and full_rows.trajectory_sha256.eq(ds.provenance["trajectory_sha256"]).all()):
+        ds.verify_result_rows(full_rows)
+        sj_title = f"(c) SJTU Regular Wave (Guard-Banded)\nVisual Recon vs. Blind PINN (N={len(ds.df_test):,})"
+        sj_mlp = sj_ablation.iloc[0]
+        sj_items = [
+            ("PINN\n(Blind)", *_pick("SJTU_Temporal80_20", "0_PINNWaveV2 (Blind Coord Extrap)"), "#9467bd"),
+            ("TestWT\n(Perm)", *_pick_wt("SJTU_Temporal80_20", "2_DINO_FixedBG L6+12 (2f_causal)"), "#c7c7c7"),
+            ("MASK\n1f L6", *_pick("SJTU_Temporal80_20", "1_MASK_ONLY L6 (1f, leak ceil)"), "#969696"),
+            ("Pixel\nDelta 2f", *_pick("SJTU_Temporal80_20", "Pixel_Delta (FixedBG, 2f_causal)"), "#2ca02c"),
+            ("MASK\n3f L6+12", *_pick("SJTU_Temporal80_20", "1_MASK_ONLY L6+12 (3f_diff, leak)"), "#737373"),
+            ("DINO\nCausal 2f", *_pick("SJTU_Temporal80_20", "2_DINO_FixedBG L6+12 (2f_causal)"), "#ff7f0e"),
+            ("DINO\nResMLP", float(sj_mlp["RMSE"]), float(sj_mlp["R2"]), "#d62728"),
+        ]
+    else:
+        control_path = OUT_DIR / "sjtu_wrong_time_control.csv"
+        if not control_path.exists():
+            raise BenchmarkInputError("Missing SJTU control panel.")
+        controls = pd.read_csv(control_path)
+        ds.verify_result_rows(controls)
+        sj_items = []
+        labels = {
+            "D0_Ridge L6+12 2f_causal": "Ridge 2f",
+            "D0_Ridge L6+12 3f_diff": "Ridge 3f",
+            "D2b_PCAResMLP_Huber frozen L6+12 3f_diff": "MLP 3f",
+        }
+        for row in controls.itertuples():
+            label = labels[row.method]
+            sj_items.extend([(label, row.RMSE, row.R2, "#1f77b4"),
+                             (f"{label}\nTestWT", row.WT_RMSE, row.WT_R2, "#bdbdbd")])
+        if not sj_items:
+            raise ValueError(f"No verified SJTU controls in {control_path}. Run: {run_command} sjtu-wt")
+        sj_title = f"(c) SJTU Regular Wave (Guard-Banded)\nAligned vs. Wrong-Time Images (N={controls['N'].iloc[0]:,})"
+        print(f"  Using verified SJTU controls. To include all baseline methods, run: {run_command} sjtu", flush=True)
 
     specs = [
-        (axes[0], sus_items, "(a) SUSTech 11/23 (<1% Sparse)\nLong-Horizon 6-16s Visual Recon (N=1,391)"),
+        (axes[0], sus_items, "(a) SUSTech 11/23 (Held-Out Markers)\nLong-Horizon 6-16s Visual Recon (N=1,391)"),
         (axes[1], fl_items, "(b) For Liu Irregular Wave\nCross-Block B1 -> B2/B3 (N=8,557)"),
-        (axes[2], sj_items, "(c) SJTU Regular Wave (Guard-Banded)\nVisual Recon vs. Blind PINN (N=37,460)"),
+        (axes[2], sj_items, sj_title),
     ]
     for ax, items, title in specs:
         xs = np.arange(len(items))
@@ -767,7 +820,7 @@ def render_fig4_overview() -> Path:
         ax.grid(axis="y", alpha=0.3)
 
     fig.suptitle(
-        "Three-Dataset Anti-Leakage Benchmark Summary  [Bar Labels: RMSE (mm) & ($R^2$)]",
+        "Three-Dataset Marker-Conditioned Benchmark Summary  [Bar Labels: RMSE (mm) & ($R^2$)]",
         fontsize=12.5, fontweight="bold", y=1.01,
     )
     plt.tight_layout()
@@ -779,14 +832,56 @@ def render_fig4_overview() -> Path:
 
 
 def main() -> None:
+    global OUT_DIR
+    parser = argparse.ArgumentParser(description="Render figures for completed visual benchmarks.")
+    parser.add_argument("--figures", type=int, choices=(1, 2, 3, 4), nargs="+",
+                        help="Specific figures required. By default render each available figure.")
+    parser.add_argument("--sjtu-pkl", type=Path, default=DEFAULT_SJTU_PKL)
+    parser.add_argument("--out-dir", type=Path, help="Override the trajectory-specific output directory.")
+    args = parser.parse_args()
+    OUT_DIR = benchmark_output_dir(args.sjtu_pkl, args.out_dir)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     t_all = time.time()
-    extractor = StreamingDinoExtractor()
-    render_fig1_sustech(extractor)
-    render_fig2_forliu(extractor)
-    render_fig3_sjtu(extractor)
-    render_fig4_overview()
-    print(f"\nALL 4 PAPER FIGURES RENDERED in {time.time() - t_all:.1f}s -> {OUT_DIR}", flush=True)
+    required = {1: ([OUT_DIR / "cache_sustech_preds.npz"], "sustech"),
+                2: ([OUT_DIR / "forliu_sparse_summary.csv"], "forliu-sparse"),
+                3: (sjtu_cache_paths(OUT_DIR), "sjtu"),
+                4: ([OUT_DIR / "benchmark_summary.csv"], "sustech forliu sjtu-wt")}
+    def unavailable(number, reason):
+        datasets = required[number][1]
+        msg = (f"Skipping Figure {number}. {reason} Run python -m wave_modeling.visual_wave.run_benchmarks "
+               f'--datasets {datasets} --out-dir "{OUT_DIR}" --sjtu-pkl "{args.sjtu_pkl}"')
+        if args.figures:
+            parser.error(msg)
+        print(msg, flush=True)
+
+    figures = []
+    for number in dict.fromkeys(args.figures or required):
+        paths, _ = required[number]
+        missing = [str(path) for path in paths if not path.is_file()]
+        if missing:
+            unavailable(number, f"Missing {', '.join(missing)}.")
+        else:
+            figures.append(number)
+    if not figures:
+        parser.error("No completed benchmark products in the selected directory.")
+    render = {1: render_fig1_sustech, 2: render_fig2_forliu}
+    extractor = StreamingDinoExtractor() if any(i != 4 for i in figures) else None
+    rendered = []
+    for number in figures:
+        try:
+            if number == 4:
+                render_fig4_overview(args.sjtu_pkl)
+            elif number == 3:
+                render_fig3_sjtu(extractor, args.sjtu_pkl)
+            else:
+                render[number](extractor)
+        except BenchmarkInputError as exc:
+            unavailable(number, str(exc))
+            continue
+        rendered.append(number)
+    if not rendered:
+        parser.error("No compatible benchmark products in the selected directory.")
+    print(f"\nFigures {rendered} rendered in {time.time() - t_all:.1f}s -> {OUT_DIR}", flush=True)
 
 
 if __name__ == "__main__":

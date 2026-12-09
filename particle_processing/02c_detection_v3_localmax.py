@@ -30,8 +30,14 @@ v3 检测器：白顶帽 + 局部极大值 + 分水岭拆分 + 亚像素质心�
 用法：../.venv_fs/Scripts/python.exe 02c_detection_v3_localmax.py [left|right|both] [帧数上限]
 """
 import os
-import pickle
 import sys
+
+try:
+    from particle_processing.detection_output import save_detections
+except ModuleNotFoundError as exc:
+    if exc.name != "particle_processing":
+        raise
+    from detection_output import save_detections  # direct script entry point
 
 import cv2
 import numpy as np
@@ -213,14 +219,7 @@ def run_side(side, max_frames=None, out_tag="v3"):
 
     counts = np.array([len(d) for d in dets])
     print(f"{side}: mean={counts.mean():.0f} min={counts.min()} max={counts.max()}")
-    out = os.path.join(ROOT, f"data/detections/detections_{side}_{out_tag}.pkl")
-    os.makedirs(os.path.dirname(out), exist_ok=True)
-    with open(out, "wb") as fp:
-        pickle.dump(dets, fp)
-    meta_out = os.path.join(ROOT, f"data/detections/detections_{side}_{out_tag}_meta.pkl")
-    with open(meta_out, "wb") as fp:
-        pickle.dump(metas, fp)
-    print(f"saved {out}")
+    save_detections(ROOT, side, out_tag, max_frames, dets, metas)
 
 
 if __name__ == "__main__":

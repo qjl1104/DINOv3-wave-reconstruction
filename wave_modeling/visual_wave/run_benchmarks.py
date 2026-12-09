@@ -1,4 +1,4 @@
-"""Unified three-dataset benchmark & decoder/fusion ablation runner (Audit-Hardened v2).
+"""Three-dataset marker-conditioned reconstruction and decoder/fusion benchmarks.
 
 Evaluates the standalone ``wave_modeling/visual_wave`` module across:
   1. SUSTech 11/23 long-horizon sparse extrapolation (16-20s & 14.1-20s -> 26-36.2s)
@@ -11,8 +11,12 @@ Key rigor guarantees:
   - Enforces +-dt_frames temporal guard band on SJTU (train fr<=795, test fr>=804).
   - Uses exact closed-form Ridge Leave-One-Out (LOO) residuals for ResidualAnchorFusion.
   - Reports SJTU foam-distance stratified audit (d>=0 / d>0 / d>=16 / d>=32 native px)
-    to isolate pure dark-water shading gain from mask-footprint motion.
-  - Supports incremental CSV/JSON merging when running a subset via ``--datasets``.
+    to describe sensitivity to mask proximity.
+  - Writes current results under ``outputs/train_pool_score/``.
+  - ``--datasets forliu-sparse`` runs only the sparse study. In its tables, Common
+    uses frozen shared anchor support; FullCohort covers every held-out marker.
+  - ``--datasets sjtu-wt`` recomputes the principal SJTU wrong-time controls. A
+    supplied MLP checkpoint requires its paired prediction cache for verification.
 """
 from __future__ import annotations
 
@@ -34,12 +38,16 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from wave_modeling.visual_wave.datasets import (
+    BENCHMARK_OUTPUTS,
+    DEFAULT_SJTU_PKL,
     ForLiuAdapter,
     SJTURegularAdapter,
     SUSTech1123Adapter,
+    benchmark_output_dir,
     extract_uv_matrix,
     make_query_sets,
 )
+from wave_modeling.run_real_pinn import file_sha256
 from wave_modeling.visual_wave.decoders import (
     GaussianBlendFusion,
     PCAMLPDecoder,
@@ -62,7 +70,7 @@ from wave_modeling.visual_wave.preprocess import (
     mask_and_downscale,
 )
 
-OUT_DIR = PKG_DIR / "outputs"
+OUT_DIR = BENCHMARK_OUTPUTS
 
 
 def _fmt(v: float, d: int = 2) -> str:
@@ -105,7 +113,7 @@ def run_sustech_benchmark(
         ("tr16", ds.df_tr16, None),
         ("tr14", ds.df_tr14, None),
         ("te", ds.df_test, None),
-        ("wt", ds.df_test, ds.test_wt_perm),
+        ("wt", ds.df_primary, ds.test_wt_perm),
     ]
     train16_indices = np.array([ds.f2i[fr] for fr in sorted(ds.df_tr16["frame"].unique())], dtype=int)
     train14_indices = np.array([ds.f2i[fr] for fr in sorted(ds.df_tr14["frame"].unique())], dtype=int)
@@ -227,7 +235,7 @@ def run_sustech_benchmark(
             ("2_DINO_FixedBG L12 (3f_diff)", "dino", fix_mode, ("L12",), "3f_diff"),
             ("2_DINO_FixedBG L6+12 (3f_diff)", "dino", fix_mode, ("L6", "L12"), "3f_diff"),
             ("2_DINO_SlidingBG L6+12 (3f_diff)", "dino", "delta_sliding", ("L6", "L12"), "3f_diff"),
-            ("3_STATIC_UNION L6 (1f, 0-leak)", "dino", "delta_static_union", ("L6",), "1f"),
+            ("3_STATIC_UNION L6 (1f, offline union)", "dino", "delta_static_union", ("L6",), "1f"),
             ("3_STATIC_UNION L6+12 (3f_diff)", "dino", "delta_static_union", ("L6", "L12"), "3f_diff"),
         ]
 
@@ -246,7 +254,7 @@ def run_sustech_benchmark(
             r26 = compute_metrics(pred[m26_30], y_te[m26_30])["RMSE"]
             r30 = compute_metrics(pred[m30], y_te[m30])["RMSE"]
             ma = compute_metrics(pred[m_all], y_te[m_all])
-            mwt = compute_metrics(pred_wt[m_all], y_te[m_all])
+            mwt = compute_metrics(pred_wt, y_te[m_all])
             print(
                 f"  {label:38s} | {r24:6.2f} {r26:6.2f} {r30:6.2f} | "
                 f"{ma['RMSE']:10.2f} {ma['R2']:7.4f} {ma['r']:6.3f} {ma['AmpR']:5.2f} | {mwt['R2']:7.3f}",
@@ -282,10 +290,10 @@ def run_sustech_benchmark(
             for dec in build_decoder_suite(device=extractor.device):
                 dec.fit(Xtr, y_tr, f_tr, uv_tr=uv_tr)
                 pred = dec.predict(Xte, uv_te=uv_te)
-                pred_wt = dec.predict(Xwt, uv_te=uv_te)
+                pred_wt = dec.predict(Xwt, uv_te=uv_te[m_all])
                 ma = compute_metrics(pred[m_all], y_te[m_all])
                 m30_v = compute_metrics(pred[m30], y_te[m30])["RMSE"]
-                mwt = compute_metrics(pred_wt[m_all], y_te[m_all])
+                mwt = compute_metrics(pred_wt, y_te[m_all])
                 val_rmse = float(dec.info.get("val_rmse", np.nan))
                 print(
                     f"  {dec.name:22s} | {_fmt(val_rmse):>7s} | {ma['RMSE']:10.2f} {ma['R2']:7.4f} "
@@ -301,6 +309,8 @@ def run_sustech_benchmark(
 
     np.savez_compressed(OUT_DIR / "cache_sustech_preds.npz", **cache_preds)
     meta["sustech"] = {
+        "track_source": "size10/reliable_points.csv",
+        "raw_directories": {"L": str(ds.raw_l), "R": str(ds.raw_r)},
         "n_tr16": int(len(ds.df_tr16)),
         "n_tr14": int(len(ds.df_tr14)),
         "n_test_26_36": int(m_all.sum()),
@@ -470,12 +480,33 @@ def run_forliu_benchmark(
 
     # ---------- Scenario B: B1 Same-Window Sparse 3D Anchor Completion (3 Seeds + Exact LOO Residual) ----------
     print("\n  --- Scenario B: For Liu B1 Same-Window Sparse 3D Anchor Completion (3 Seeds, Exact LOO Kriging) ---", flush=True)
-    all_tids = np.sort(ds.df_b1["track_id"].unique())
-    X_b1_pix = assemble_features(sampled_dino, sampled_pix, ds.sides, "pixel", "delta_fixed", (), "3f_diff", "b1")
-    X_b1_msk = assemble_features(sampled_dino, sampled_pix, ds.sides, "dino", "mask_only", ("L6", "L12"), "3f_diff", "b1")
-    X_b1_d1f = assemble_features(sampled_dino, sampled_pix, ds.sides, "dino", "delta_fixed", ("L6", "L12"), "1f", "b1")
-    X_b1_d2c = assemble_features(sampled_dino, sampled_pix, ds.sides, "dino", "delta_fixed", ("L6", "L12"), "2f_causal", "b1")
-    X_b1_d3f = assemble_features(sampled_dino, sampled_pix, ds.sides, "dino", "delta_fixed", ("L6", "L12"), "3f_diff", "b1")
+    del sampled_dino, sampled_pix, Xtr, Xte, Xwt
+    gc.collect()
+    run_forliu_sparse(ds, extractor, sparse_rows)
+    meta["forliu"] = {
+        "n_b1": len(ds.df_b1), "n_b2": len(ds.df_b2), "n_b3": len(ds.df_b3),
+        "sparse_seeds": [42, 43, 44], "sides": side_stats, "elapsed_s": round(time.time() - t0, 1),
+        "sparse_plane": "Each seed/fraction fits only retained anchors at scheduled B1 times.",
+        "sparse_scoring": "Fixed visible test keys and full training-pool scoring normal per seed. "
+                          "Common metrics use the same anchor-supported frames at every density. "
+                          "FullCohort metrics require predictions at every held-out marker.",
+    }
+
+
+def run_forliu_sparse(ds, extractor, sparse_rows):
+    # Raw images, marker masks and background are independent of the training geometry.
+    frames = sorted({fr + offset for fr in ds.b1_frs for offset in (-ds.dt_frames, 0, ds.dt_frames)})
+    f2i = {fr: i for i, fr in enumerate(frames)}
+    bg_indices = [f2i[fr] for fr in ds.b1_frs]
+    nh, nw = compute_aligned_size(ds.h0, ds.w0, FORLIU_MASK.scale)
+    sx, sy = nw / ds.w0, nh / ds.h0
+    images = {}
+    for side in ds.sides:
+        downscaled = [mask_and_downscale(ds.read_raw(side, fr), FORLIU_MASK) for fr in frames]
+        gray, masks = (np.stack(x) for x in zip(*downscaled))
+        bg = CausalBackgroundModel().fit(gray[bg_indices], masks[bg_indices])
+        images[side] = (bg.build_delta_fixed(gray, masks), bg.build_mask_only(masks))
+        del gray, masks, downscaled
 
     gblend = GaussianBlendFusion(sigma_mm=250.0)
     res_fuse_260 = ResidualAnchorFusion(length_scale_mm=260.0, noise_reg=0.05)
@@ -484,34 +515,38 @@ def run_forliu_benchmark(
     seeds = (42, 43, 44)
     seed_records: list[dict] = []
     for seed in seeds:
-        perm_tids = np.random.default_rng(seed).permutation(all_tids)
-        te_tids = set(perm_tids[:int(0.25 * len(all_tids))])
-        pool_tids = perm_tids[int(0.25 * len(all_tids)):]
-        te_mask = ds.df_b1["track_id"].isin(te_tids).to_numpy()
-        df_te_b1 = ds.df_b1[te_mask].reset_index(drop=True)
-        y_te_b1 = df_te_b1["eta_dyn"].to_numpy(dtype=np.float64)
-
-        for frac in (0.05, 0.10, 0.25, 1.00):
-            n_keep = max(15, int(round(len(pool_tids) * frac)))
-            keep_tids = set(pool_tids[:n_keep])
-            tr_m = ds.df_b1["track_id"].isin(keep_tids).to_numpy()
-            df_tr_s = ds.df_b1[tr_m].reset_index(drop=True)
+        settings = ds.sparse_splits(seed)
+        shared_frames = set.intersection(*(set(s.train.frame.unique()) for s in settings))
+        # One frozen transformer pass per frame and image mode serves all four planes.
+        # Query keys retain setting identity because every plane has different projections.
+        query_rows = []
+        for i, setting in enumerate(settings):
+            query_rows.extend([(f"{i}_train", setting.train, None), (f"{i}_test", setting.test, None)])
+        dino, pix = {}, {}
+        for side, (delta, mask_only) in images.items():
+            args = (query_rows, side, f2i, sx, sy, nw, nh, ds.dt_frames)
+            q = make_query_sets(*args, normalized=True)
+            pix[side] = sample_pixel_stats_streaming(delta, make_query_sets(*args, normalized=False))
+            for mode, stack in (("delta_fixed", delta), ("mask_only", mask_only)):
+                dino[mode, side] = extractor.extract_and_sample_streaming(stack, q)
+        for i, setting in enumerate(settings):
+            frac = setting.fraction
+            df_tr_s, df_te_b1 = setting.train, setting.test
+            n_keep = df_tr_s.track_id.nunique()
+            y_te_b1 = df_te_b1["score_truth"].to_numpy()
             y_tr_s = df_tr_s["eta_dyn"].to_numpy(dtype=np.float64)
             f_tr_s = df_tr_s["frame"].to_numpy(dtype=int)
-
-            dec_pix = RidgeDecoder(device=extractor.device).fit(X_b1_pix[tr_m], y_tr_s, f_tr_s)
-            dec_msk = RidgeDecoder(device=extractor.device).fit(X_b1_msk[tr_m], y_tr_s, f_tr_s)
-            dec_d1f = RidgeDecoder(device=extractor.device).fit(X_b1_d1f[tr_m], y_tr_s, f_tr_s)
-            dec_d2c = RidgeDecoder(device=extractor.device).fit(X_b1_d2c[tr_m], y_tr_s, f_tr_s)
-            dec_d3f = RidgeDecoder(device=extractor.device).fit(X_b1_d3f[tr_m], y_tr_s, f_tr_s)
-
-            p_pix = dec_pix.predict(X_b1_pix[te_mask])
-            p_msk = dec_msk.predict(X_b1_msk[te_mask])
-            p_d1f = dec_d1f.predict(X_b1_d1f[te_mask])
-            p_d2c = dec_d2c.predict(X_b1_d2c[te_mask])
-            p_d3f = dec_d3f.predict(X_b1_d3f[te_mask])
-            # Exact closed-form Leave-One-Out predictions on anchors (eliminates in-sample collapse!)
-            p_d3f_loo = dec_d3f.predict_loo_train(X_b1_d3f[tr_m], y_tr_s)
+            def fit_predict(kind, mode, temporal, loo=False):
+                args = (dino, pix, ds.sides, kind, mode, ("L6", "L12"), temporal)
+                x = assemble_features(*args, f"{i}_train")
+                decoder = RidgeDecoder(device=extractor.device).fit(x, y_tr_s, f_tr_s)
+                pred = decoder.predict(assemble_features(*args, f"{i}_test"))
+                return (pred, decoder.predict_loo_train(x, y_tr_s)) if loo else pred
+            p_pix = fit_predict("pixel", "delta_fixed", "3f_diff")
+            p_msk = fit_predict("dino", "mask_only", "3f_diff")
+            p_d1f = fit_predict("dino", "delta_fixed", "1f")
+            p_d2c = fit_predict("dino", "delta_fixed", "2f_causal")
+            p_d3f, p_d3f_loo = fit_predict("dino", "delta_fixed", "3f_diff", loo=True)
 
             pred_del_fb = np.zeros(len(df_te_b1), dtype=np.float64)
             pred_gblend = np.zeros(len(df_te_b1), dtype=np.float64)
@@ -534,8 +569,10 @@ def run_forliu_benchmark(
                 pred_res260[idx_te] = res_fuse_260.fuse_frame(xy_tr, z_tr, zv_tr_loo, xy_te, p_d3f[idx_te])
                 pred_res350[idx_te] = res_fuse_350.fuse_frame(xy_tr, z_tr, zv_tr_loo, xy_te, p_d3f[idx_te])
 
-            out_hull = ~in_hull
-            avg_a = len(df_tr_s) / max(1, df_tr_s["frame"].nunique())
+            supported = df_te_b1.frame.isin(shared_frames).to_numpy()
+            in_hull &= supported
+            out_hull = supported & ~in_hull
+            avg_a = len(df_tr_s) / len(ds.b1_frs)
             for ml, pp in [
                 ("Delaunay (+NN out-hull)", pred_del_fb),
                 ("Pixel_Delta (3f_diff)", p_pix),
@@ -547,23 +584,37 @@ def run_forliu_benchmark(
                 ("3b_ResidualKrig260_LOO (Anchor+DINO)", pred_res260),
                 ("3c_ResidualKrig350_LOO (Anchor+DINO)", pred_res350),
             ]:
-                ma = compute_metrics(pp, y_te_b1)
+                pp = setting.score_predictions(pp)
+                ma = compute_metrics(pp[supported], y_te_b1[supported])
+                ok = np.isfinite(pp)
+                full = compute_metrics(pp, y_te_b1) if ok.all() else {"RMSE": np.nan, "R2": np.nan}
                 mi = compute_metrics(pp[in_hull], y_te_b1[in_hull]) if in_hull.sum() > 10 else {"RMSE": np.nan, "R2": np.nan}
                 mo = compute_metrics(pp[out_hull], y_te_b1[out_hull]) if out_hull.sum() > 10 else {"RMSE": np.nan, "R2": np.nan}
                 seed_records.append({
                     "seed": seed,
-                    "sparsity_pct": int(round(frac * 100)),
+                    "score_plane": "full_training_pool",
+                    "score_nx": setting.score_normal[0], "score_ny": setting.score_normal[1],
+                    "score_nz": setting.score_normal[2],
+                    "sparsity_pct": frac * 100,
+                    "pool_tracks": setting.pool_size, "selected_tracks": setting.selected_tracks,
+                    "realized_pct": 100 * setting.selected_tracks / setting.pool_size,
                     "n_train_tracks": int(n_keep),
+                    "n_test": len(y_te_b1), "n_common": int(supported.sum()), "n_predicted": int(ok.sum()),
+                    "n_in_hull_common": int(in_hull.sum()), "n_out_hull_common": int(out_hull.sum()),
+                    "FullCohort_RMSE": full["RMSE"], "FullCohort_R2": full["R2"],
                     "avg_anchors_per_frame": float(avg_a),
-                    "in_hull_pct": float(in_hull.mean() * 100.0),
+                    "in_hull_pct": float(in_hull[supported].mean() * 100.0),
                     "method": ml,
-                    "ALL_RMSE": ma["RMSE"], "ALL_R2": ma["R2"], "ALL_AmpR": ma["AmpR"],
+                    "Common_RMSE": ma["RMSE"], "Common_R2": ma["R2"], "Common_AmpR": ma["AmpR"],
                     "InHull_RMSE": mi["RMSE"], "InHull_R2": mi["R2"],
                     "OutHull_RMSE": mo["RMSE"], "OutHull_R2": mo["R2"],
                 })
+            print(f"  [seed {seed}, {frac:.0%}] {n_keep} tracks; {supported.sum()}/{len(supported)} common points", flush=True)
+        del dino, pix
 
     # Aggregate 3-seed mean +- std
     df_seed = pd.DataFrame(seed_records)
+    df_seed.to_csv(OUT_DIR / "forliu_sparse_by_seed.csv", index=False)
     method_order = [
         "Delaunay (+NN out-hull)",
         "Pixel_Delta (3f_diff)",
@@ -584,20 +635,28 @@ def run_forliu_benchmark(
             f"InHull={inh_m:.1f}%, OutHull={100.0 - inh_m:.1f}%)",
             flush=True,
         )
-        print(f"  {'Method':38s} | {'ALL RMSE (std)':>15s} {'R2':>7s} | {'InHull RMSE':>11s} | {'OutHull RMSE (std)':>18s}", flush=True)
+        print(f"  {'Method':38s} | {'Common RMSE (std)':>15s} {'R2':>7s} | {'InHull RMSE':>11s} | {'OutHull RMSE (std)':>18s}", flush=True)
         for ml in method_order:
             g = sub_sp[sub_sp["method"] == ml]
             row = {
                 "sparsity_pct": sp,
+                "score_plane": "full_training_pool",
                 "n_seeds": len(seeds),
-                "n_train_tracks": int(g["n_train_tracks"].iloc[0]),
+                "pool_tracks": int(g["pool_tracks"].iloc[0]),
+                "selected_tracks": int(g["selected_tracks"].iloc[0]),
+                "realized_pct": float(g["realized_pct"].mean()),
+                "n_train_tracks": float(g["n_train_tracks"].mean()),
                 "avg_anchors_per_frame": round(float(g["avg_anchors_per_frame"].mean()), 2),
                 "in_hull_pct": round(float(g["in_hull_pct"].mean()), 2),
                 "method": ml,
-                "ALL_RMSE": float(g["ALL_RMSE"].mean()),
-                "ALL_RMSE_std": float(g["ALL_RMSE"].std(ddof=0)),
-                "ALL_R2": float(g["ALL_R2"].mean()),
-                "ALL_AmpR": float(g["ALL_AmpR"].mean()),
+                "n_test_total": int(g["n_test"].sum()), "n_common_total": int(g["n_common"].sum()),
+                "n_predicted_total": int(g["n_predicted"].sum()),
+                "Common_RMSE": float(g["Common_RMSE"].mean()),
+                "Common_RMSE_std": float(g["Common_RMSE"].std(ddof=0)),
+                "Common_R2": float(g["Common_R2"].mean()),
+                "Common_AmpR": float(g["Common_AmpR"].mean()),
+                "FullCohort_RMSE": float(g["FullCohort_RMSE"].mean(skipna=False)),
+                "FullCohort_R2": float(g["FullCohort_R2"].mean(skipna=False)),
                 "InHull_RMSE": float(g["InHull_RMSE"].mean()),
                 "InHull_RMSE_std": float(g["InHull_RMSE"].std(ddof=0)),
                 "InHull_R2": float(g["InHull_R2"].mean()),
@@ -607,21 +666,11 @@ def run_forliu_benchmark(
             }
             sparse_rows.append(row)
             print(
-                f"  {ml:38s} | {row['ALL_RMSE']:7.2f} +- {row['ALL_RMSE_std']:4.2f} {row['ALL_R2']:7.4f} | "
+                f"  {ml:38s} | {row['Common_RMSE']:7.2f} +- {row['Common_RMSE_std']:4.2f} {row['Common_R2']:7.4f} | "
                 f"{_fmt(row['InHull_RMSE']):>11s} | {row['OutHull_RMSE']:7.2f} +- {row['OutHull_RMSE_std']:4.2f}",
                 flush=True,
             )
 
-    meta["forliu"] = {
-        "n_b1": int(len(ds.df_b1)),
-        "n_b2": int(len(ds.df_b2)),
-        "n_b3": int(len(ds.df_b3)),
-        "sparse_seeds": list(seeds),
-        "sides": side_stats,
-        "elapsed_s": round(time.time() - t0, 1),
-    }
-    del sampled_dino, sampled_pix
-    gc.collect()
 
 
 # =====================================================================
@@ -630,11 +679,8 @@ def run_forliu_benchmark(
 
 def _run_sjtu_pinn_temporal_readonly(ds: SJTURegularAdapter, epochs: int = 2500) -> tuple[np.ndarray, dict]:
     """Run read-only PINNWaveV2 on exact same 80%->20% split matching run_real_pinn_honest.py."""
-    wm_dir = str(PROJECT_ROOT / "wave_modeling")
-    if wm_dir not in sys.path:
-        sys.path.insert(0, wm_dir)
-    import run_real_pinn as rrp
-    from pinn_v2 import PINNWaveV2, train_pinn
+    from wave_modeling import run_real_pinn as rrp
+    from wave_modeling.pinn_v2 import PINNWaveV2, train_pinn
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     md = rrp.measure_direction(ds.pinn_tr_series)
@@ -710,19 +756,73 @@ def _compute_dist_to_mask_native(
     return dist_native
 
 
+def run_sjtu_wrong_time_control(extractor, checkpoint=None, reference_cache=None, height_sign=1,
+                                pkl_path=DEFAULT_SJTU_PKL):
+    """Recompute the principal right-view controls without rerunning the full decoder sweep."""
+    ds = SJTURegularAdapter(pkl_path=pkl_path, train_frac=0.8, train_frame_step=5, test_frame_step=2)
+    if checkpoint is not None:
+        with np.load(reference_cache) as cache:
+            checkpoint_hash = ds.verify_prediction_cache(cache, reference_cache, checkpoint, height_sign)
+            reference_prediction = height_sign * cache["ablate_D2b_PCAResMLP_Huber"]
+    nh, nw = compute_aligned_size(ds.h0, ds.w0, SJTU_RIGHT_MASK.scale)
+    train_frames = np.asarray(ds.tr_frames_sel)
+    frames = [mask_and_downscale(ds.read_raw("R", fr), SJTU_RIGHT_MASK) for fr in ds.all_frames]
+    gray, mask = (np.stack(x) for x in zip(*frames))
+    del frames
+    idx = [ds.f2i[fr] for fr in train_frames]
+    bg = CausalBackgroundModel().fit(gray[idx], mask[idx])
+    delta = bg.build_delta_fixed(gray, mask)
+    del gray, mask
+    splits = [("tr", ds.df_train, None), ("te", ds.df_test, None), ("wt", ds.df_test, ds.wt_perm)]
+    q = make_query_sets(splits, "R", ds.f2i, nw / ds.w0, nh / ds.h0, nw, nh, ds.dt_frames, normalized=True)
+    sampled = {("delta_fixed", "R"): extractor.extract_and_sample_streaming(delta, q)}
+    del delta
+    rows = []
+    def features(mode, split):
+        return assemble_features(sampled, {}, ds.sides, "dino", "delta_fixed", ("L6", "L12"), mode, split)
+    def record(name, predict, mode):
+        pred = predict(features(mode, "te"))
+        wrong = predict(features(mode, "wt"))
+        y = ds.df_test.eta_mm.to_numpy()
+        actual, control = compute_metrics(pred, y), compute_metrics(wrong, y)
+        rows.append({
+            **ds.provenance, "method": name, "min_shift": min(abs(i - j) for i, j in ds.wt_perm.items()),
+            "RMSE": actual["RMSE"], "R2": actual["R2"], "WT_RMSE": control["RMSE"], "WT_R2": control["R2"],
+        })
+        return pred
+    for mode in ("2f_causal", "3f_diff"):
+        decoder = RidgeDecoder(device=extractor.device).fit(
+            features(mode, "tr"), ds.df_train.eta_mm.to_numpy(), ds.df_train.frame.to_numpy())
+        record(f"D0_Ridge L6+12 {mode}", decoder.predict, mode)
+    if checkpoint is not None:
+        # The caller identifies the checkpoint's height convention; the paired cache
+        # verifies row identity, targets and correct-time predictions before accepting it.
+        model = PCAMLPDecoder.load_checkpoint(checkpoint, device=extractor.device)
+        pred = record("D2b_PCAResMLP_Huber frozen L6+12 3f_diff",
+                      lambda x: height_sign * model.predict(x), "3f_diff")
+        np.testing.assert_allclose(pred, reference_prediction, atol=0.1, rtol=1e-4)
+        rows[-1].update(checkpoint=Path(checkpoint).name, checkpoint_sha256=checkpoint_hash,
+                        checkpoint_height_sign=height_sign)
+    table = pd.DataFrame(rows)
+    table.to_csv(OUT_DIR / "sjtu_wrong_time_control.csv", index=False)
+    print(table.to_string(index=False), flush=True)
+    return ds.provenance
+
+
 def run_sjtu_benchmark(
     extractor: StreamingDinoExtractor,
     summary_rows: list[dict],
     ablation_rows: list[dict],
     meta: dict,
     pinn_epochs: int = 2500,
+    pkl_path: Path = DEFAULT_SJTU_PKL,
 ) -> None:
     t0 = time.time()
     print("\n" + "=" * 78, flush=True)
     print("[3/3] SJTU Regular Wave Right View: Guard-Banded 80%->20% Visual Recon vs PINN Blind Extrap", flush=True)
     print("=" * 78, flush=True)
 
-    ds = SJTURegularAdapter(train_frac=0.8, train_frame_step=5, test_frame_step=2)
+    ds = SJTURegularAdapter(pkl_path=pkl_path, train_frac=0.8, train_frame_step=5, test_frame_step=2)
     nh, nw = compute_aligned_size(ds.h0, ds.w0, SJTU_RIGHT_MASK.scale)
     sx, sy = nw / ds.w0, nh / ds.h0
     print(
@@ -787,6 +887,7 @@ def run_sjtu_benchmark(
     q_pix = make_query_sets(splits, "R", ds.f2i, sx, sy, nw, nh, ds.dt_frames, normalized=False)
 
     cache_sjtu = {
+        **ds.provenance,
         "frame": ds.df_test["frame"].to_numpy(),
         "t_s": ds.df_test["t_s"].to_numpy(),
         "u_mm": ds.df_test["u_mm"].to_numpy(),
@@ -918,6 +1019,7 @@ def run_sjtu_benchmark(
         cache_sjtu[f"ablate_{dec.name}"] = pred.astype(np.float32)
         if dec.name == "D2b_PCAResMLP_Huber":
             dec.save_checkpoint(OUT_DIR / "cache_sjtu_mlp.pt")
+            cache_sjtu["checkpoint_sha256"] = file_sha256(OUT_DIR / "cache_sjtu_mlp.pt")
             dist_audit_preds["3_DINO_ResMLP_Huber (3f_diff)"] = pred
 
     # 3-seed stability check on D2b_PCAResMLP_Huber
@@ -934,7 +1036,7 @@ def run_sjtu_benchmark(
     )
 
     # Foam-distance stratified pure-dark-water audit
-    print("\n  --- SJTU Pure-Dark-Water Stratified Audit (Distance to Nearest Foam Mask, Native px) ---", flush=True)
+    print("\n  --- SJTU Mask-Distance Stratified Audit (Distance to Nearest Foam Mask, Native px) ---", flush=True)
     # NOTE(2026-12-09 审计)：距离为原生像素；SJTU scale=0.3125 下 1 ViT patch = 16/0.3125 ≈ 51 原生 px，
     # 16/32/48px 仅约 0.3/0.6/0.9 patch，且 DINO 3×3 pool 感受野约 ±77px，本分层隔离不了感受野。
     # 查询点为测试标识物 η=0 脚点投影，存在几何泄漏，见 audit_geometric_leak.py。
@@ -965,10 +1067,16 @@ def run_sjtu_benchmark(
             f"{_fmt(vals[2]):>8s} | {_fmt(vals[3]):>8s} | {_fmt(vals[4]):>8s}",
             flush=True,
         )
+    for row in summary_rows + ablation_rows:
+        if row["dataset"] == "SJTU_Temporal80_20":
+            row.update(ds.provenance)
+    for row in dist_rows:
+        row.update({key: val for key, val in ds.provenance.items() if key != "N"})
     pd.DataFrame(dist_rows).to_csv(OUT_DIR / "sjtu_distance_audit.csv", index=False)
 
     np.savez_compressed(OUT_DIR / "cache_sjtu_extrap.npz", **cache_sjtu)
     meta["sjtu"] = {
+        **ds.provenance,
         "f_split": int(ds.f_split),
         "train_fr_range": [int(min(ds.tr_frames_sel)), int(max(ds.tr_frames_sel))],
         "test_fr_range": [int(min(ds.te_frames_sel)), int(max(ds.te_frames_sel))],
@@ -985,16 +1093,28 @@ def run_sjtu_benchmark(
 
 
 def main() -> None:
+    global OUT_DIR
     parser = argparse.ArgumentParser(description="Run audit-hardened 3-dataset visual wave benchmarks.")
     parser.add_argument(
         "--datasets",
         nargs="+",
         default=["sustech", "forliu", "sjtu"],
-        choices=["sustech", "forliu", "sjtu"],
+        choices=["sustech", "forliu", "forliu-sparse", "sjtu", "sjtu-wt"],
     )
     parser.add_argument("--pinn-epochs", type=int, default=2500)
+    parser.add_argument("--sjtu-pkl", type=Path, default=DEFAULT_SJTU_PKL,
+                        help="SJTU 3D trajectories (default: the production PINN trajectory input).")
+    parser.add_argument("--out-dir", type=Path, help="Override the trajectory-specific output directory.")
+    parser.add_argument("--sjtu-mlp-checkpoint", type=Path)
+    parser.add_argument("--sjtu-reference-cache", type=Path)
+    parser.add_argument("--sjtu-checkpoint-height-sign", type=int, choices=(-1, 1), default=1)
     args = parser.parse_args()
+    if bool(args.sjtu_mlp_checkpoint) != bool(args.sjtu_reference_cache):
+        parser.error("Supply both the SJTU checkpoint and its paired prediction cache.")
 
+    if {"sjtu", "sjtu-wt"}.intersection(args.datasets) and not args.sjtu_pkl.is_file():
+        parser.error(f"SJTU trajectories missing at {args.sjtu_pkl}. Supply the 3D trajectory file with --sjtu-pkl.")
+    OUT_DIR = benchmark_output_dir(args.sjtu_pkl, args.out_dir)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     t_all = time.time()
     extractor = StreamingDinoExtractor()
@@ -1016,9 +1136,16 @@ def main() -> None:
     if "forliu" in args.datasets:
         replace_ds |= {"ForLiu_CrossBlock"}
         run_forliu_benchmark(extractor, summary_rows, ablation_rows, sparse_rows, meta)
+    elif "forliu-sparse" in args.datasets:
+        run_forliu_sparse(ForLiuAdapter(sparse_only=True), extractor, sparse_rows)
     if "sjtu" in args.datasets:
         replace_ds |= {"SJTU_Temporal80_20"}
-        run_sjtu_benchmark(extractor, summary_rows, ablation_rows, meta, pinn_epochs=args.pinn_epochs)
+        run_sjtu_benchmark(extractor, summary_rows, ablation_rows, meta, pinn_epochs=args.pinn_epochs,
+                           pkl_path=args.sjtu_pkl)
+    if "sjtu-wt" in args.datasets:
+        meta["sjtu_wt"] = run_sjtu_wrong_time_control(extractor, args.sjtu_mlp_checkpoint,
+                                                     args.sjtu_reference_cache, args.sjtu_checkpoint_height_sign,
+                                                     pkl_path=args.sjtu_pkl)
 
     if summary_rows:
         _save_merged_csv(OUT_DIR / "benchmark_summary.csv", summary_rows, replace_ds, key_col="dataset")
@@ -1026,6 +1153,8 @@ def main() -> None:
         _save_merged_csv(OUT_DIR / "decoder_ablation.csv", ablation_rows, replace_ds, key_col="dataset")
     if sparse_rows:
         pd.DataFrame(sparse_rows).to_csv(OUT_DIR / "forliu_sparse_summary.csv", index=False)
+        meta["forliu_sparse"] = {"scoring_normal": "full_training_pool", "seeds": [42, 43, 44],
+                                 "fractions": [0.05, 0.10, 0.25, 1.0]}
 
     meta["last_run_elapsed_s"] = round(time.time() - t_all, 1)
     meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")

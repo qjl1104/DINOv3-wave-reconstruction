@@ -20,16 +20,23 @@
       → wave_modeling/real_run/final_result.png + final_field.npz
 
 各阶段按 mtime 判断：输入比产物新才重跑，否则跳过。
-首次切换时自动把旧生产产物（pinn_real.pt 等）备份到 real_run/_baseline_v1/。
+首次运行新版驱动时，已有的生产检测、2D/3D 轨迹、权重和波场一并备份到
+real_run/_before_pipeline_update/，保留它们相对于项目根目录的路径。
 
 用法：.venv_fs/Scripts/python.exe run_full_pipeline.py [--force]
 """
 
+import argparse
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+from pathlib import Path
+
+from particle_processing.archive_pairs import pair_is_current, writer_lock
+from wave_modeling.production_paths import OUT as REAL_RUN, PKL as TRAJ_3D
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 PY = sys.executable
@@ -38,15 +45,15 @@ ENV = dict(os.environ, PYTHONIOENCODING="utf-8")
 DET_V3 = {s: os.path.join(ROOT, f"data/detections/detections_{s}_v3.pkl") for s in ("left", "right")}
 TRAJ2D = {s: os.path.join(ROOT, f"data/trajectories/trajectories_2d_{s}_v3nf.pkl") for s in ("left", "right")}
 TRAJ2D_JC = {s: os.path.join(ROOT, f"data/trajectories/trajectories_2d_{s}_v3nf_jumpcut.pkl") for s in ("left", "right")}
-TRAJ_3D = os.path.join(ROOT, "data/trajectories/trajectories_3d_v3nf_hung_dino.pkl")
+TRAJ_IDS = os.path.splitext(TRAJ_3D)[0] + "_ids.pkl"
+DET_META = [os.path.splitext(path)[0] + "_meta.pkl" for path in DET_V3.values()]
 CALIB = os.path.join(ROOT, "camera_calibration/params/stereo_calib_params_from_matlab_full.npz")
-REAL_RUN = os.path.join(ROOT, "wave_modeling/real_run")
 PINN_PT = os.path.join(REAL_RUN, "pinn_real.pt")
 FINAL_PNG = os.path.join(REAL_RUN, "final_result.png")
 FINAL_NPZ = os.path.join(REAL_RUN, "final_field.npz")
-BASELINE_BAK = os.path.join(REAL_RUN, "_baseline_v1")
+BASELINE_BAK = os.path.join(REAL_RUN, "_before_pipeline_update")
 
-FORCE = "--force" in sys.argv
+FORCE = False
 
 
 def newest_mtime(paths):
@@ -63,6 +70,34 @@ def stale(outputs, inputs):
     return min(os.path.getmtime(o) for o in outputs) < newest_mtime(inputs)
 
 
+def checkpoint_matches(checkpoint, trajectories):
+    import pickle
+    import torch
+    from wave_modeling.run_real_pinn import checkpoint_basis
+
+    try:
+        ck = torch.load(checkpoint, map_location="cpu", weights_only=False)
+        checkpoint_basis(ck, trajectories)
+    except (OSError, ValueError, KeyError, RuntimeError, EOFError, pickle.UnpicklingError) as exc:
+        print(f"[阶段 5/6] 重新训练 PINN：{exc}")
+        return False
+    return True
+
+
+def field_matches(field_path, checkpoint, trajectories):
+    from zipfile import BadZipFile
+
+    import numpy as np
+    from wave_modeling.run_real_pinn import file_sha256
+
+    try:
+        with np.load(field_path, allow_pickle=False) as saved:
+            return (str(saved["checkpoint_sha256"]) == file_sha256(checkpoint)
+                    and str(saved["trajectory_sha256"]) == file_sha256(trajectories))
+    except (OSError, KeyError, ValueError, EOFError, BadZipFile):
+        return False
+
+
 def run(stage, cmd, cwd=None):
     print(f"\n{'=' * 70}\n[阶段 {stage}] {' '.join(cmd)}\n{'=' * 70}", flush=True)
     t0 = time.time()
@@ -73,39 +108,63 @@ def run(stage, cmd, cwd=None):
 
 
 def backup_baseline():
-    """首次切换：备份旧生产产物（v1 基线，只备一次）。"""
-    olds = ["pinn_real.pt", "final_result.png", "final_field.npz", "field_comparison.png"]
-    if os.path.exists(PINN_PT) and not os.path.exists(BASELINE_BAK):
-        os.makedirs(BASELINE_BAK)
-        for f in olds:
-            src = os.path.join(REAL_RUN, f)
-            if os.path.exists(src):
-                shutil.copy2(src, os.path.join(BASELINE_BAK, f))
-        print(f"[备份] 旧生产产物已备份到 {BASELINE_BAK}")
+    """Publish one complete snapshot before updating the original production paths."""
+    destination = Path(BASELINE_BAK)
+    sources = [*DET_V3.values(), *DET_META, *TRAJ2D.values(), *TRAJ2D_JC.values(),
+               TRAJ_3D, TRAJ_IDS, PINN_PT, FINAL_PNG, FINAL_NPZ, os.path.join(REAL_RUN, "field_comparison.png")]
+    existing = [Path(p) for p in sources if os.path.isfile(p)]
+    if destination.is_dir() or not existing:
+        return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with writer_lock(destination):
+        if destination.is_dir():
+            return
+        with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+            staged = Path(tmp) / "snapshot"
+            for source in existing:
+                target = staged / source.relative_to(ROOT)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+            staged.rename(destination)
+    print(f"[备份] 已保存 {len(existing)} 个生产文件至 {destination}")
 
 
 def main():
     t_start = time.time()
-    backup_baseline()
 
     if not os.path.exists(CALIB):
         sys.exit(f"[错误] 缺少标定文件: {CALIB}（请先运行 camera_calibration/calibrate_matlab_full.py）")
+    def pp(name):
+        return os.path.join(ROOT, "particle_processing", name + ".py")
+
+    def wm(name):
+        return os.path.join(ROOT, "wave_modeling", name + ".py")
+
     imgs = {}
     for s in ("left", "right"):
         img_dir = os.path.join(ROOT, f"data/{s}_images")
         if not os.path.isdir(img_dir):
             sys.exit(f"[错误] 缺少图像目录: {img_dir}")
-        imgs[s] = [os.path.join(img_dir, f) for f in os.listdir(img_dir)]
+        imgs[s] = [os.path.join(img_dir, f) for f in os.listdir(img_dir)
+                   if f.lower().endswith((".bmp", ".png", ".jpg"))]
+        if not imgs[s]:
+            sys.exit(f"[错误] 图像目录为空: {img_dir}")
+        imgs[s].append(img_dir)  # 添加/删除帧会改变目录 mtime
 
+    backup_baseline()
     # [0] v3 检测
-    if stale(DET_V3.values(), sum(imgs.values(), [])):
+    detection_files = list(DET_V3.values()) + DET_META
+    detection_inputs = sum(imgs.values(), []) + [CALIB, pp("02c_detection_v3_localmax"), pp("detection_output"), pp("archive_pairs")]
+    if stale(detection_files, detection_inputs) or any(
+        not pair_is_current(det, "_meta") for det in DET_V3.values()
+    ):
         run("0/6 v3 检测（双侧）",
             [PY, "particle_processing/02c_detection_v3_localmax.py", "both"])
     else:
         print("[阶段 0/6] v3 检测已缓存且未过期，跳过")
 
     # [1] 物理外观跟踪（--no-foam：剔除天然水沫检测点）
-    if stale(TRAJ2D.values(), DET_V3.values()):
+    if stale(TRAJ2D.values(), detection_files + [CALIB, pp("03b_tracker_appearance")]):
         run("1/6 物理外观跟踪（泡沫过滤）",
             [PY, "particle_processing/03b_tracker_appearance.py",
              DET_V3["left"], DET_V3["right"], TRAJ2D["left"], TRAJ2D["right"],
@@ -114,7 +173,7 @@ def main():
         print("[阶段 1/6] 2D 轨迹已缓存且未过期，跳过")
 
     # [2] 物理跳切清洗
-    if stale(TRAJ2D_JC.values(), TRAJ2D.values()):
+    if stale(TRAJ2D_JC.values(), list(TRAJ2D.values()) + [pp("clean_tracks_jumpcut")]):
         run("2/6 跳切清洗",
             [PY, "particle_processing/clean_tracks_jumpcut.py",
              "--src", TRAJ2D["left"], TRAJ2D["right"],
@@ -123,7 +182,8 @@ def main():
         print("[阶段 2/6] 跳切清洗已缓存且未过期，跳过")
 
     # [3] 跨相机几何匹配（匈牙利一对一，不依赖 DINO 描述子；DINO 消融对比见 rematch_dino_v2.py 不加 --hung-only）
-    if stale([TRAJ_3D], list(TRAJ2D_JC.values())):
+    match_inputs = list(TRAJ2D_JC.values()) + [CALIB, pp("rematch_dino_v2"), pp("rematch_rectified"), pp("rematch_dino_common"), pp("archive_pairs")]
+    if stale([TRAJ_3D, TRAJ_IDS], match_inputs) or not pair_is_current(TRAJ_3D, "_ids"):
         run("3/6 跨相机匹配（零先验自动视差平面 + 极线漂移校正 + 匈牙利 1-to-1）",
             [PY, "rematch_dino_v2.py", TRAJ2D_JC["left"], TRAJ2D_JC["right"],
              TRAJ_3D, "--hung-only"],
@@ -138,14 +198,16 @@ def main():
         [PY, "wave_modeling/eval_planewave_baseline.py", TRAJ_3D])
 
     # [5] PINN（默认 learn_c=True 自主反演相速）
-    if stale([PINN_PT], [TRAJ_3D]):
+    pinn_inputs = [TRAJ_3D, TRAJ_IDS, wm("pinn_v2"), wm("run_real_pinn"), wm("diag_hovmoller_xcorr")]
+    if stale([PINN_PT], pinn_inputs) or not checkpoint_matches(PINN_PT, TRAJ_3D):
         run("5/6 方向先验 PINN（learn_c=True）",
             [PY, "wave_modeling/run_real_pinn.py", TRAJ_3D])
     else:
         print("[阶段 5/6] PINN 已缓存且未过期，跳过")
 
     # [6] 最终可视化
-    if stale([FINAL_PNG, FINAL_NPZ], [PINN_PT, TRAJ_3D]):
+    field_inputs = [PINN_PT, TRAJ_3D, wm("final_visualize"), wm("diag_hovmoller_xcorr")]
+    if stale([FINAL_PNG, FINAL_NPZ], field_inputs) or not field_matches(FINAL_NPZ, PINN_PT, TRAJ_3D):
         run("6/6 最终可视化",
             [PY, "wave_modeling/final_visualize.py", TRAJ_3D])
     else:
@@ -156,4 +218,7 @@ def main():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--force", action="store_true", help="重跑全部阶段")
+    FORCE = parser.parse_args().force
     main()

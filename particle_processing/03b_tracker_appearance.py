@@ -41,6 +41,7 @@ from scipy.spatial import cKDTree
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
+from detection_output import load_detections_pair
 import rematch_rectified as rr  # noqa: E402
 
 CALIB = os.path.join(ROOT, "camera_calibration/params/stereo_calib_params_from_matlab_full.npz")
@@ -138,20 +139,19 @@ def sparse_match(tracks, dets, gate, extra_cost=None):
 
 
 def track_side(side, det_pkl, out_pkl, args):
-    with open(det_pkl, "rb") as f:
-        detections = pickle.load(f)
     # --no-foam：剔除来自大连通域（天然水沫团）的检测点（v3 meta big_comp=1）。
     # 依据：标识物 30mm 圆片尺寸已知，>1500px² 连通域不可能是标识物/小粘连对；
     # 天然水沫变形、质心漂移，不是可靠的拉格朗日标记。
     if getattr(args, "no_foam", False):
-        meta_pkl = det_pkl.replace(".pkl", "_meta.pkl")
-        with open(meta_pkl, "rb") as f:
-            metas = pickle.load(f)
+        detections, metas = load_detections_pair(det_pkl)
         n0 = sum(len(d) for d in detections)
         detections = [[p for p, m in zip(d, mm) if len(m) < 4 or m[3] < 1]
                       for d, mm in zip(detections, metas)]
         n1 = sum(len(d) for d in detections)
         print(f"  {side}: 泡沫过滤 {n0} → {n1} 点（剔除 {n0 - n1}，{(1 - n1 / max(n0, 1)) * 100:.1f}%）")
+    else:
+        with open(det_pkl, "rb") as f:
+            detections = pickle.load(f)
     calib = np.load(CALIB)
     map1, map2 = calib[f"map1_{side}"], calib[f"map2_{side}"]
     img_files = []

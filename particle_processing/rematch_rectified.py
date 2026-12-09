@@ -38,6 +38,8 @@ import pickle
 import cv2
 import numpy as np
 from scipy.optimize import linear_sum_assignment
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import maximum_bipartite_matching, min_weight_full_bipartite_matching
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TRAJ_L = os.path.join(ROOT, "data/trajectories/trajectories_2d_left_jumpcut.pkl")
@@ -219,6 +221,44 @@ def _estimate_dy0_curve(coarse_items, max_frame):
     return curve
 
 
+def _support_size(left, right):
+    graph = csr_matrix((np.ones(len(left), dtype=np.int8), (left, right)))
+    return int(np.count_nonzero(maximum_bipartite_matching(graph, perm_type="column") >= 0))
+
+
+def _refine_plane(coef, X, disp, dy, left, right):
+    """Fit maximum-cardinality, minimum-residual independent observations."""
+    residual = np.abs(X @ coef - disp)
+    core = residual <= 3.0
+    if not core.any():
+        return None
+    dy_center = float(np.median(dy[core]))
+    for _ in range(2):
+        residual = np.abs(X @ coef - disp)
+        eligible = np.flatnonzero((residual <= 5.0) & (np.abs(dy - dy_center) <= 2.5))
+        if len(eligible) < 4:
+            return None
+        _, rows = np.unique(left[eligible], return_inverse=True)
+        _, cols = np.unique(right[eligible], return_inverse=True)
+        nr, nc = int(rows.max()) + 1, int(cols.max()) + 1
+        # One private dummy column per left ID. A lost pair costs more than all
+        # eligible residuals combined, so cardinality precedes distance.
+        ix = np.arange(nr)
+        graph = csr_matrix((np.r_[1.0 + residual[eligible], np.full(nr, 6.0 * nr + 1)],
+                            (np.r_[rows, ix], np.r_[cols, nc + ix])), shape=(nr, nc + nr))
+        a, b = min_weight_full_bipartite_matching(graph)
+        observed = b < nc
+        if observed.sum() < 4:
+            return None
+        lookup = {(r, c): k for r, c, k in zip(rows, cols, eligible)}
+        keep = np.array([lookup[(r, c)] for r, c in zip(a[observed], b[observed])])
+        coef, _, rank, _ = np.linalg.lstsq(X[keep], disp[keep], rcond=None)
+        if rank < 3 or abs(coef[0]) > 0.7 or abs(coef[1]) > 1.5:
+            return None
+        dy_center = float(np.median(dy[keep]))
+    return coef, keep
+
+
 def _estimate_disp_plane(wide_items, seed=0):
     """零外部先验自动估计平均液面视差平面 d(u, v) = a·u + b·v + c。
 
@@ -260,7 +300,7 @@ def _estimate_disp_plane(wide_items, seed=0):
     n_iter = 12000 if n <= 1000 else 4000
     batch = 512
     best_key = (-1, -1, -1e9)
-    best_coef = None
+    best_fit = None
 
     for start in range(0, n_iter, batch):
         bs = min(batch, n_iter - start)
@@ -301,55 +341,27 @@ def _estimate_disp_plane(wide_items, seed=0):
             m_dy = m & (np.abs(dy_v - dy_med) <= 2.0)
             if int(m_dy.sum()) < best_key[0]:
                 continue
-            cnt_dy = min(
-                int(np.count_nonzero(np.bincount(li[m_dy]))),
-                int(np.count_nonzero(np.bincount(rj[m_dy]))),
-            )
-            if cnt_dy < best_key[0]:
+            left_dy, right_dy = li[m_dy], rj[m_dy]
+            upper = min(np.count_nonzero(np.bincount(left_dy)), np.count_nonzero(np.bincount(right_dy)))
+            if upper < max(4, best_key[0]):
                 continue
-            cnt = min(
-                int(np.count_nonzero(np.bincount(li[m]))),
-                int(np.count_nonzero(np.bincount(rj[m]))),
-            )
+            cnt_dy = _support_size(left_dy, right_dy)
+            if cnt_dy < max(4, best_key[0]):
+                continue
+            cnt = cnt_dy if np.array_equal(m, m_dy) else _support_size(li[m], rj[m])
             key = (cnt_dy, cnt, -float(np.median(res_mat[m_dy, col])))
-            if key > best_key:
-                best_key = key
-                best_coef = coefs[col]
-
-    if best_coef is None or best_key[0] < 4:
-        print(f"[视差平面-自动] RANSAC 未找到足够 1-to-1 内点 (best={best_key[0]})，跳过平面过滤")
-        return None
-
-    # 两轮全宽窗 1-to-1 最小二乘精修（±5.0 px 视差 + ±2.5 px dy 一致性）
-    coef = best_coef
-    res0 = np.abs(Xa @ coef - da)
-    m0 = res0 <= 3.0
-    dy_med = float(np.median(dya[m0])) if m0.any() else float(np.median(dya))
-    keep = []
-    for _ in range(2):
-        res = np.abs(Xa @ coef - da)
-        order = np.argsort(res)
-        ul, ur, keep = set(), set(), []
-        for k in order:
-            if res[k] > 5.0:
-                break
-            if abs(dya[k] - dy_med) > 2.5:
+            if key <= best_key:
                 continue
-            ci, cj = wide_items[k]["i"], wide_items[k]["j"]
-            if ci in ul or cj in ur:
-                continue
-            ul.add(ci)
-            ur.add(cj)
-            keep.append(k)
-        if len(keep) < 4:
-            break
-        coef, *_ = np.linalg.lstsq(Xa[keep], da[keep], rcond=None)
-        dy_med = float(np.median(dya[keep]))
+            # Only retire the prior hypothesis after the challenger passes
+            # refinement. A degenerate winner cannot disable a valid plane.
+            fit = _refine_plane(coefs[col], Xa, da, dya, li_a, rj_a)
+            if fit is not None:
+                best_key, best_fit = key, fit
 
-    if len(keep) < 4:
-        print(f"[视差平面-自动] 精修内点不足 ({len(keep)} 对)，跳过平面过滤")
+    if best_fit is None:
+        print("[视差平面-自动] 无可精修的 1-to-1 平面，跳过平面过滤")
         return None
-
+    coef, keep = best_fit
     res_f = np.abs(Xa[keep] @ coef - da[keep])
     plane = (float(coef[0]), float(coef[1]), float(coef[2]))
     pool_tag = "长重叠高纯度池" if use_hi else "全宽窗池"

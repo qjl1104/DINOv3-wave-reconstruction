@@ -14,10 +14,8 @@ checkpoint 用 evaluation_report.json 建档的 20260713-160907/best_model.pth
 输出：pointclouds_1000f.pkl —— dict: frame_idx(0..999) → (N,3) float64 (X,Y,Z mm)
 """
 
-import glob
 import os
 import pickle
-import re
 import sys
 import time
 
@@ -25,6 +23,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from dense_cache import DenseFeatureCache, load_dense_frame
 from config import Config  # noqa: E402
 from models import CorrMatchingStereoModel  # noqa: E402
 from utils import load_model_checkpoint, reproject_to_3d  # noqa: E402
@@ -50,10 +49,9 @@ def main():
     model.eval()
 
     # 锚定脚本目录：CWD 不对时 glob 会落空，空结果会把共享输出 pkl 覆盖成空
-    files = sorted(glob.glob(os.path.join(HERE, "feature_cache/left*.pt")),
-                   key=lambda p: int(re.search(r"(\d+)", os.path.basename(p)).group(1)))
+    files = DenseFeatureCache(cfg).files(require_complete=True)
     if not files:
-        print(f"[错误] 未找到 {os.path.join(HERE, 'feature_cache/left*.pt')}，"
+        print(f"[错误] 未找到 已匹配输入与模型的特征缓存，"
               "请先运行 precompute_cache.py 生成特征缓存")
         sys.exit(1)
     print(f"缓存帧数: {len(files)}")
@@ -62,7 +60,7 @@ def main():
     n_pts = []
     t0 = time.time()
     for fi, fp in enumerate(files):
-        d = torch.load(fp, map_location="cpu", weights_only=False)
+        d = load_dense_frame(fp)
         lg = d["left_gray"].float().unsqueeze(0).unsqueeze(0).to(device) / 255.0
         rg = d["right_gray"].float().unsqueeze(0).unsqueeze(0).to(device) / 255.0
         lrgb = lg.repeat(1, 3, 1, 1)

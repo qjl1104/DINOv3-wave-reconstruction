@@ -3,7 +3,7 @@
 c 可学习的 PINN 反演实验（2026-12-08）：在 v3 canonical 数据上重测
 「PINN 能否自己反演相速 c」。
 
-背景：run_real_pinn.py 固定 c（learn_c=False），理由是「c 反演曾被噪声
+背景：旧版 run_real_pinn.py 固定 c（learn_c=False），理由是「c 反演曾被噪声
 宽带模态拖到 772 mm/s」——但该结论得自 07-23 匹配修复之前的幻影几何
 （c≈730 时代），在 v3 数据上从未重测。本脚本只读复用 run_real_pinn /
 pinn_v2，不修改生产代码与产物。
@@ -12,12 +12,11 @@ pinn_v2，不修改生产代码与产物。
 - 划分与预处理同生产（prepare_data_split, seed=0，片段级 80/20）；
 - 传播方向只用 train 片段估计（去泄漏；c 不再由互谱法喂入）；
 - c 可学习（log 参数化），从多个初值出发：收敛到同一值 → 可辨识；
-- 对照组：c 固定 1992（生产口径）；
+- 对照组：c 固定为本次训练段的互谱欧拉相速；
 - 训练循环复刻 pinn_v2.train_pinn（warmup + 物理损失首值自归一化），
   唯一差异是记录 c 轨迹、可选给 log_c 单独学习率（--lr-c）。
 
-参考值（不参与训练）：互谱相位法 c=1992（片段级 CI [1982,2002]）；
-线性深水色散 @ 实测 0.7833 Hz：c=g/(2πf)=1993 mm/s。
+用训练段的欧拉频率计算线性深水和三阶 Stokes 理论参考。生产训练也支持可学习 c。
 
 用法：
   $env:PYTHONIOENCODING='utf-8'
@@ -97,7 +96,7 @@ def main():
                     help="log_c 单独学习率（默认同网络 1e-3）")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--no-control", action="store_true",
-                    help="跳过 c 固定 1992 对照组")
+                    help="跳过固定为训练段互谱欧拉相速的对照组")
     ap.add_argument("--tag", default="")
     args = ap.parse_args()
     tag = ("_" + args.tag.lstrip("_")) if args.tag else ""

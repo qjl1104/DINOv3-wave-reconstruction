@@ -1,0 +1,99 @@
+{
+  "device": "cuda",
+  "last_run_datasets": [
+    "forliu-sparse",
+    "sjtu-wt"
+  ],
+  "sjtu_wt": {
+    "trajectory_path": "D:\\Research\\wave_reconstruction_project\\data\\trajectories\\trajectories_3d_v3nf_hung_dino.pkl",
+    "trajectory_sha256": "603029249b408f0332db4753a9a9eb84ebfbcb5a73d6ebb43f1e16c6e5bdc195",
+    "calibration_sha256": "bca2887ef026f37d64d3f383a2ba328765cbf6b3d90666edc47e74b3a67e0982",
+    "cohort_sha256": "4c1083dc13799461c4009ffe95316065461be70a4d055eaec7ea4a3e9b6071cb",
+    "N": 37460
+  },
+  "last_run_elapsed_s": 138.4,
+  "sustech": {
+    "n_tr16": 1619,
+    "n_tr14": 3084,
+    "n_test_26_36": 1391,
+    "sides": {
+      "L": {
+        "mask_pct": 7.499941454701281,
+        "static_union_pct": 75.0762939453125,
+        "delta_std_16": 6.14068078994751,
+        "delta_std_14": 6.157321929931641
+      },
+      "R": {
+        "mask_pct": 14.063052815665483,
+        "static_union_pct": 88.9666748046875,
+        "delta_std_16": 6.549729347229004,
+        "delta_std_14": 6.660007476806641
+      }
+    },
+    "elapsed_s": 373.9,
+    "track_source": "size10/reliable_points.csv",
+    "raw_directories": {
+      "L": "D:\\Research\\data\\SUSTech\\test-1-1123\\left-1\\2026-11-23 150016-run2",
+      "R": "D:\\Research\\data\\SUSTech\\test-1-1123\\right-2\\2026-11-23 150016-run1"
+    },
+    "verified_aliases": {
+      "L": {
+        "canonical": "D:\\Research\\data\\SUSTech\\test-1-1123-20cm\\left-1\\2026-11-23 150016",
+        "matched_files": 1812,
+        "different_files": 0,
+        "signed_frame_and_sha256_manifest": "1dfedb57375fa9c99e9ff9685b3cdd647bb0c56b15dc44f95b88f1b1b50ea651"
+      },
+      "R": {
+        "canonical": "D:\\Research\\data\\SUSTech\\test-1-1123-20cm\\right-2\\2026-11-23 150016",
+        "matched_files": 1811,
+        "different_files": 0,
+        "signed_frame_and_sha256_manifest": "4e1ebdccbccf8049e26880a1a9d56a65a0148528627fe83ed86bc5950d661b01"
+      }
+    }
+  },
+  "forliu_crossblock": {
+    "n_b1": 7143,
+    "n_b2": 3725,
+    "n_b3": 4832,
+    "sides": {
+      "L": {
+        "mask_pct": 21.019099764644352,
+        "delta_std": 2.9624171257019043,
+        "d_scale": 10.368459939956665
+      },
+      "R": {
+        "mask_pct": 26.90812358350767,
+        "delta_std": 3.6931021213531494,
+        "d_scale": 12.925857424736023
+      }
+    }
+  },
+  "forliu_sparse": {
+    "scoring_normal": "full_training_pool",
+    "seeds": [
+      42,
+      43,
+      44
+    ],
+    "fractions": [
+      0.05,
+      0.1,
+      0.25,
+      1.0
+    ]
+  },
+  "reused_cross_block_and_sustech": {
+    "benchmark_summary.csv": {
+      "source": "../data/wave_reconstruction_archives/20261209/train_plane_v3/benchmark_summary.csv",
+      "sha256": "8690c4d32a7e7915b319370732e50739cac99bb8016337dcfc8a48ca73468013"
+    },
+    "decoder_ablation.csv": {
+      "source": "../data/wave_reconstruction_archives/20261209/train_plane_v3/decoder_ablation.csv",
+      "sha256": "254a6e78e9fb941b14d4ae17fbbdddf248b919dff81eb6e28161b6e22e4d98b9"
+    },
+    "cache_sustech_preds.npz": {
+      "source": "../data/wave_reconstruction_archives/20261209/train_plane_v3/cache_sustech_preds.npz",
+      "sha256": "73b6e329b2a56decf321bcfec230db9f2d644f08bb6e3156633741cb8c5a37d8"
+    }
+  }
+}

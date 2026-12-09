@@ -9,7 +9,7 @@ frame（绝对帧号）, X, Y, Z（mm，相机1坐标系）。片段普遍有缺
 
 坐标处理：相机俯视视角下水面在相机坐标系中是倾斜平面，直接对 Z 取
 残差会混入倾角放大（曾出现拟合平面"倾角 84.7°"的伪影）。改为 PCA：
-SVD 求点云主平面，η = 沿法向的残差（真实的波面起伏），(u,v) 为面内坐标。
+SVD 求点云主平面，η 沿指向水面上方左相机的法向为正，(u,v) 为面内坐标。
 
 时间单位：pca_plane_coords 已按 FPS=50 把帧号换算为秒，c 单位即 mm/s。
 c 默认可学习（learn_c=True，初值 1500 mm/s；--c 可改为固定值）。
@@ -30,8 +30,11 @@ c 默认可学习（learn_c=True，初值 1500 mm/s；--c 可改为固定值）�
 """
 
 import argparse
+import hashlib
+import json
 import os
 import pickle
+from pathlib import Path
 import sys
 
 import numpy as np
@@ -39,14 +42,15 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pinn_v2 import PINNWaveV2, train_pinn  # noqa: E402
+if __package__:
+    from .production_paths import OUT, PKL
+else:
+    from production_paths import OUT, PKL
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PKL = os.path.join(ROOT, "data/trajectories/trajectories_3d_v3nf_hung_dino.pkl")
-OUT = os.path.join(ROOT, "wave_modeling/real_run")
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 FPS = 50.0          # 采集帧率（刘晔恒论文：50 Hz）
-C_THEORY = 1976.0   # 深水理论参考值 mm/s（名义 0.79 Hz，λ=2.5017m）——仅作
-                    # 互谱测速失败时的回退；实测 0.7833Hz 下色散值为 1993
+C_THEORY = 1976.0   # 名义 0.79 Hz 的线性深水相速，mm/s
 
 
 def load_trajectories(pkl_path, min_len=20):
@@ -54,6 +58,22 @@ def load_trajectories(pkl_path, min_len=20):
     with open(pkl_path, "rb") as f:
         trajs = pickle.load(f)
     return [np.asarray(t, dtype=np.float64) for t in trajs if len(t) >= min_len]
+
+
+def elevation_sign(centroid, normal):
+    """Convert a signed model normal to elevation toward the above-water left camera."""
+    distance = float(-np.dot(centroid, normal))
+    if not np.isfinite(distance) or abs(distance) < 1e-9:
+        raise ValueError("Cannot orient the plane relative to the left camera at the origin")
+    return 1.0 if distance > 0 else -1.0
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def pca_plane_coords(trajs, basis=None):
@@ -65,6 +85,7 @@ def pca_plane_coords(trajs, basis=None):
         allpts = np.vstack([t[:, 1:4] for t in trajs])
         c0 = allpts.mean(axis=0)
         _, _, vt = np.linalg.svd(allpts - c0, full_matrices=False)
+        vt[2] *= elevation_sign(c0, vt[2])
     else:
         c0, vt = basis
     e_u, e_v, n = vt[0], vt[1], vt[2]  # 法向 n 是最小奇异值方向
@@ -89,12 +110,9 @@ def _mad_filter(series, ref=None):
 
 
 def _debias(series):
-    """逐轨迹去均值（debias）：诊断显示轨迹间存在 ±300~560mm 的常值深度偏差，
-    与 FoundationStereo 残差实验的"碗形"系统误差同源——标定/矫正残差导致的
-    位置相关深度偏差。平均水面已知是平的，故每条轨迹的时间中位数 ≈ 偏差本身，
-    减去后只损失"平均水面为平"这一已知信息，保留波动的时间相位信息。
-    注意：每片段只减【自身】中位数（一个常数），留出片段同样用自身中位数，
-    不构成 train/test 泄漏；根治需重标定或静水参考帧。"""
+    """Each segment is centered on its own median, including held-out segments.
+    Scores describe relative oscillation; short segments can lose some amplitude.
+    """
     out = []
     for s in series:
         if len(s) == 0:      # MAD 后可能整段剔空，median 会 nan + RuntimeWarning
@@ -105,19 +123,22 @@ def _debias(series):
     return out
 
 
-def _dedup(series):
-    """跨片段重复点去重（同一粒子同一帧经不同片段对重复三角化）：
-    按 (帧, u/v 10mm 网格) 分组取均值。"""
-    allpts = np.vstack(series)
+def dedup_groups(allpts):
     key = np.c_[np.round(allpts[:, 3] * FPS),
                 np.round(allpts[:, 0] / 10), np.round(allpts[:, 1] / 10)]
     _, inv = np.unique(key, axis=0, return_inverse=True)
-    n_uniq = inv.max() + 1
-    cnt = np.bincount(inv, minlength=n_uniq)
-    dedup = np.zeros((n_uniq, 4))
-    for k in range(4):
-        dedup[:, k] = np.bincount(inv, weights=allpts[:, k], minlength=n_uniq) / cnt
-    return dedup
+    return inv.reshape(-1)
+
+
+def group_means(values, groups):
+    counts = np.bincount(groups)
+    return np.column_stack([np.bincount(groups, weights=column) / counts for column in values.T])
+
+
+def _dedup(series):
+    """跨片段重复点去重，按 (帧, u/v 10mm 网格) 分组取均值。"""
+    allpts = np.vstack(series)
+    return group_means(allpts, dedup_groups(allpts))
 
 
 def compute_bounds(pts):
@@ -175,36 +196,99 @@ def prepare_data(pkl_path=PKL, min_len=20, verbose=True, basis=None):
     return series, dedup, (c0, n)
 
 
+def split_indices(n, test_frac=0.2, seed=0):
+    if n < 2 or not 0 < test_frac < 1:
+        raise ValueError("Segment holdout needs at least two segments and 0 < test_frac < 1")
+    perm = np.random.default_rng(seed).permutation(n)
+    n_test = min(n - 1, max(1, int(round(n * test_frac))))
+    return np.sort(perm[n_test:]), np.sort(perm[:n_test])
+
+
 def prepare_data_split(pkl_path=PKL, min_len=20, test_frac=0.2, seed=0,
-                       verbose=True):
+                       verbose=True, basis=None):
     """片段级 train/test 划分的数据准备（留出评估专用，防泄漏，见文件头）：
     整条片段分入一侧（固定 seed，按片段数 ~80/20）；PCA 平面与 MAD 阈值
     只在训练片段上拟合再套用到测试片段；去重在两侧内部分别进行。
     返回 dict：series_tr/series_te（未去重逐片段）、dedup_tr/dedup_te、
     tr_idx/te_idx（片段编号）、c0、n。"""
     trajs = load_trajectories(pkl_path, min_len)
-    rng = np.random.default_rng(seed)
-    perm = rng.permutation(len(trajs))
-    n_test = max(1, int(round(len(trajs) * test_frac)))
-    te_idx, tr_idx = np.sort(perm[:n_test]), np.sort(perm[n_test:])
-
-    series_tr, c0, n, vt = pca_plane_coords([trajs[i] for i in tr_idx])
-    series_te, _, _, _ = pca_plane_coords([trajs[i] for i in te_idx],
-                                          basis=(c0, vt))
-    series_tr, eta_med, thr = _mad_filter(series_tr)
-    series_te, _, _ = _mad_filter(series_te, ref=(eta_med, thr))
-    series_tr = _debias(series_tr)
-    series_te = _debias(series_te)
-    dedup_tr, dedup_te = _dedup(series_tr), _dedup(series_te)
+    tr_idx, te_idx = split_indices(len(trajs), test_frac, seed)
+    result = prepare_split_tracks([trajs[i] for i in tr_idx], [trajs[i] for i in te_idx], basis)
     if verbose:
-        print(f"[划分] 片段级 {1 - test_frac:.0%}/{test_frac:.0%}（seed={seed}）："
-              f"train {len(tr_idx)} 段 {len(dedup_tr)} 点 / "
-              f"test {len(te_idx)} 段 {len(dedup_te)} 点 | "
-              f"train η std = {dedup_tr[:, 2].std():.2f} mm, "
-              f"test η std = {dedup_te[:, 2].std():.2f} mm")
-    return {"series_tr": series_tr, "series_te": series_te,
-            "dedup_tr": dedup_tr, "dedup_te": dedup_te,
-            "tr_idx": tr_idx, "te_idx": te_idx, "c0": c0, "n": n, "vt": vt}
+        tr, te = result["dedup_tr"], result["dedup_te"]
+        print(f"[划分] seed={seed} | train {len(tr_idx)} 段 {len(tr)} 点 / "
+              f"test {len(te_idx)} 段 {len(te)} 点")
+    return dict(result, tr_idx=tr_idx, te_idx=te_idx)
+
+
+def prepare_training_tracks(train, basis=None):
+    series_tr, c0, n, vt = pca_plane_coords(train, basis)
+    series_tr, eta_med, thr = _mad_filter(series_tr)
+    series_tr = _debias(series_tr)
+    return {"series_tr": series_tr, "dedup_tr": _dedup(series_tr),
+            "mad_center": eta_med, "mad_threshold": thr, "c0": c0, "n": n, "vt": vt}
+
+
+def prepare_split_tracks(train, test, basis=None):
+    """Fit the selected training observations' plane and MAD, then transform both sides."""
+    fit = prepare_training_tracks(train, basis)
+    series, _, _, _ = pca_plane_coords(test, (fit["c0"], fit["vt"]))
+    series, _, _ = _mad_filter(series, (fit["mad_center"], fit["mad_threshold"]))
+    series = _debias(series)
+    return dict(fit, series_te=series, dedup_te=_dedup(series))
+
+
+# Only legacy weights need an external record of their training and holdout input.
+_LEGACY_MANIFEST = Path(__file__).with_name("legacy_pinn_sources.json")
+
+
+def _archived_source(ck, model_sources):
+    digest = hashlib.sha256()
+    for name, tensor in sorted(ck["model"].items()):
+        digest.update(name.encode() + b"\0")
+        digest.update(tensor.detach().cpu().contiguous().numpy().tobytes())
+    source = model_sources.get(digest.hexdigest())
+    if source is None:
+        raise ValueError("Unknown legacy checkpoint: its original trajectory, including the holdout, cannot be verified")
+    return source
+
+
+def checkpoint_basis(ck, pkl_path):
+    """Verify the input pairing and return the model's original, signed XYZ basis."""
+    centroid = np.asarray(ck["plane_centroid"], dtype=float)
+    saved_vt = np.asarray(ck["pca_vt"], dtype=float) if "pca_vt" in ck else None
+    normal = saved_vt[2] if saved_vt is not None else np.asarray(ck["plane_normal"], dtype=float)
+    source = ck.get("trajectory_sha256")
+    full_record_pca = False
+    if source is None or saved_vt is None:
+        with _LEGACY_MANIFEST.open(encoding="utf-8") as stream:
+            manifest = json.load(stream)
+        if source is None:
+            source = _archived_source(ck, manifest["trajectories_by_model_sha256"])
+        full_record_pca = source == manifest["pre_holdout_trajectory_sha256"]
+    if file_sha256(pkl_path) != source:
+        raise ValueError("Trajectory file differs from the checkpoint input (training and holdout)")
+    if saved_vt is not None and "trajectory_sha256" in ck:
+        return centroid, saved_vt
+    # Check archived geometry, reconstructing the in-plane axes when only a normal was saved.
+    trajs = load_trajectories(pkl_path)
+    # The pre-holdout archive originally fitted its PCA to all observations.
+    tr, _ = split_indices(len(trajs))
+    train = trajs if full_record_pca else [trajs[i] for i in tr]
+    _, fitted, _, vt = pca_plane_coords(train)
+    if not np.allclose(fitted, centroid, atol=1e-5, rtol=0) or abs(vt[2] @ normal) < 1 - 1e-9:
+        raise ValueError("Checkpoint plane does not match this trajectory file's training split")
+    if saved_vt is None:
+        vt[2] = normal
+    else:
+        vt = saved_vt
+    basis = centroid, vt
+    pts = prepare_training_tracks(train, basis)["dedup_tr"]
+    pts[:, :2] = pts[:, :2] @ np.asarray(ck.get("rot", np.eye(2))).T
+    bounds = compute_bounds(pts)
+    if not all(np.allclose(bounds[k], ck["bounds"][k], atol=1e-4, rtol=0) for k in bounds):
+        raise ValueError("Checkpoint bounds do not match the projected training observations")
+    return basis
 
 
 def measure_direction(series):
@@ -222,7 +306,6 @@ def measure_direction(series):
 
 
 def main():
-    os.makedirs(OUT, exist_ok=True)
     ap = argparse.ArgumentParser(
         description="方向先验 PINN 真实数据训练 + 片段级留出评估")
     ap.add_argument("pkl", nargs="?", default=PKL,
@@ -234,8 +317,11 @@ def main():
     ap.add_argument("--tag", default="",
                     help="输出加 _xxx 后缀（field_comparison_xxx.png / pinn_real_xxx.pt），"
                          "不覆盖生产产物")
+    ap.add_argument("--output-dir", default=OUT, help="Directory for the checkpoint and figure")
     args = ap.parse_args()
+    os.makedirs(args.output_dir, exist_ok=True)
     pkl = args.pkl
+    trajectory_hash = file_sha256(pkl)
     c_override = args.c
     tag = ("_" + args.tag.lstrip("_")) if args.tag else ""
     print(f"[输入] {pkl}")
@@ -354,18 +440,21 @@ def main():
     else:
         ax[2].text(0.5, 0.5, "band too sparse", ha="center", va="center")
     fig.tight_layout()
-    png = os.path.join(OUT, f"field_comparison{tag}.png")
+    png = os.path.join(args.output_dir, f"field_comparison{tag}.png")
+    if file_sha256(pkl) != trajectory_hash:
+        raise RuntimeError("Trajectory source changed during training")
     fig.savefig(png, dpi=150)
     torch.save({"model": model.state_dict(), "bounds": bounds,
                 "plane_centroid": c0, "plane_normal": n, "pca_vt": vt,
+                "eta_positive": "toward_camera", "trajectory_sha256": trajectory_hash,
                 "learn_c": learn_c, "c_rec": c_rec, "r2_test": r2, "rmse_test": rmse,
                 "arch": {"hidden_layers": 3, "hidden_units": 64, "num_freqs": 128,
                          "sigmas": sigmas, "learn_B": True},
                 # 传播坐标系旋转矩阵（未旋转时为单位阵）：预测前需先把
                 # 原始 (u,v) 右乘 rot.T 变换到 ξ-ζ 坐标
                 "rot": R if rotated else np.eye(2)},
-               os.path.join(OUT, f"pinn_real{tag}.pt"))
-    print(f"[输出] {png} 与 {OUT}/pinn_real{tag}.pt 已保存")
+               os.path.join(args.output_dir, f"pinn_real{tag}.pt"))
+    print(f"[输出] {png} 与 {args.output_dir}/pinn_real{tag}.pt 已保存")
 
 
 if __name__ == "__main__":

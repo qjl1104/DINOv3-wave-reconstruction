@@ -10,7 +10,7 @@
 （多重集），对 (i,j) 以其两端片段的重数之积 m_i*m_j 为权重倍数进入 WLS
 拟合（同一对在新样本中出现 m_i*m_j 次 ⇔ 权重乘 m_i*m_j，数学上严格等价）。
 重复 400 次得片段级 95% CI；并给出按时间分块（block）的变体（块内片段
-共享同一次抽中/不中的命运，捕捉波场时间局域异常造成的跨片段相关），
+按中位帧分组共享权重，用于检查权重敏感性；长轨跨块、欧拉频率固定），
 与原版对级 CI 并排对比。
 
 物理部分零重写：_phase_pair / fit_cn / F_WAVE 从
@@ -24,15 +24,17 @@ import。MAD 剔除 + 逐片段 debias + 带通片段构建 + 实测主峰换算
 用法：.venv_fs/Scripts/python.exe wave_modeling/eval_c_block_bootstrap.py [pkl]
 """
 
+import argparse
 import os
 import sys
 
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from particle_processing.archive_pairs import load_pair, sidecar_path
 from diag_hovmoller_xcorr import compute_cross_spectral, fit_cn  # noqa: E402
-from eval_tracks import load_series  # noqa: E402
-from run_real_pinn import FPS, PKL, OUT  # noqa: E402
+from run_real_pinn import FPS, PKL, OUT, pca_plane_coords  # noqa: E402
 
 MIN_SEP = 300.0    # 同 eval_tracks
 NEAR_SEP = 1000.0  # 同 eval_tracks
@@ -52,14 +54,21 @@ def build_pairs_full(pkl_path):
     import pickle
     with open(pkl_path, "rb") as f:
         raw = pickle.load(f)
-    src = [i for i, t in enumerate(raw) if len(t) >= 30]   # = load_series(min_len=30)
-    series = load_series(pkl_path)
-    assert len(series) == len(src)
+    return build_pairs_from_tracks(raw)
+
+
+def build_pairs_from_tracks(raw):
+    """Re-estimate PCA, MAD, segment offsets, spectra, direction, wavelength and frequencies."""
+    src = [i for i, t in enumerate(raw) if len(t) >= 30]
+    if not src:
+        raise ValueError("No retained segment with at least 30 observations")
+    series, _, _, _ = pca_plane_coords([np.asarray(raw[i], dtype=float) for i in src])
     allpts = np.vstack(series)
     eta = allpts[:, 2]
-    mad = 1.4826 * np.median(np.abs(eta - np.median(eta)))
+    med = np.median(eta)
+    mad = 1.4826 * np.median(np.abs(eta - med))
     thr = 5 * max(mad, 1e-6)
-    series = [s[np.abs(s[:, 2] - np.median(eta)) < thr] for s in series]
+    series = [s[np.abs(s[:, 2] - med) < thr] for s in series]
     keep = [k for k, s in enumerate(series) if len(s) > 0]
     series = [series[k] for k in keep]
     src = [src[k] for k in keep]
@@ -76,18 +85,14 @@ def build_pairs_full(pkl_path):
 def particle_clusters(pkl_path, src_idx):
     """读匹配边车文件 *_ids.pkl（每条 3D 片段的左/右跳切前原始跟踪 ID），
     以并查集把共享任一侧原始轨迹的片段归为同一物理粒子。
-    返回每条互谱片段的粒子簇编号；无边车文件或长度不符时返回 None。"""
-    import pickle
-    ids_pkl = os.path.splitext(pkl_path)[0] + "_ids.pkl"
-    if not os.path.exists(ids_pkl):
+    仅在没有 ID 文件时返回 None；文件存在但不相配时阻止错误的粒子级 CI。"""
+    if not sidecar_path(pkl_path, "_ids").exists():
         return None
-    with open(ids_pkl, "rb") as f:
-        ids = pickle.load(f)
-    with open(pkl_path, "rb") as f:
-        n_traj = len(pickle.load(f))
-    if len(ids) != n_traj:
-        print(f"[警告] {ids_pkl} 长度 {len(ids)} 与 3D 片段数 {n_traj} 不符，跳过粒子级 bootstrap")
-        return None
+    _, ids = load_pair(pkl_path, "_ids")
+    return clusters_from_ids(ids, src_idx)
+
+
+def clusters_from_ids(ids, src_idx):
     parent = {}
 
     def find(x):
@@ -229,7 +234,8 @@ def _precompute_hilbert_slopes(frags, nvec):
 def bootstrap_segment_joint(tau_u_L, f_L, frags, nvec, pairs, n_seg, n_rep, seed,
                             clus_of_seg=None):
     """片段级（或给定 clus_of_seg 时为物理粒子级）联合 cluster bootstrap：
-    同一次重采样同时传播波数 k 与欧拉频率 f_E 的统计方差。"""
+    同一次重采样传播波数大小与欧拉频率的统计方差。
+    条件为本记录的 f_L、相位展开与 Hilbert 位移修正的投影方向。"""
     s_phi, s_xi, drifts = _precompute_hilbert_slopes(frags, nvec)
     valid_h = np.isfinite(s_phi) & np.isfinite(s_xi)
     valid_d = np.isfinite(drifts)
@@ -279,9 +285,18 @@ def _ci(cs):
 
 
 def main():
-    pkl = sys.argv[1] if len(sys.argv) > 1 else PKL
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pkl", nargs="?", default=PKL)
+    parser.add_argument("--output", default=os.path.join(OUT, "eval_c_block_bootstrap.png"))
+    args = parser.parse_args()
+    pkl = args.pkl
     print(f"[输入] {pkl}")
-    cs_out = build_pairs_full(pkl)
+    if sidecar_path(pkl, "_ids").exists():
+        tracks, ids = load_pair(pkl, "_ids")
+        cs_out = build_pairs_from_tracks(tracks)
+    else:
+        ids = None
+        cs_out = build_pairs_full(pkl)
     frags = cs_out["frags"]
     pairs = cs_out["pairs"]
     if not cs_out["ok"]:
@@ -329,7 +344,7 @@ def main():
         cs_out["tau_u_L"], f_L, frags, n2, pairs, n_seg, N_BOOT_SEG, SEED_SEG
     )
     # 物理粒子级：跳切把同一粒子切成多段，片段级重采样会伪重复→CI 偏窄
-    clus = particle_clusters(pkl, cs_out["src_idx"])
+    clus = clusters_from_ids(ids, cs_out["src_idx"]) if ids is not None else None
     cs_part = fe_part = cs_part_joint = None
     if clus is not None:
         n_cl = int(clus.max()) + 1
@@ -349,7 +364,7 @@ def main():
         blk = np.floor((f_med - f_lo) / blk_len).astype(int)
         cs_b = bootstrap_block(tau_u, pairs, blk, N_BOOT_BLK, SEED_BLK)
         lo, hi = _ci(cs_b)
-        rows.append((f"时间块 bootstrap（块长 {mult_T}T≈"
+        rows.append((f"轨迹中位时刻分组权重敏感性（{mult_T}T≈"
                      f"{blk_len:.0f}帧, K={int(blk.max()) + 1}）",
                      len(cs_b), float(np.median(cs_b)), lo, hi))
         if mult_T == 2:
@@ -360,9 +375,9 @@ def main():
     lo_j, hi_j = _ci(cs_joint) if len(cs_joint) else (lo_s, hi_s)
 
     # ---- 对比表 ----
-    print("\n========== 欧拉相速 c_E 的 95% 统计 CI 对比 ==========")
+    print("\n========== 欧拉相速 c_E 重采样结果（中位时刻分组仅作敏感性检查）==========")
     print(f"{'方法':<34s} | {'次数':>4s} | {'中位':>5s} | "
-          f"{'CI 下':>5s} | {'CI 上':>5s} | {'宽度':>4s}")
+          f"{'P2.5':>5s} | {'P97.5':>5s} | {'宽度':>4s}")
     print("-" * 74)
     print(f"{'对级 bootstrap（原版, eval_tracks 同款）':<34s} | "
           f"{len(cs_pair):>4d} | {np.median(cs_pair):>5.0f} | "
@@ -410,8 +425,8 @@ def main():
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     fig, ax = plt.subplots(figsize=(9, 5))
-    bins = np.linspace(min(cs_pair.min(), cs_seg.min()) - 5,
-                       max(cs_pair.max(), cs_seg.max()) + 5, 60)
+    plotted = np.concatenate([a for a in (cs_pair, cs_seg, cs_blk_main) if a is not None and len(a)])
+    bins = np.linspace(plotted.min() - 5, plotted.max() + 5, 60)
     ax.hist(cs_pair, bins=bins, alpha=0.6, density=True,
             label=f"pair-level CI [{lo_p:.0f},{hi_p:.0f}]")
     ax.hist(cs_seg, bins=bins, alpha=0.6, density=True,
@@ -419,7 +434,7 @@ def main():
     if cs_blk_main is not None:
         lo_b, hi_b = _ci(cs_blk_main)
         ax.hist(cs_blk_main, bins=bins, alpha=0.45, density=True,
-                label=f"time-block (2T) CI [{lo_b:.0f},{hi_b:.0f}]")
+                label=f"median-time groups (2T), weight sensitivity [{lo_b:.0f},{hi_b:.0f}]")
     ax.axvline(c2, color="k", lw=1.5, label=f"Euler c_E={c2:.0f}")
     ax.axvline(ref["c_stokes"], color="g", ls="--", lw=1.2,
                label=f"3rd Stokes {ref['c_stokes']:.0f}")
@@ -430,7 +445,8 @@ def main():
     ax.set_title("bootstrap distributions of Euler cross-spectral c_E")
     ax.legend()
     fig.tight_layout()
-    png = os.path.join(OUT, "eval_c_block_bootstrap.png")
+    png = args.output
+    os.makedirs(os.path.dirname(os.path.abspath(png)), exist_ok=True)
     fig.savefig(png, dpi=140)
     print(f"[输出] {png}")
 

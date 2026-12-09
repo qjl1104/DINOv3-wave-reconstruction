@@ -16,7 +16,6 @@
 import os
 import sys
 import glob
-import pickle
 import importlib.util
 
 import cv2
@@ -26,7 +25,7 @@ from scipy.ndimage import label as ndlabel
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 spec = importlib.util.spec_from_file_location(
-    "det_v3", os.path.join(HERE, "02c_detection_v3_localmax.py"))
+    "det_v3", os.path.join(HERE, "02c_detection_v3_hires_exp.py"))
 det = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(det)
 
@@ -37,9 +36,6 @@ DIM_C = 200.0       # ④暗点形状闸的对比度窗口上限
 CIRC_TH = 0.70
 CONV_TH = 0.85
 S = det.HIRES_SCALE
-
-OUT = os.path.join(ROOT, "data/detections/detections_right_v3h2.pkl")
-
 
 def filter_m(rect_h, pts, meta):
     """M 配方过滤，返回 (pts, meta) 子集。"""
@@ -108,11 +104,7 @@ def main():
 
     counts = np.array([len(d) for d in dets])
     print(f"right: mean={counts.mean():.0f} min={counts.min()} max={counts.max()}")
-    with open(OUT, "wb") as fp:
-        pickle.dump(dets, fp)
-    with open(OUT.replace("_v3h2.pkl", "_v3h2_meta.pkl"), "wb") as fp:
-        pickle.dump(metas, fp)
-    print("saved", OUT)
+    det.save_detections(ROOT, "right", "v3h2", max_frames, dets, metas)
 
 
 if __name__ == "__main__":

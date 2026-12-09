@@ -1,4 +1,4 @@
-# particle_processing/02c_detection_v3_localmax.py
+# particle_processing/02c_detection_v3_hires_exp.py
 """
 v3 检测器：白顶帽 + 局部极大值 + 分水岭拆分 + 亚像素质心。直接作用于原始图像。
 
@@ -25,13 +25,19 @@ v3 检测器：白顶帽 + 局部极大值 + 分水岭拆分 + 亚像素质心�
   实现：每帧先按标定 remap 矫正（不做 CLAHE——预处理右图正是被它毁掉），
   再顶帽+检测。原始图直接检测会与生产链坐标系错位（中位 24px）。
 
-输出 data/detections/detections_{side}_v3.pkl（与 v1/v2 同构 list[list[(x,y)]]）
-   和 detections_{side}_v3_meta.pkl（每点 area/peak/contrast/big_comp）。
-用法：../.venv_fs/Scripts/python.exe 02c_detection_v3_localmax.py [left|right|both] [帧数上限]
+输出 data/detections/detections_{side}_v3h.pkl（与 v1/v2 同构 list[list[(x,y)]]）
+   和 detections_{side}_v3h_meta.pkl（每点 area/peak/contrast/big_comp）。
+用法：../.venv_fs/Scripts/python.exe 02c_detection_v3_hires_exp.py [left|right|both] [帧数上限]
 """
 import os
-import pickle
 import sys
+
+try:
+    from particle_processing.detection_output import save_detections
+except ModuleNotFoundError as exc:
+    if exc.name != "particle_processing":
+        raise
+    from detection_output import save_detections  # direct script entry point
 
 import cv2
 import numpy as np
@@ -230,7 +236,7 @@ def filter_hires(rect_hires, pts, meta):
 def run_side(side, max_frames=None):
     import glob
     calib = np.load(CALIB)
-    hires = np.load(HIRES_CALIB) if (HIRES_ON and os.path.exists(HIRES_CALIB)) else None
+    hires = np.load(HIRES_CALIB) if HIRES_ON else None
     if hires is not None:
         map1, map2 = hires[f"map1_{side}"], hires[f"map2_{side}"]
         print(f"  {side}: 高清 map 检测（SCALE={HIRES_SCALE}，对比度+形状坏点过滤）")
@@ -274,12 +280,7 @@ def run_side(side, max_frames=None):
 
     counts = np.array([len(d) for d in dets])
     print(f"{side}: mean={counts.mean():.0f} min={counts.min()} max={counts.max()}")
-    out = os.path.join(ROOT, f"data/detections/detections_{side}_v3.pkl")
-    with open(out, "wb") as fp:
-        pickle.dump(dets, fp)
-    with open(out.replace("_v3.pkl", "_v3_meta.pkl"), "wb") as fp:
-        pickle.dump(metas, fp)
-    print(f"saved {out}")
+    save_detections(ROOT, side, "v3h" if HIRES_ON else "v3h_original_scale", max_frames, dets, metas)
 
 
 if __name__ == "__main__":

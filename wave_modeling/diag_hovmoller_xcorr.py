@@ -28,7 +28,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from run_real_pinn import FPS, C_THEORY, OUT, prepare_data  # noqa: E402
+from run_real_pinn import FPS, C_THEORY, OUT, PKL, checkpoint_basis, elevation_sign, prepare_data  # noqa: E402
 
 F_WAVE = 0.79          # 规则波频率 Hz（论文）
 T_WAVE = 1.0 / F_WAVE  # 周期 s
@@ -65,7 +65,7 @@ def _bin2d(pts, u_edges, t_edges):
     return H, Cnt
 
 
-def diag_hovmoller(series, allpts):
+def diag_hovmoller(series, allpts, ck=None, model_to_up=1.0):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -100,11 +100,9 @@ def diag_hovmoller(series, allpts):
 
     # ---- PINN 预测场（同一网格，v=v_med / u=u_med 截面）----
     Pu = Pv = None
-    ckpt_path = os.path.join(OUT, "pinn_real.pt")
-    if os.path.exists(ckpt_path):
+    if ck is not None:
         import torch
         from pinn_v2 import PINNWaveV2
-        ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         # 模型在传播坐标系 (ξ,ζ) 上训练：物理 (u,v) 查询点须先右乘 rot.T
         # （与 final_visualize.py / verify_results.py 同一约定）；
         # 旧 checkpoint 无 rot 键（方向先验引入前训练）时退化为单位阵。
@@ -121,13 +119,13 @@ def diag_hovmoller(series, allpts):
                        np.tile(tc, len(uc))]
             qu[:, :2] = qu[:, :2] @ rot.T   # (u,v) → (ξ,ζ)
             Pu = model.predict(torch.tensor(qu, dtype=torch.float32)
-                               ).numpy().reshape(len(uc), len(tc))
+                               ).numpy().reshape(len(uc), len(tc)) * model_to_up
             qv = np.c_[np.full(vc.size * len(tc), u_med),
                        np.repeat(vc, len(tc)),
                        np.tile(tc, len(vc))]
             qv[:, :2] = qv[:, :2] @ rot.T   # (u,v) → (ξ,ζ)
             Pv = model.predict(torch.tensor(qv, dtype=torch.float32)
-                               ).numpy().reshape(len(vc), len(tc))
+                               ).numpy().reshape(len(vc), len(tc)) * model_to_up
         # 数据面板与预测面板在有效格上的相关（检验 PINN 是否复现数据结构）
         m = ~np.isnan(Hu)
         if m.sum() > 10:
@@ -545,15 +543,18 @@ def diag_xcorr(series):
 
 def main():
     os.makedirs(OUT, exist_ok=True)
-    basis = None
+    basis, ck, sign = None, None, 1.0
     ckpt_path = os.path.join(OUT, "pinn_real.pt")
     if os.path.exists(ckpt_path):
         import torch
         ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        if "pca_vt" in ck:
-            basis = (ck["plane_centroid"], ck["pca_vt"])
+        basis = checkpoint_basis(ck, PKL)
+        sign = elevation_sign(basis[0], basis[1][2])
     series, allpts, _ = prepare_data(basis=basis)
-    diag_hovmoller(series, allpts)
+    allpts[:, 2] *= sign
+    for s in series:
+        s[:, 2] *= sign
+    diag_hovmoller(series, allpts, ck, sign)
     diag_xcorr(series)
 
 

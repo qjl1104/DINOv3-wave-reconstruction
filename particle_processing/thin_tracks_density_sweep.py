@@ -1,49 +1,29 @@
 # particle_processing/thin_tracks_density_sweep.py
-"""
-轨迹级抽稀扫描（物理稀疏模型："少撒粒子"=整标记移除，不打断跟踪，只考验匹配）。
+"""Re-run stereo matching after subsampling tracks.
 
-与 thin_density_sweep.py（可见性模型：逐帧 Bernoulli 抽稀检测点）互补：
-本脚本从 canonical 2D 轨迹 + DINO 描述子出发，按保留概率 p 随机丢【整条】
-轨迹，重跑匹配与评估。无跟踪/DINO 重算，单档 ~1-5 分钟。
-
-口径：左右两侧独立抽稀（同 seed、独立随机流），同一物理粒子须两侧都存活才
-能配上 → 有效物理密度 q = p²。汇总以 q 为横轴。
-
-正确性前提（已验证 2026-08-05）：desc pkl 是与轨迹列表 1:1 对齐的
-list[dict{frame: (768,) fp32}]，且每条 desc 的帧键是对应轨迹 points 帧键的
-子集（双侧全量核验 0 错位）→ 同一掩码同时过滤两列表即保持一致。
-p=1.0（不抽）必须复现 canonical（见 CANON_* 常量），否则
-status=validation_failed 并整体停止（说明 desc 过滤错位）。
-
-产物（全部新路径，canonical 只读）：
-  data/trajectories/thin_traj/trajectories_2d_{side}_v3nf_thintraj{pct}_s{seed}.pkl
-  DINOv3/desc_thintraj{pct}_s{seed}_{side}.pkl
-  data/trajectories/thin_traj/trajectories_3d_thintraj{pct}_s{seed}.pkl
-  wave_modeling/real_run/thin_traj_density_sweep_results.csv（逐档追加）
-  wave_modeling/real_run/thin_traj_density_sweep_stages.log
-  wave_modeling/real_run/eval_c_block_bootstrap_thintraj{pct}_s{seed}.png
-  （bootstrap 脚本固定覆盖 real_run/eval_c_block_bootstrap.png：
-    备份→改名→恢复护栏，与上一轮相同）
-
-幂等：CSV 已有该 (p,seed) 的 ok 行且 3D 产物在 → 整档跳过；抽稀子集已存在
-→ 跳过重写。中断后重跑本脚本即续跑。
-
-用法：
-  ../.venv_fs/Scripts/python.exe thin_tracks_density_sweep.py              # 全部档位
-  ../.venv_fs/Scripts/python.exe thin_tracks_density_sweep.py --p 0.5 --seeds 1
+The default segments mode samples jump-cut fragments independently per camera.
+q=p² is the nominal joint retention of one left/right fragment pair. In
+matched-particles mode one shared draw retains all fragments on both sides
+of a reference ID cluster, with q=p. Only source IDs linked by accepted
+reference stereo matches are eligible. Neither experiment measures image area.
+Cached stages and completed rows bind the selected archives, code and outputs by SHA-256.
 """
 
 import argparse
-import csv
 import os
 import pickle
-import re
-import shutil
 import subprocess
 import sys
 import time
 
 import numpy as np
+
+if __package__:
+    from . import sweep_cache as cache
+    from .archive_pairs import file_sha256, writer_lock
+else:
+    import sweep_cache as cache
+    from archive_pairs import file_sha256, writer_lock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -53,8 +33,7 @@ ENV = dict(os.environ, PYTHONIOENCODING="utf-8")
 CANON_TRAJ = {s: os.path.join(ROOT, "data", "trajectories",
                               f"trajectories_2d_{s}_v3nf_jumpcut.pkl")
               for s in ("left", "right")}
-CANON_DESC = {s: os.path.join(ROOT, "DINOv3", f"desc_v3nftracks_{s}.pkl")
-              for s in ("left", "right")}
+REFERENCE_3D = os.path.join(ROOT, "data", "trajectories", "trajectories_3d_v3nf_hung_dino.pkl")
 THIN_DIR = os.path.join(ROOT, "data", "trajectories", "thin_traj")
 DINO_DIR = os.path.join(ROOT, "DINOv3")
 CSV_PATH = os.path.join(ROOT, "wave_modeling", "real_run",
@@ -67,28 +46,28 @@ LOG_PATH = os.path.join(ROOT, "wave_modeling", "real_run",
 ALL_COMBOS = [(1.0, [1]), (0.5, [1, 2, 3]), (0.25, [1, 2, 3]), (0.1, [1, 2, 3, 4, 5]),
               (0.05, [1, 2, 3]), (0.01, [1, 2, 3])]
 
-# canonical 基线（2026-12-08 零先验自动视差平面版，eval 口径），p=1.0 校验锚
-# （旧锚 936/374018/1996 属固定平面基线，其扫描结果已归档至
-#   real_run/_thin_traj_fixed_plane_20261208/）
-CANON_SEG, CANON_PTS, CANON_C = 937, 375174, 1996
-
 CSV_FIELDS = ["p", "q", "seed", "n_traj_left", "n_traj_right",
               "n_3d_seg", "n_3d_pts", "eta_std_mm", "peak_rate_pct", "n_ge100",
-              "c_mm_s", "ci_lo", "ci_hi", "status", "elapsed_s", "note"]
+              "c_mm_s", "ci_lo", "ci_hi", "status", "elapsed_s", "note", "mode", "reference_3d",
+              "reference_sha256", "input_sha256", "output_sha256"]
 
-_cache = {}  # side -> (trajs, desc)，canonical 只加载一次
+_cache = {}  # side -> canonical jump-cut fragments
 
 
 def pct(p):
-    return str(int(round(p * 100)))
+    if not np.isfinite(p) or not 0 <= p <= 1:
+        raise ValueError("p must be finite and in [0, 1]")
+    percent = round(p * 100)
+    return str(percent) if p == percent / 100 else "p" + repr(float(p))
 
 
-def tag_of(p, seed):
-    return f"thintraj{pct(p)}_s{seed}"
+def tag_of(p, seed, mode="segments"):
+    prefix = "thintraj" if mode == "segments" else "thinparticle"
+    return f"{prefix}{pct(p)}_s{seed}"
 
 
-def paths(p, seed):
-    tag = tag_of(p, seed)
+def paths(p, seed, mode="segments"):
+    tag = tag_of(p, seed, mode)
     traj = {s: os.path.join(THIN_DIR, f"trajectories_2d_{s}_v3nf_{tag}.pkl")
             for s in ("left", "right")}
     desc = {s: os.path.join(DINO_DIR, f"desc_{tag}_{s}.pkl")
@@ -119,15 +98,45 @@ def load_canonical():
         print(f"[加载] {s}: {len(trajs)} 条轨迹", flush=True)
 
 
-def newest_mtime(ps):
-    return max(os.path.getmtime(x) for x in ps if os.path.exists(x)) if any(
-        os.path.exists(x) for x in ps) else 0
+def read_cluster_membership():
+    """Assign both cameras' pre-cut track IDs to the reference stereo clusters."""
+    sys.path.insert(0, os.path.join(ROOT, "wave_modeling"))
+    from eval_c_block_bootstrap import clusters_from_ids
+    from archive_pairs import load_pair
+
+    _, pairs = load_pair(REFERENCE_3D, "_ids")
+    clusters = clusters_from_ids(pairs, np.arange(len(pairs)))
+    if clusters is None or len(clusters) == 0:
+        raise ValueError("An aligned, nonempty reference stereo ID sidecar is required")
+    membership = {}
+    for side_index, side in enumerate(("left", "right")):
+        labels = {pair[side_index]: group for pair, group in zip(pairs, clusters)}
+        source_ids = [getattr(t, "orig_id", t.id) for t in _cache[side]]
+        if not labels.keys() <= set(source_ids):
+            raise ValueError(f"{side}: reference IDs do not match input trajectories")
+        membership[side] = np.array([labels.get(key, -1) for key in source_ids], dtype=int)
+        print(f"[matched-particles] {side}: reference-linked fragments "
+              f"{sum(membership[side] >= 0)}/{len(source_ids)}")
+    print(f"[matched-particles] {len(set(clusters))} reference stereo ID clusters")
+    return membership, len(set(clusters))
 
 
-def stale(outputs, inputs):
-    if not all(os.path.exists(o) for o in outputs):
-        return True
-    return min(os.path.getmtime(o) for o in outputs) < newest_mtime(inputs)
+def match_dependencies():
+    return [os.path.join(HERE, n + ".py")
+            for n in ("rematch_rectified", "rematch_dino_common", "rematch_dino_v2")] + [
+                os.path.join(ROOT, "camera_calibration", "params", "stereo_calib_params_from_matlab_full.npz")]
+
+
+def provenance(mode):
+    sources = list(CANON_TRAJ.values()) + [__file__, os.path.join(HERE, "sweep_cache.py"),
+                                            os.path.join(HERE, "archive_pairs.py")]
+    if mode == "matched-particles":
+        sources += [REFERENCE_3D, os.path.splitext(REFERENCE_3D)[0] + "_ids.pkl",
+                    os.path.join(ROOT, "wave_modeling", "eval_c_block_bootstrap.py")]
+    cohort = cache.digest(mode, cache.input_digest(sources))
+    match = cache.digest(cohort, cache.input_digest(match_dependencies()))
+    scoring = cache.digest(match, cache.input_digest(cache.METRIC_FILES))
+    return cohort, match, scoring
 
 
 def log_full(text):
@@ -153,199 +162,164 @@ def run_stage(stage, cmd, cwd):
     return r.returncode == 0, out
 
 
-def parse_eval(stdout):
-    r = {"n_3d_seg": None, "n_3d_pts": None, "eta_std_mm": None,
-         "peak_rate_pct": None, "n_ge100": None, "c_mm_s": None}
-    m = re.search(r"\[量\] 片段 (\d+) 条", stdout)
-    if m:
-        r["n_3d_seg"] = int(m.group(1))
-    m = re.search(r"总点 (\d+)", stdout)
-    if m:
-        r["n_3d_pts"] = int(m.group(1))
-    m = re.search(r"η std = ([\d.]+) mm", stdout)
-    if m:
-        r["eta_std_mm"] = float(m.group(1))
-    m = re.search(r"≥100帧片段 (\d+) 条 \| 主峰 0\.79±0\.1Hz 比例 (\d+)%", stdout)
-    if m:
-        r["n_ge100"] = int(m.group(1))
-        r["peak_rate_pct"] = int(m.group(2))
-    m = re.search(r"\[相\] c = (\d+) mm/s", stdout)
-    if m:
-        r["c_mm_s"] = int(m.group(1))
-    return r
-
-
-def parse_bootstrap(stdout):
-    """优先取物理粒子级 cluster bootstrap 的 CI（跳切伪重复已合并），缺失时回退片段级。"""
-    for name in ("粒子级 cluster bootstrap", "片段级 cluster bootstrap"):
-        m = re.search(name + r"\s*\|\s*(\d+)\s*\|\s*([\d.]+)\s*\|"
-                      r"\s*([\d.]+)\s*\|\s*([\d.]+)", stdout)
-        if m:
-            return float(m.group(3)), float(m.group(4))
-    return None, None
-
-
-def csv_done():
-    done = set()
-    if os.path.exists(CSV_PATH):
-        with open(CSV_PATH, newline="", encoding="utf-8") as f:
-            for row in csv.DictReader(f):
-                if row.get("status") == "ok":
-                    done.add((float(row["p"]), int(row["seed"])))
-    return done
-
-
 def append_row(row):
-    new = not os.path.exists(CSV_PATH)
-    with open(CSV_PATH, "a", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
-        if new:
-            w.writeheader()
-        w.writerow({k: ("" if row.get(k) is None else row.get(k, ""))
-                    for k in CSV_FIELDS})
-    print(f"[CSV] 已追加 p={row['p']} s={row['seed']} status={row['status']}",
-          flush=True)
+    cache.append_row(CSV_PATH, CSV_FIELDS, row)
+    print(f"[CSV] p={row['p']} s={row['seed']} status={row['status']}", flush=True)
 
 
-def run_combo(p, seed):
-    tag = tag_of(p, seed)
+def run_combo(p, seed, mode, membership, fingerprints, reference_hash=""):
+    tag = tag_of(p, seed, mode)
     label = f"轨迹抽稀 p={p} seed={seed}"
-    traj, desc, t3d = paths(p, seed)
-    row = {"p": p, "q": round(p * p, 6), "seed": seed,
+    traj, _, t3d = paths(p, seed, mode)
+    row = {"p": p, "q": float(format(p * p, ".15g")) if mode == "segments" else p, "seed": seed,
            "status": "ok", "note": ""}
+    cohort, match, scoring = fingerprints
+    row.update(mode=mode, reference_3d=REFERENCE_3D if reference_hash else "",
+               reference_sha256=reference_hash, input_sha256=scoring)
     t_combo = time.time()
 
     def fail(stage, note=""):
         row["status"] = f"failed@{stage}"
-        row["note"] = note.replace("\n", " ")[:200]
+        row["note"] = (row["note"] + " " + note.replace("\n", " ")).strip()[:350]
         row["elapsed_s"] = round(time.time() - t_combo)
         append_row(row)
         return False
 
     # [1] 轨迹级抽稀子集（p=1.0 直接用 canonical 输入，不落盘）
-    if p >= 1.0:
+    if p == 1 and mode == "segments":
         in_traj = dict(CANON_TRAJ)
         row["n_traj_left"] = len(_cache["left"])
         row["n_traj_right"] = len(_cache["right"])
     else:
         in_traj = traj
+        if mode == "matched-particles":
+            groups, count = membership
+            selected = np.random.default_rng(seed).random(count) < p
+            total = int(selected.sum())
+            row["note"] = f"retained reference clusters {total}/{count}"
         for si, s in enumerate(("left", "right")):
-            if stale([traj[s]], [CANON_TRAJ[s]]):
+            subset_key = cache.digest(cohort, p, seed, s)
+            if not cache.stage_cached([traj[s]], subset_key):
                 trajs = _cache[s]
                 # 同 seed、两侧独立随机流：逐轨迹 Bernoulli(p)
-                rng = np.random.default_rng([seed, si])
-                mask = rng.random(len(trajs)) < p
+                if mode == "segments":
+                    mask = np.random.default_rng([seed, si]).random(len(trajs)) < p
+                else:
+                    covered = groups[s] >= 0
+                    mask = np.zeros(len(trajs), dtype=bool)
+                    mask[covered] = selected[groups[s][covered]]
                 idx = np.flatnonzero(mask)
                 os.makedirs(THIN_DIR, exist_ok=True)
                 with open(traj[s], "wb") as f:
                     pickle.dump([trajs[i] for i in idx], f)
-                print(f"[{tag}/subset] {s}: {len(trajs)} → {len(idx)} 条"
-                      f"（{len(idx) / len(trajs):.3f}）", flush=True)
+                cache.record_stage([traj[s]], subset_key)
+                print(f"[{tag}/subset] {s}: {len(trajs)} → {len(idx)} 条", flush=True)
             else:
                 print(f"[{tag}/subset-{s}] 已缓存且未过期，跳过", flush=True)
             with open(traj[s], "rb") as f:
                 row[f"n_traj_{s}"] = len(pickle.load(f))
 
     # [2] 匈牙利一对一匹配（3 参 --hung-only，不依赖 DINO 描述子）
-    if stale([t3d], list(in_traj.values())):
+    ids = os.path.splitext(t3d)[0] + "_ids.pkl"
+    match_key = cache.digest(match, p, seed)
+    if not cache.stage_cached([t3d, ids], match_key):
         ok, _ = run_stage(f"{tag}/match",
                           [PY, "rematch_dino_v2.py",
                            in_traj["left"], in_traj["right"],
                            t3d, "--hung-only"], HERE)
         if not ok:
             return fail("match")
+        cache.record_stage([t3d, ids], match_key)
     else:
         print(f"[{tag}/match] 已缓存且未过期，跳过", flush=True)
 
-    # [3] 评估（每档必跑，是裁判）
-    ok, out = run_stage(f"{tag}/eval",
-                        [PY, os.path.join(ROOT, "wave_modeling",
-                                          "eval_tracks.py"), t3d, label], ROOT)
-    if not ok:
-        return fail("eval", "eval_tracks 退出非零（可能 3D 片段为空）")
-    row.update(parse_eval(out))
-    if "MAD 剔除后无剩余片段" in out:
-        row["note"] = (row["note"] + " MAD后无片段").strip()
-    if "有效对不足" in out:
-        row["note"] = (row["note"] + " c有效对不足").strip()
-
-    # [4] c 的诚实 CI（备份→改名→恢复护栏，保护 canonical 审计图）
-    bs_png = os.path.join(ROOT, "wave_modeling", "real_run",
-                          "eval_c_block_bootstrap.png")
-    bs_bak = bs_png + ".bak_thin_traj_sweep"
-    had_png = os.path.exists(bs_png)
-    if had_png:
-        shutil.copy2(bs_png, bs_bak)
-    ok, out = run_stage(f"{tag}/c-ci",
-                        [PY, os.path.join(ROOT, "wave_modeling",
-                                          "eval_c_block_bootstrap.py"), t3d], ROOT)
-    if os.path.exists(bs_png):
-        os.replace(bs_png, bs_png.replace(".png", f"_{tag}.png"))
-    if had_png:
-        shutil.move(bs_bak, bs_png)
-    if ok:
-        lo, hi = parse_bootstrap(out)
-        row["ci_lo"], row["ci_hi"] = lo, hi
-        if lo is None:
-            row["note"] = (row["note"] + " CI解析失败").strip()
-    else:
-        row["note"] = (row["note"] + " bootstrap失效").strip()
-
+    row["output_sha256"] = cache.output_digest([t3d, ids])
+    if p == 1 and mode == "segments":
+        # Compare arrays (including frames and order), independently of estimator
+        # revisions or changes to the canonical track count.
+        with open(REFERENCE_3D, "rb") as inp, open(t3d, "rb") as out:
+            expected, actual = pickle.load(inp), pickle.load(out)
+        if len(actual) != len(expected) or not all(
+            np.array_equal(a, b) for a, b in zip(expected, actual)
+        ):
+            return fail("validation", f"p=1 results differ from reference {REFERENCE_3D}")
+        print(f"[校验通过] p=1 逐段复现参考轨迹：{len(expected)}", flush=True)
+    try:
+        cache.evaluate_trial(row, t3d, tag, label, os.path.dirname(CSV_PATH), PY, run_stage)
+    except (RuntimeError, ValueError) as exc:
+        return fail("metrics", str(exc))
     row["elapsed_s"] = round(time.time() - t_combo)
     append_row(row)
-    print(f"[{tag}] 档位完成，用时 {row['elapsed_s']}s", flush=True)
-
-    # p=1.0 一致性校验：必须逐位复现 canonical，否则停止（desc 对齐错位）
-    if p >= 1.0:
-        good = (row["n_3d_seg"] == CANON_SEG and row["n_3d_pts"] == CANON_PTS
-                and row["c_mm_s"] == CANON_C)
-        if not good:
-            append_row({"p": p, "q": 1.0, "seed": seed,
-                        "status": "validation_failed",
-                        "note": f"期望 {CANON_SEG}/{CANON_PTS}/{CANON_C}，"
-                                f"实得 {row['n_3d_seg']}/{row['n_3d_pts']}/{row['c_mm_s']}",
-                        "elapsed_s": 0})
-            sys.exit("[校验失败] p=1.0 未复现 canonical，停止全部档位，"
-                     "请检查 desc 对齐")
-        print("[校验通过] p=1.0 复现 canonical："
-              f"{CANON_SEG} 段 / {CANON_PTS} 点 / c={CANON_C}", flush=True)
     return True
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    global THIN_DIR, CSV_PATH, LOG_PATH, REFERENCE_3D
+    ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--p", type=float, default=None)
     ap.add_argument("--seeds", type=int, nargs="*", default=None)
+    ap.add_argument("--mode", choices=("segments", "matched-particles"), default="segments")
+    ap.add_argument("--reference-3d", default=REFERENCE_3D,
+                    help="Reference for the p=1 segment check or (with its _ids sidecar) the shared particle cohort")
+    ap.add_argument("--output-dir", help="Put scan archives, CSV, log and figures in this directory")
     args = ap.parse_args()
+    if args.p is not None and not 0 <= args.p <= 1:
+        ap.error("--p must be finite and in [0, 1]")
+    if args.seeds is not None and any(seed < 0 for seed in args.seeds):
+        ap.error("seeds must be nonnegative")
+    reference = os.path.abspath(args.reference_3d)
+    uses_reference = args.mode == "matched-particles" or args.p in (None, 1)
+    if args.mode == "matched-particles":
+        CSV_PATH = CSV_PATH.replace("thin_traj_", "thin_particle_")
+        LOG_PATH = LOG_PATH.replace("thin_traj_", "thin_particle_")
+    if args.output_dir:
+        THIN_DIR = os.path.abspath(args.output_dir)
+        CSV_PATH = os.path.join(THIN_DIR, os.path.basename(CSV_PATH))
+        LOG_PATH = os.path.join(THIN_DIR, os.path.basename(LOG_PATH))
+    elif uses_reference and os.path.normcase(REFERENCE_3D) != os.path.normcase(reference):
+        ap.error("use --output-dir for a noncanonical reference")
+    REFERENCE_3D = reference
+    os.makedirs(os.path.dirname(CSV_PATH), exist_ok=True)
 
     os.makedirs(THIN_DIR, exist_ok=True)
     load_canonical()
-    done = csv_done()
-    if args.p is not None and args.seeds:
-        if (1.0, 1) not in done:
-            sys.exit("[拒绝] 请先跑 p=1.0 锚点校验（不带 --p/--seeds），再单独补档")
-        combos = [(args.p, s) for s in args.seeds]
+    fingerprints = provenance(args.mode)
+    membership = read_cluster_membership() if args.mode == "matched-particles" else None
+    if args.p is not None:
+        seeds = args.seeds or dict(ALL_COMBOS).get(args.p, [1])
+        combos = [(args.p, seed) for seed in seeds]
     else:
-        combos = [(p, s) for p, seeds in ALL_COMBOS for s in seeds
-                  if (args.p is None or abs(p - args.p) < 1e-9)
-                  and (args.seeds is None or s in args.seeds)]
+        combos = [(p, seed) for p, seeds in ALL_COMBOS for seed in (args.seeds or seeds)]
+    reference_hash = file_sha256(REFERENCE_3D) if uses_reference else ""
     print(f"计划档位：{[(p, s) for p, s in combos]}", flush=True)
     t_all = time.time()
+    failed = False
     for p, seed in combos:
-        _, _, t3d = paths(p, seed)
-        if (p, seed) in done and os.path.exists(t3d):
-            print(f"\n[p={p} s={seed}] CSV 已有 ok 行且 3D 产物在，整档跳过",
-                  flush=True)
-            continue
-        try:
-            run_combo(p, seed)
-        except SystemExit:
-            raise
-        except Exception as e:  # 单档异常不中止后续档
-            print(f"[p={p} s={seed}] 未捕获异常：{e!r}，继续下一档", flush=True)
-            append_row({"p": p, "q": round(p * p, 6), "seed": seed,
-                        "status": "failed@exception",
-                        "note": repr(e)[:200], "elapsed_s": 0})
+        # Subsampled independent fragments never read a reference 3D reconstruction.
+        check_hash = reference_hash if p == 1 or args.mode == "matched-particles" else ""
+        subset, _, t3d = paths(p, seed, args.mode)
+        outputs = [t3d, os.path.splitext(t3d)[0] + "_ids.pkl"]
+        with writer_lock(CSV_PATH):
+            row = cache.completed_rows(CSV_PATH, fingerprints[2]).get((p, seed))
+            subsets_current = p == 1 and args.mode == "segments" or all(
+                cache.stage_cached([path], cache.digest(fingerprints[0], p, seed, side))
+                for side, path in subset.items())
+            if (row and row.get("reference_sha256", "") == check_hash and subsets_current
+                    and cache.stage_cached(outputs, cache.digest(fingerprints[1], p, seed),
+                                           expected_output=row["output_sha256"])):
+                print(f"[p={p} s={seed}] 当前配置和产物已缓存", flush=True)
+                continue
+            try:
+                if not run_combo(p, seed, args.mode, membership, fingerprints, check_hash):
+                    failed = True
+            except Exception as exc:
+                failed = True
+                append_row({"p": p, "q": p*p if args.mode == "segments" else p, "seed": seed,
+                            "mode": args.mode, "reference_3d": REFERENCE_3D if check_hash else "",
+                            "reference_sha256": check_hash, "input_sha256": fingerprints[2],
+                            "status": "failed@exception", "note": repr(exc)[:350], "elapsed_s": 0})
+    if failed:
+        raise SystemExit(1)
     print(f"\n全部计划档位结束，总用时 {(time.time() - t_all) / 60:.1f} 分钟",
           flush=True)
 

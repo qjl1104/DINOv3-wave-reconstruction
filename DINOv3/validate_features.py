@@ -19,7 +19,6 @@ DINOv3 特征区分度验证脚本
 
 import os
 import sys
-import glob
 import gc
 
 import numpy as np
@@ -32,12 +31,13 @@ from tqdm import tqdm
 from scipy.spatial.distance import cdist
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from dense_cache import DenseFeatureCache, load_dense_frame
 from config import Config
 
 
 def load_cache(cache_path):
     """加载缓存文件，返回特征图、关键点、灰度图。"""
-    c = torch.load(cache_path, map_location='cpu', weights_only=False)
+    c = load_dense_frame(cache_path)
     feat_l = c['feat_left'].float()   # [C, Hf, Wf]
     feat_r = c['feat_right'].float()
     kp_l = c['keypoints_left']        # [N, 2]
@@ -290,8 +290,9 @@ def analyze_density_discriminability(feat_l, kp_l, patch_size=16):
 
 def main():
     cfg = Config()
-    cache_dir = cfg.FEATURE_CACHE_DIR
-    cache_files = sorted(glob.glob(os.path.join(cache_dir, "*.pt")))
+    cache = DenseFeatureCache(cfg)
+    cache_dir = cache.directory
+    cache_files = cache.files()
 
     if not cache_files:
         print("[错误] 未找到缓存文件，请先运行 precompute_cache.py")
