@@ -1,4 +1,10 @@
 # wave_modeling/06_data_preparation.py
+"""
+[已废弃 / DEPRECATED] 2026-06 早期草稿，不在生产路径上，请勿使用！
+已知逻辑缺陷：将 4 列 (frame, X, Y, Z) 误作 3 列、用 enumerate 代替真实帧号、
+把 p[1](Y) 误作波面高程且 xyt 构造嵌套维度有误。
+正式生产数据准备请使用 wave_modeling/run_real_pinn.py 中的 prepare_data / prepare_data_split。
+"""
 import numpy as np
 import pickle
 import torch

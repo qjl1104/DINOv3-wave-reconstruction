@@ -493,7 +493,9 @@ class SJTURegularAdapter:
         v_mm = pts[:, 1]
         eta = pts[:, 2]
         fr = np.round(pts[:, 3] * 50.0).astype(int)
-        # Strictly project onto static mean plane (eta = 0) -> zero height parallax leakage
+        # Project onto static mean plane (eta = 0). NOTE(2026-12-09 audit): this removes parallax from the
+        # query coordinate itself, but the marker still appears at proj(xyz) in the image, offset from the query
+        # by an amount linear in eta -> implicit-stereo geometric leakage (see audit_geometric_leak.py).
         xyz_p = self.c0[None, :] + u_mm[:, None] * self.e1[None, :] + v_mm[:, None] * self.e2[None, :]
         uvR = self.project_right(xyz_p)
         ok = (

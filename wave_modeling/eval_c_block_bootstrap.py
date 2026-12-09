@@ -46,19 +46,64 @@ SEED_BLK = 20260731
 
 
 def build_pairs_full(pkl_path):
-    """统一复用 compute_cross_spectral（窗口内平均位置 + 欧拉参考系）。"""
+    """统一复用 compute_cross_spectral（窗口内平均位置 + 欧拉参考系）。
+    额外返回 cs_out["src_idx"]：每条互谱片段对应的原 3D pkl 索引（与
+    load_series→MAD→_frag_series_xy 的过滤链逐步同源）。"""
+    import pickle
+    with open(pkl_path, "rb") as f:
+        raw = pickle.load(f)
+    src = [i for i, t in enumerate(raw) if len(t) >= 30]   # = load_series(min_len=30)
     series = load_series(pkl_path)
+    assert len(series) == len(src)
     allpts = np.vstack(series)
     eta = allpts[:, 2]
     mad = 1.4826 * np.median(np.abs(eta - np.median(eta)))
     thr = 5 * max(mad, 1e-6)
     series = [s[np.abs(s[:, 2] - np.median(eta)) < thr] for s in series]
-    series = [s for s in series if len(s) > 0]
+    keep = [k for k, s in enumerate(series) if len(s) > 0]
+    series = [series[k] for k in keep]
+    src = [src[k] for k in keep]
     if not series:
         raise RuntimeError("MAD 剔除后无剩余片段")
     for s in series:
         s[:, 2] -= np.median(s[:, 2])
-    return compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP)
+    out = compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP)
+    out["src_idx"] = np.array([i for i, s in zip(src, series) if len(s) >= 30], dtype=int)
+    assert len(out["src_idx"]) == len(out["frags"])
+    return out
+
+
+def particle_clusters(pkl_path, src_idx):
+    """读匹配边车文件 *_ids.pkl（每条 3D 片段的左/右跳切前原始跟踪 ID），
+    以并查集把共享任一侧原始轨迹的片段归为同一物理粒子。
+    返回每条互谱片段的粒子簇编号；无边车文件或长度不符时返回 None。"""
+    import pickle
+    ids_pkl = os.path.splitext(pkl_path)[0] + "_ids.pkl"
+    if not os.path.exists(ids_pkl):
+        return None
+    with open(ids_pkl, "rb") as f:
+        ids = pickle.load(f)
+    with open(pkl_path, "rb") as f:
+        n_traj = len(pickle.load(f))
+    if len(ids) != n_traj:
+        print(f"[警告] {ids_pkl} 长度 {len(ids)} 与 3D 片段数 {n_traj} 不符，跳过粒子级 bootstrap")
+        return None
+    parent = {}
+
+    def find(x):
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for a, b in ids:
+        ra, rb = find(("L", a)), find(("R", b))
+        if ra != rb:
+            parent[ra] = rb
+    roots = [find(("L", ids[i][0])) for i in src_idx]
+    _, clus = np.unique([f"{r[0]}{r[1]}" for r in roots], return_inverse=True)
+    return clus.astype(int)
 
 
 def build_pairs(pkl_path):
@@ -115,17 +160,25 @@ def _fit_with_multiplicity(tau_u, pairs, seg_cnt):
     return c
 
 
-def bootstrap_segment(tau_u, pairs, n_seg, n_rep, seed):
-    """片段级 cluster bootstrap：有放回抽 n_seg 条片段。"""
+def bootstrap_segment(tau_u, pairs, n_seg, n_rep, seed, clus_of_seg=None):
+    """片段级 cluster bootstrap：有放回抽 n_seg 条片段。
+    给定 clus_of_seg（物理粒子簇编号）时改为有放回抽粒子，簇内片段共享重数。"""
     rng = np.random.default_rng(seed)
     out = []
     for _ in range(n_rep):
-        cnt = np.bincount(rng.integers(0, n_seg, size=n_seg),
-                          minlength=n_seg)
+        cnt = _draw_counts(rng, n_seg, clus_of_seg)
         c = _fit_with_multiplicity(tau_u, pairs, cnt)
         if c is not None:
             out.append(c)
     return np.array(out)
+
+
+def _draw_counts(rng, n_seg, clus_of_seg=None):
+    if clus_of_seg is None:
+        return np.bincount(rng.integers(0, n_seg, size=n_seg), minlength=n_seg)
+    n_cl = int(clus_of_seg.max()) + 1
+    ccnt = np.bincount(rng.integers(0, n_cl, size=n_cl), minlength=n_cl)
+    return ccnt[clus_of_seg]
 
 
 def _weighted_median(vals, weights):
@@ -173,15 +226,17 @@ def _precompute_hilbert_slopes(frags, nvec):
     return s_phi, s_xi, drifts
 
 
-def bootstrap_segment_joint(tau_u_L, f_L, frags, nvec, pairs, n_seg, n_rep, seed):
-    """片段级联合 cluster bootstrap：同一次重采样同时传播波数 k 与欧拉频率 f_E 的统计方差。"""
+def bootstrap_segment_joint(tau_u_L, f_L, frags, nvec, pairs, n_seg, n_rep, seed,
+                            clus_of_seg=None):
+    """片段级（或给定 clus_of_seg 时为物理粒子级）联合 cluster bootstrap：
+    同一次重采样同时传播波数 k 与欧拉频率 f_E 的统计方差。"""
     s_phi, s_xi, drifts = _precompute_hilbert_slopes(frags, nvec)
     valid_h = np.isfinite(s_phi) & np.isfinite(s_xi)
     valid_d = np.isfinite(drifts)
     rng = np.random.default_rng(seed)
     cs_out, fe_out = [], []
     for _ in range(n_rep):
-        cnt = np.bincount(rng.integers(0, n_seg, size=n_seg), minlength=n_seg)
+        cnt = _draw_counts(rng, n_seg, clus_of_seg)
         c_L_b = _fit_with_multiplicity(tau_u_L, pairs, cnt)
         if c_L_b is None or c_L_b <= 0:
             continue
@@ -273,6 +328,18 @@ def main():
     cs_joint, fe_joint = bootstrap_segment_joint(
         cs_out["tau_u_L"], f_L, frags, n2, pairs, n_seg, N_BOOT_SEG, SEED_SEG
     )
+    # 物理粒子级：跳切把同一粒子切成多段，片段级重采样会伪重复→CI 偏窄
+    clus = particle_clusters(pkl, cs_out["src_idx"])
+    cs_part = fe_part = cs_part_joint = None
+    if clus is not None:
+        n_cl = int(clus.max()) + 1
+        print(f"[粒子] {n_seg} 条片段归入 {n_cl} 个物理粒子簇（跳切前原始轨迹并查集），"
+              f"多段簇 {(np.bincount(clus) > 1).sum()} 个")
+        cs_part = bootstrap_segment(tau_u, pairs, n_seg, N_BOOT_SEG, SEED_SEG, clus)
+        cs_part_joint, fe_part = bootstrap_segment_joint(
+            cs_out["tau_u_L"], f_L, frags, n2, pairs, n_seg, N_BOOT_SEG, SEED_SEG, clus)
+    else:
+        print("[粒子] 未找到 *_ids.pkl 边车文件，仅给片段级 CI（可能偏窄）")
 
     period_fr = FPS / f_E
     rows = []
@@ -311,6 +378,17 @@ def main():
     for name, n, med, lo, hi in rows:
         print(f"{name:<34s} | {n:>4d} | {med:>5.0f} | "
               f"{lo:>5.0f} | {hi:>5.0f} | {hi - lo:>4.0f}")
+    if cs_part is not None and len(cs_part):
+        lo_c, hi_c = _ci(cs_part)
+        print(f"{'粒子级 cluster bootstrap':<34s} | "
+              f"{len(cs_part):>4d} | {np.median(cs_part):>5.0f} | "
+              f"{lo_c:>5.0f} | {hi_c:>5.0f} | {hi_c - lo_c:>4.0f}")
+    if cs_part_joint is not None and len(cs_part_joint):
+        lo_pj, hi_pj = _ci(cs_part_joint)
+        lo_pf, hi_pf = _ci(fe_part)
+        print(f"{'粒子级联合 bootstrap（含 f_E 方差）':<34s} | "
+              f"{len(cs_part_joint):>4d} | {np.median(cs_part_joint):>5.0f} | "
+              f"{lo_pj:>5.0f} | {hi_pj:>5.0f} | {hi_pj - lo_pj:>4.0f}")
     print("-" * 74)
     deff = ((hi_s - lo_s) / max(hi_p - lo_p, 1e-9)) ** 2
     print(f"[设计效应] 片段级/对级 CI 宽度比 "
@@ -322,6 +400,10 @@ def main():
           if len(cs_joint) else
           f"[结论] c_E 统计不确定度 ≈ ±{(hi_s - lo_s) / 4:.0f} mm/s"
           f"（片段级 95% CI [{lo_s:.0f}, {hi_s:.0f}]，半宽 {(hi_s - lo_s) / 2:.0f}；系统误差另计）")
+    if cs_part_joint is not None and len(cs_part_joint):
+        print(f"[结论-粒子级] c_E 物理粒子级联合(含 f_E) 95% CI [{lo_pj:.0f}, {hi_pj:.0f}]"
+              f"（半宽 {(hi_pj - lo_pj) / 2:.1f}；f_E 95% CI [{lo_pf:.5f}, {hi_pf:.5f}] Hz；"
+              f"仍未含全部片段共享同一段 20s 记录的共模误差，系统误差另计）")
 
     # ---- 图 ----
     import matplotlib

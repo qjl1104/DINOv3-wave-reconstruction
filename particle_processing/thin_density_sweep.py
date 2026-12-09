@@ -169,11 +169,12 @@ def parse_eval(stdout):
 
 
 def parse_bootstrap(stdout):
-    """解析片段级 cluster bootstrap 的 95% CI；失败返回 (None, None)。"""
-    m = re.search(r"片段级 cluster bootstrap\s*\|\s*(\d+)\s*\|\s*([\d.]+)\s*\|"
-                  r"\s*([\d.]+)\s*\|\s*([\d.]+)", stdout)
-    if m:
-        return float(m.group(3)), float(m.group(4))
+    """优先取物理粒子级 cluster bootstrap 的 95% CI，缺失时回退片段级。"""
+    for name in ("粒子级 cluster bootstrap", "片段级 cluster bootstrap"):
+        m = re.search(name + r"\s*\|\s*(\d+)\s*\|\s*([\d.]+)\s*\|"
+                      r"\s*([\d.]+)\s*\|\s*([\d.]+)", stdout)
+        if m:
+            return float(m.group(3)), float(m.group(4))
     return None, None
 
 

@@ -57,8 +57,10 @@ def main():
     traj_pkl = sys.argv[1] if len(sys.argv) > 1 else PKL
     model, ck = load_model()
     rot = ck.get("rot", np.eye(2))
-    # 优先复用训练侧 checkpoint 的 PCA 基底 (c0, vt)，消除全量 PCA 面内 ~4° 旋转错位
-    basis = (ck["plane_centroid"], ck["pca_vt"]) if "pca_vt" in ck else None
+    # 必须复用训练侧 checkpoint 的 PCA 基底 (c0, vt)，禁止静默回退全量 SVD（有符号翻转与 ~4° 旋转错位）
+    if "pca_vt" not in ck or "plane_centroid" not in ck:
+        raise RuntimeError("checkpoint 缺少 pca_vt/plane_centroid，请用当前 run_real_pinn.py 重新生成模型")
+    basis = (ck["plane_centroid"], ck["pca_vt"])
     series, allpts, _ = prepare_data(traj_pkl, basis=basis)
     allpts = allpts.copy()
     allpts[:, :2] = allpts[:, :2] @ rot.T   # 与训练一致的传播坐标系

@@ -25,8 +25,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CSV_PATH = os.path.join(HERE, "real_run", "thin_density_sweep_results.csv")
 OUT_PNG = os.path.join(HERE, "real_run", "thin_density_sweep.png")
 
-# canonical 基线（2026-12-08 物理修复 + 欧拉口径）
-BASE = dict(p=1.0, n_3d_seg=936, n_3d_pts=374018, eta_std_mm=28.80,
+# canonical 基线（2026-12-08 零先验自动视差平面 + 欧拉口径）
+BASE = dict(p=1.0, n_3d_seg=937, n_3d_pts=375174, eta_std_mm=28.79,
             peak_rate_pct=100, c_mm_s=1996, ci_lo=1993, ci_hi=1998)
 
 
@@ -66,7 +66,7 @@ def main():
         return np.array(xs), np.array(ys), np.array(ps), np.array(means)
 
     fig, axes = plt.subplots(2, 2, figsize=(11, 8))
-    fig.suptitle("Particle density thinning sweep (v3 chain, foam preserved)")
+    fig.suptitle("Visibility thinning sweep (per-frame Bernoulli, v3 --no-foam)")
 
     def style(ax, ylabel):
         ax.set_xscale("log")

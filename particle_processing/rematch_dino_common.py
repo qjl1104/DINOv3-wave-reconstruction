@@ -94,12 +94,15 @@ def dino_accept(rows):
     return acc, rej
 
 
-def quality_filter(trajs_3d):
-    """三角化质量过滤：中位深度范围 + 水平跨度上限（防 ID 串接）。"""
-    kept = []
+def quality_filter(trajs_3d, return_mask=False):
+    """三角化质量过滤：中位深度范围 + 水平跨度上限（防 ID 串接）。
+    return_mask=True 时额外返回与输入等长的保留掩码（供片段 ID 边车文件对齐）。"""
+    kept, mask = [], []
     for tr in trajs_3d:
         z_med = np.median(tr[:, 3])
         extent = max(np.ptp(tr[:, 1]), np.ptp(tr[:, 2]))
-        if rr.DEPTH_RANGE[0] <= z_med <= rr.DEPTH_RANGE[1] and extent <= rr.MAX_EXTENT_UV:
+        ok = bool(rr.DEPTH_RANGE[0] <= z_med <= rr.DEPTH_RANGE[1] and extent <= rr.MAX_EXTENT_UV)
+        mask.append(ok)
+        if ok:
             kept.append(tr)
-    return kept
+    return (kept, mask) if return_mask else kept

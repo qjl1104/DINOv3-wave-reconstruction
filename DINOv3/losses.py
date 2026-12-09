@@ -107,6 +107,8 @@ class PINNPhysicsLoss(nn.Module):
             slope_penalty = F.relu(slopes - self.slope_threshold)
             l_slope = slope_penalty.mean()
 
+            # 注：未触发 max_pinn_points 随机子采样时，rel_m 已减去均值 c_plane，l_zeromean 恒为 0（死项）；
+            # 仅在点数 > max_pinn_points 子采样时约束子集均值不偏离整体平面。
             l_zeromean = height_m.mean().abs()
 
             loss_smooth += l_smooth

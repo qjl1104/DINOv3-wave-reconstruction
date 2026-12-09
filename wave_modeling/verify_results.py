@@ -55,17 +55,19 @@ def main():
     pkl = sys.argv[1] if len(sys.argv) > 1 else PKL
     ck = torch.load(os.path.join(OUT, "pinn_real.pt"), map_location="cpu",
                     weights_only=False)
-    basis = (ck["plane_centroid"], ck["pca_vt"]) if "pca_vt" in ck else None
+    if "pca_vt" not in ck or "plane_centroid" not in ck:
+        raise RuntimeError("checkpoint 缺少 pca_vt/plane_centroid，请用当前 run_real_pinn.py 重新生成模型")
+    basis = (ck["plane_centroid"], ck["pca_vt"])
     series, allpts, _ = prepare_data(pkl, basis=basis)
     rot = ck.get("rot", np.eye(2))
     model = PINNWaveV2(ck["bounds"], c_init=C_THEORY, learn_c=False)
     model.load_state_dict(ck["model"])
     model.eval().to(DEVICE)
 
-    # 找最长 3 条片段
+    # 找最长 3 条片段（注：多为训练段，仅作波形与频谱的样本内肉眼核验，留出泛化指标见 run_real_pinn.py）
     order = np.argsort([len(s) for s in series])[::-1][:3]
     fig, axes = plt.subplots(3, 3, figsize=(18, 9))
-    print("=== 核验清单 ===")
+    print("=== 核验清单（最长 3 段样本内波形/频谱核验；留出测试 R² 以 run_real_pinn.py 为准）===")
 
     def bandpass(e):
         E = np.fft.rfft(e - e.mean())
@@ -98,7 +100,7 @@ def main():
         ax.plot(t_u, pred_w, "-", lw=1.2, label="PINN (bandpassed)", alpha=0.85)
         ss_res = np.sum((eta_w - pred_w) ** 2)
         ss_tot = np.sum((eta_w - eta_w.mean()) ** 2)
-        ax.set_title(f"wave comp. (0.5-1.2Hz): R²={1 - ss_res / max(ss_tot, 1e-9):.2f}")
+        ax.set_title(f"wave comp. (0.5-1.2Hz, in-sample): R²={1 - ss_res / max(ss_tot, 1e-9):.2f}")
         ax.set_xlabel("t (s)")
         ax.legend(markerscale=2)
         # 右：FFT（原始 vs 带通）

@@ -65,6 +65,10 @@ def main():
     if hung_only and len(pos) == 3:
         traj_l, traj_r, out_pkl = pos[0], pos[1], pos[2]
         desc_l = desc_r = None
+    elif not hung_only and len(pos) not in (0, 5):
+        raise ValueError(
+            f"非 --hung-only 模式需要 0 或 5 个位置参数 (traj_l traj_r desc_l desc_r out_pkl)，收到 {len(pos)} 个: {pos}"
+        )
     else:
         traj_l = pos[0] if len(pos) > 0 else rr.TRAJ_L
         traj_r = pos[1] if len(pos) > 1 else rr.TRAJ_R
@@ -129,12 +133,21 @@ def main():
 
     trajs_3d = rr.triangulate_pairs(pairs, rect_left, rect_right,
                                     raw_left, raw_right, P1, P2, R1=R1)
-    kept = dc.quality_filter(trajs_3d)
+    kept, keep_mask = dc.quality_filter(trajs_3d, return_mask=True)
     print(f"三角化后质量过滤：{len(kept)}/{len(trajs_3d)} 条保留，"
           f"总点 {sum(len(t) for t in kept)}（基线 v2：46 条 / 9866 点）")
     with open(out_pkl, "wb") as f:
         pickle.dump(kept, f)
     print(f"[输出] {out_pkl}")
+    # 边车文件：每条 3D 片段对应的左/右跳切前原始跟踪 ID（物理粒子聚类 bootstrap 用，
+    # 跳切把同一粒子切成多段并赋新 id，按片段重采样会伪重复）
+    ids = [(int(getattr(raw_left[i], "orig_id", raw_left[i].id)),
+            int(getattr(raw_right[j], "orig_id", raw_right[j].id)))
+           for (i, j, _st), ok in zip(pairs, keep_mask) if ok]
+    ids_pkl = os.path.splitext(out_pkl)[0] + "_ids.pkl"
+    with open(ids_pkl, "wb") as f:
+        pickle.dump(ids, f)
+    print(f"[输出] {ids_pkl}（{len(ids)} 条片段 ID，左原始轨迹 {len({a for a, _ in ids})} 条）")
 
 
 if __name__ == "__main__":

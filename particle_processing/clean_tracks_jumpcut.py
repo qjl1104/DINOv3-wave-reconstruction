@@ -4,7 +4,7 @@
 
 背景：跟踪器（03）在断档滑行后重捕时会抓到相邻泡沫（dist_thresh=80px >
 泡沫间距 ~50px），导致单条轨迹混入多个身份——相邻帧跳变 69–304px
-（泡沫轨道速度物理上限 ~2px/帧）。下游 3D 链的视差波动门只能拒掉
+（泡沫轨道速度中场 ~2px/帧、近端 ~3px/帧）。下游 3D 链的视差波动门只能拒掉
 串号最狠的，≤30px 的小跳号仍漏在轨迹里。
 
 切分判据：相邻观测点的步长 > max(STEP_ABS, STEP_PER_FRAME * 间隔帧数)
@@ -37,8 +37,9 @@ for _n in ["Track", "UltraTrack", "WaveParticleTrack", "StrictTrack",
 __main__.RobustKalmanFilter = type(
     "RobustKalmanFilter", (rr.SimpleKalmanFilter,), {})
 
-STEP_ABS = 5.0         # 单帧步长硬上限 px（深水轨道上限 ~2.2px/帧 + 噪声，~2.3× 余量）
-STEP_PER_FRAME = 2.5   # 断档跨帧按间隔放宽的每帧上限 px/帧（与跟踪器 V_MAX_PX 对齐）
+STEP_ABS = 5.0         # 单帧步长硬上限 px（轨道速度中场 ~2.1、近端 ~3.0px/帧 + 噪声）
+STEP_PER_FRAME = 2.5   # 断档跨帧按间隔放宽的每帧上限 px/帧（系数同跟踪器 V_MAX_PX；
+                       # 注意常数项 2px 比跟踪器重捕门 3px 严 1px，两者并未完全对齐）
 STEP_GAP_PAD = 2.0     # 跨断档允许的额外噪声缓冲 px（gap=2 → 7px，gap=5 → 14.5px）
 MIN_SEG = 20           # 切后段长下限（与 rematch 的 MIN_OVERLAP 对齐）
 

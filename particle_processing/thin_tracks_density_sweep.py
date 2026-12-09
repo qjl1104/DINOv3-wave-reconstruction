@@ -12,7 +12,7 @@
 正确性前提（已验证 2026-08-05）：desc pkl 是与轨迹列表 1:1 对齐的
 list[dict{frame: (768,) fp32}]，且每条 desc 的帧键是对应轨迹 points 帧键的
 子集（双侧全量核验 0 错位）→ 同一掩码同时过滤两列表即保持一致。
-p=1.0（不抽）必须复现 canonical：975 段 / 292039 点 / c=1992，否则
+p=1.0（不抽）必须复现 canonical（见 CANON_* 常量），否则
 status=validation_failed 并整体停止（说明 desc 过滤错位）。
 
 产物（全部新路径，canonical 只读）：
@@ -63,11 +63,14 @@ LOG_PATH = os.path.join(ROOT, "wave_modeling", "real_run",
                         "thin_traj_density_sweep_stages.log")
 
 # p 从大到小；p=1.0 为一致性校验档（直接用 canonical 输入，不写子集）
-ALL_COMBOS = [(1.0, [1]), (0.5, [1]), (0.25, [1]), (0.1, [1]),
+# 种子数与报告口径一致：q=0.25/0.0625 各 3 seed，q=0.01 共 5 seed
+ALL_COMBOS = [(1.0, [1]), (0.5, [1, 2, 3]), (0.25, [1, 2, 3]), (0.1, [1, 2, 3, 4, 5]),
               (0.05, [1, 2, 3]), (0.01, [1, 2, 3])]
 
-# canonical 基线（2026-12-08 物理修复后 eval 口径），p=1.0 校验锚
-CANON_SEG, CANON_PTS, CANON_C = 936, 374018, 1996
+# canonical 基线（2026-12-08 零先验自动视差平面版，eval 口径），p=1.0 校验锚
+# （旧锚 936/374018/1996 属固定平面基线，其扫描结果已归档至
+#   real_run/_thin_traj_fixed_plane_20261208/）
+CANON_SEG, CANON_PTS, CANON_C = 937, 375174, 1996
 
 CSV_FIELDS = ["p", "q", "seed", "n_traj_left", "n_traj_right",
               "n_3d_seg", "n_3d_pts", "eta_std_mm", "peak_rate_pct", "n_ge100",
@@ -173,10 +176,12 @@ def parse_eval(stdout):
 
 
 def parse_bootstrap(stdout):
-    m = re.search(r"片段级 cluster bootstrap\s*\|\s*(\d+)\s*\|\s*([\d.]+)\s*\|"
-                  r"\s*([\d.]+)\s*\|\s*([\d.]+)", stdout)
-    if m:
-        return float(m.group(3)), float(m.group(4))
+    """优先取物理粒子级 cluster bootstrap 的 CI（跳切伪重复已合并），缺失时回退片段级。"""
+    for name in ("粒子级 cluster bootstrap", "片段级 cluster bootstrap"):
+        m = re.search(name + r"\s*\|\s*(\d+)\s*\|\s*([\d.]+)\s*\|"
+                      r"\s*([\d.]+)\s*\|\s*([\d.]+)", stdout)
+        if m:
+            return float(m.group(3)), float(m.group(4))
     return None, None
 
 
@@ -317,6 +322,8 @@ def main():
     load_canonical()
     done = csv_done()
     if args.p is not None and args.seeds:
+        if (1.0, 1) not in done:
+            sys.exit("[拒绝] 请先跑 p=1.0 锚点校验（不带 --p/--seeds），再单独补档")
         combos = [(args.p, s) for s in args.seeds]
     else:
         combos = [(p, s) for p, seeds in ALL_COMBOS for s in seeds

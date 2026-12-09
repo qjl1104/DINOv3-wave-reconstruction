@@ -29,7 +29,7 @@ CSV_PATH = os.path.join(HERE, "real_run", "thin_traj_density_sweep_results.csv")
 VIS_CSV_PATH = os.path.join(HERE, "real_run", "thin_density_sweep_results.csv")
 OUT_PNG = os.path.join(HERE, "real_run", "thin_traj_density_sweep.png")
 
-BASE = dict(q=1.0, seg=936, pts=374018, eta=28.80, peak=100,
+BASE = dict(q=1.0, seg=937, pts=375174, eta=28.79, peak=100,
             c=1996, lo=1993, hi=1998)
 
 

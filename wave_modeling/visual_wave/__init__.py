@@ -2,6 +2,17 @@
 
 Standalone module under ``wave_modeling/visual_wave/`` that does NOT modify any
 canonical stereo-tracking or PINN production pipeline files.
+
+AUDIT WARNING (2026-12-09, see ``audit_geometric_leak.py`` & ``outputs/geometric_leak_audit.csv``):
+    In all three datasets (SUSTech, ForLiu, SJTU), ground-truth wave elevation exists only at
+    visible floating markers. Querying image features at the marker's mean-plane footprint
+    ``proj(xyz_p)`` introduces an **implicit-stereo geometric leak**: the marker/mask hole in the
+    image sits at ``proj(xyz)``, displaced from the query point by an offset proportional to ``eta``.
+    A zero-appearance ``Offset_oracle`` (using only nearest mask-centroid ``(dx, dy, dist)`` + query UV)
+    achieves ``R^2 = 0.842`` on SUSTech (exceeding DINO's ``0.603``), ``0.699`` on SJTU, and ``0.251``
+    on ForLiu, while ``0.00%`` of test points lie ``>= 1`` ViT patch away from a mask.
+    Consequently, current benchmark scores CANNOT be claimed in a thesis/paper as "pure dark-water
+    appearance regression" without marker-independent ground truth (e.g. wave gauges / laser array).
 """
 from .preprocess import (
     MaskConfig,

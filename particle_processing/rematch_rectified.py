@@ -150,8 +150,8 @@ def rectify_traj(traj, K, D, R_rect, P_rect):
 
 def _estimate_dy0_curve(coarse_items, max_frame):
     """由粗候选中筛高置信 1-to-1 对，按时间分箱稳健估计极线垂直漂移 dy0(frame)。
-    物理背景：标定残余/热漂造成整场均匀且缓变的垂直偏移（如 ~1mrad 俯仰对应
-    dy0 ≈ −3.3→−2.5px），若门限与代价以 dy=0 为中心会截断早期真匹配并偏向
+    物理背景：经验性时变整体极线偏移（常值 ~1mrad 俯仰级标定残余 + 20s 内约 0.83px
+    的缓变，控制 (u,v) 后斜率不变，确为时间效应；成因未定，支架蠕变/振动比热漂更可能），若门限与代价以 dy=0 为中心会截断早期真匹配并偏向
     邻近错配。稀疏工况自动退化到全局常数中位或 0。"""
     zeros = np.zeros(max_frame + 1, dtype=np.float64)
     if not DY0_ADAPTIVE or not coarse_items:

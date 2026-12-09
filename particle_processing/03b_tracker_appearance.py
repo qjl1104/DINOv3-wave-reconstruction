@@ -3,7 +3,8 @@
 外观辅助重捕跟踪器（v3 高密度检测配套）。
 
 机理依据（2026-07-29 系列实验 + 2026-12-08 物理门限升级）：
-  - 连续帧粒子运动 p99 ≈ 2.3px（轨道物理上限 ~2.2px/帧）→ 紧距离门 5px 即可身份极纯关联；
+  - 连续帧粒子运动 p99 ≈ 2.3px（轨道物理速度 ωA(1+kA)+U≈4.7mm/帧，像面随深度变化：
+  远端≈1.5、中场≈2.1、近端≈2.7–3.0 px/帧）→ 紧距离门 5px 即可身份极纯关联；
   - 断档重捕时 EKF 预测误差 ~40px，而泡沫间距 p25 ≈ 21px(v2)/~15px(v3)，
     纯距离门没有可行窗口（dt80 碎裂、dt40/20 崩坏已实证）；
   - 解法：重捕采用轨道曲率自适应物理门 + 21×21 patch NCC≥NCC_THR 与预测距离联合代价；
@@ -47,7 +48,8 @@ PATCH = 21           # 模板 patch 边长（泡沫 ~16px）
 DEDUP_PX = 6.0       # 新生轨迹与活跃轨迹去重半径
 Q_PROC = 0.2         # 过程噪声(速度方差) px²/帧²（真实轨道加速度方差 0.18²≈0.032，留 ~6× 余量）
 R_MEAS = 0.5         # 观测噪声方差 px²（亚像素质心噪声 ~0.15-0.3px，保守留余量）
-V_MAX_PX = 2.5       # 像面单帧物理位移上界 px/帧（深水轨道 ωA≈2.2px/帧 + 余量）
+V_MAX_PX = 2.5       # 断档重捕每帧位移系数 px/帧（中场轨道≈2.1px/帧；近端可达 2.7–3.0，
+                     # 非严格物理上界，靠 +3px 常数项兜住；实测重捕位移分布顶在门上）
 A_CURV_PX = 0.12     # 断档圆轨道曲率误差系数 px/帧²（0.5·a_max≈0.09 + 余量）
 
 
@@ -160,11 +162,17 @@ def track_side(side, det_pkl, out_pkl, args):
     n_frames = min(len(detections), args.max_frames or len(detections))
     if img_files:
         n_frames = min(n_frames, len(img_files))
+    else:
+        print(f"  [警告] {side}: 未找到 data/{side}_images/ 原图，二级外观重捕将被跳过！")
 
+    warned_no_img = False
     tracks, done, next_id = [], [], 0
     for fi in range(n_frames):
         dets = [tuple(map(float, p)) for p in detections[fi]]
         raw = cv2.imread(img_files[fi], 0) if fi < len(img_files) else None
+        if raw is None and img_files and not warned_no_img:
+            print(f"  [警告] {side}: 第 {fi} 帧读图失败（{img_files[fi]}），该帧二级外观重捕将跳过")
+            warned_no_img = True
         cur_img = cv2.remap(raw, map1, map2, cv2.INTER_LINEAR).astype(np.float32) if raw is not None else None
 
         for t in tracks:

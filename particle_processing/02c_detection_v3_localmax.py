@@ -45,7 +45,8 @@ CALIB = os.path.join(ROOT, "camera_calibration/params/stereo_calib_params_from_m
 
 TOPHAT_K = 31        # 白顶帽核（> 泡沫直径 ~16px，< 背景结构尺度）
 SIGMA = 1.2          # 平滑核
-PEAK_RADIUS = 6      # 圆形局部极大值半径 px（保证两峰最小欧氏距 ≥7px，匹配远端圆片短轴 ~8.4px 下限，消除单粒双高光误拆）
+PEAK_RADIUS = 6      # 圆形局部极大值半径 px（盘 d²≤36 → 两峰最小欧氏距 >6px，即 √37≈6.08px；消除单粒双高光误拆，
+                     # 代价：非水沫检测约 −9%，远端圆片短轴 ~6.6px，紧贴的相邻圆片可能被合并，召回未经人工标注核实）
 THR_FLOOR = 12.0     # 顶帽响应阈值下限（顶帽后噪声底 ~0-2）
 THR_K = 8.0
 MIN_AREA = 12        # 盆地面积下限 px²

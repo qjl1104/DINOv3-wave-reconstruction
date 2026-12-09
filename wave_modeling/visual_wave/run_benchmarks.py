@@ -935,12 +935,15 @@ def run_sjtu_benchmark(
 
     # Foam-distance stratified pure-dark-water audit
     print("\n  --- SJTU Pure-Dark-Water Stratified Audit (Distance to Nearest Foam Mask, Native px) ---", flush=True)
+    # NOTE(2026-12-09 审计)：距离为原生像素；SJTU scale=0.3125 下 1 ViT patch = 16/0.3125 ≈ 51 原生 px，
+    # 16/32/48px 仅约 0.3/0.6/0.9 patch，且 DINO 3×3 pool 感受野约 ±77px，本分层隔离不了感受野。
+    # 查询点为测试标识物 η=0 脚点投影，存在几何泄漏，见 audit_geometric_leak.py。
     strata = [
         ("ALL (d>=0px)", dist_to_mask >= 0.0),
         ("Unmasked (d>0px)", dist_to_mask > 0.0),
-        ("Far >=16px (1 ViT patch)", dist_to_mask >= 16.0),
-        ("Far >=32px (2 ViT patches)", dist_to_mask >= 32.0),
-        ("Far >=48px (3 ViT patches)", dist_to_mask >= 48.0),
+        ("Far >=16px (~0.3 patch)", dist_to_mask >= 16.0),
+        ("Far >=32px (~0.6 patch)", dist_to_mask >= 32.0),
+        ("Far >=48px (~0.9 patch)", dist_to_mask >= 48.0),
     ]
     dist_rows = []
     print(f"  {'Method':38s} | {'ALL':>8s} | {'d>0px':>8s} | {'d>=16px':>8s} | {'d>=32px':>8s} | {'d>=48px':>8s}", flush=True)
