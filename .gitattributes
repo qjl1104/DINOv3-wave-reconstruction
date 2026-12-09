@@ -1,0 +1,2 @@
+# 保证 Git Hooks 在 Windows (core.autocrlf=true) 下始终保持 LF 换行，避免 /bin/sh 执行失败
+.githooks/* text eol=lf

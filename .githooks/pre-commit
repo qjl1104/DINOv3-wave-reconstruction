@@ -1,0 +1,19 @@
+#!/usr/bin/env sh
+# 本地提交防错门禁：拦截脏文件、致命语法/未定义变量错误、定稿快照篡改及回归测试破损
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+if [ -x ".venv_fs/Scripts/python.exe" ]; then
+    PY=".venv_fs/Scripts/python.exe"
+elif [ -x ".venv_fs/bin/python" ]; then
+    PY=".venv_fs/bin/python"
+elif command -v python3 >/dev/null 2>&1; then
+    PY="python3"
+else
+    PY="python"
+fi
+
+export PYTHONIOENCODING="utf-8"
+exec "$PY" scripts/guard.py --staged

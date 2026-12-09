@@ -1,0 +1,715 @@
+{
+  "schema_version": 1,
+  "description": "定稿快照与标定参数指纹账本（本地文件设为只读，禁止实验脚本直接覆写）",
+  "groups": {
+    "camera_calibration_params": {
+      "root": "camera_calibration/params",
+      "pattern": "*.npz"
+    },
+    "review_20261209": {
+      "root": "wave_modeling/real_run/review_20261209",
+      "pattern": "**/*"
+    },
+    "before_pipeline_update": {
+      "root": "wave_modeling/real_run/_before_pipeline_update",
+      "pattern": "**/*"
+    }
+  },
+  "files": {
+    "camera_calibration/params/stereo_calib_hires.npz": {
+      "group": "camera_calibration_params",
+      "size": 126628916,
+      "sha256": "92be8d5048443723247cd4da8d3ef35536150c92da2ee192585da25dc5f0b9bd"
+    },
+    "camera_calibration/params/stereo_calib_params.npz": {
+      "group": "camera_calibration_params",
+      "size": 12293308,
+      "sha256": "49c973337090a98b95da508eb974e5b56ecc8649a00d44baa5c67721a26f05bc"
+    },
+    "camera_calibration/params/stereo_calib_params_from_matlab.npz": {
+      "group": "camera_calibration_params",
+      "size": 49157838,
+      "sha256": "94fffd9d3b8518ca05e43ed92a134f8cbddb801fa0abcc66b38d7c0e9cfd1280"
+    },
+    "camera_calibration/params/stereo_calib_params_from_matlab_full.npz": {
+      "group": "camera_calibration_params",
+      "size": 49157878,
+      "sha256": "bca2887ef026f37d64d3f383a2ba328765cbf6b3d90666edc47e74b3a67e0982"
+    },
+    "wave_modeling/real_run/_before_pipeline_update/data/detections/detections_left_v3.pkl": {
+      "group": "before_pipeline_update",
+      "size": 33042158,
+      "sha256": "c9f36bb4e4dd539b3e8cad8a8ae3a8ede6e988e1c076de0f9727c5fd54708e44"
+    },
+    "wave_modeling/real_run/_before_pipeline_update/data/detections/detections_left_v3_meta.pkl": {
+      "group": "before_pipeline_update",
+      "size": 26465935,
+      "sha256": "66d14adf4da4ed0c5832575b335d02e92f1bbb1a7a027ebae98fedbe1d971a0e"
+    },
+    "wave_modeling/real_run/_before_pipeline_update/data/detections/detections_right_v3.pkl": {
+      "group": "before_pipeline_update",
+      "size": 43960206,
+      "sha256": "121bde2426d99be85bc3cfc8da4e6f3bd9e74c1d202bfb68b2bfd15dca47ca23"
+    },
+    "wave_modeling/real_run/_before_pipeline_update/data/detections/detections_right_v3_meta.pkl": {
+      "group": "before_pipeline_update",
+      "size": 35199041,
+      "sha256": "2a174f6595107e604fb9f6e1ffc69a9e213c7a52cb254c549fd052358f49f219"
+    },
+    "wave_modeling/real_run/_before_pipeline_update/data/trajectories/trajectories_2d_left_v3nf.pkl": {
+      "group": "before_pipeline_update",
+      "size": 15621383,
+      "sha256": "c1ea909cf7c5880a8bcd00c24f27051b86fbae69da95390b3ba14004d8f46961"
+    },
+    "wave_modeling/real_run/_before_pipeline_update/data/trajectories/trajectories_2d_left_v3nf_jumpcut.pkl": {
+      "group": "before_pipeline_update",
+      "size": 14823503,
+      "sha256": "9e9b90d191aeb4078ca6701917eda7dcf7043e4eeb525ec8ee22563a4aa32183"
+    },
+    "wave_modeling/real_run/_before_pipeline_update/data/trajectories/trajectories_2d_right_v3nf.pkl": {
+      "group": "before_pipeline_update",
+      "size": 19760281,
+      "sha256": "09ab2b6b4df5511c1fadbb9259752ed8338ea0cd8e055a6ffdeec88e50aa21a7"
+    },
+    "wave_modeling/real_run/_before_pipeline_update/data/trajectories/trajectories_2d_right_v3nf_jumpcut.pkl": {
+      "group": "before_pipeline_update",
+      "size": 17818170,
+      "sha256": "9b7718c826394dde60f9064648c01eeece3cd7946b29dbc3684286b4e3cd447f"
+    },
+    "wave_modeling/real_run/_before_pipeline_update/data/trajectories/trajectories_3d_v3nf_hung_dino.pkl": {
+      "group": "before_pipeline_update",
+      "size": 12100108,
+      "sha256": "603029249b408f0332db4753a9a9eb84ebfbcb5a73d6ebb43f1e16c6e5bdc195"
+    },
+    "wave_modeling/real_run/_before_pipeline_update/data/trajectories/trajectories_3d_v3nf_hung_dino_ids.pkl": {
+      "group": "before_pipeline_update",
+      "size": 7751,
+      "sha256": "e91f0347d9cce7b141ca0a1b4727d64c4315b429ce2f8ae9dd7fc4c25dfb0077"
+    },
+    "wave_modeling/real_run/_before_pipeline_update/wave_modeling/real_run/field_comparison.png": {
+      "group": "before_pipeline_update",
+      "size": 467819,
+      "sha256": "f17c9ca471faf8d0aaf52cb320e7fb74eaf2277bbb6d731081cba114045f8fe2"
+    },
+    "wave_modeling/real_run/_before_pipeline_update/wave_modeling/real_run/final_field.npz": {
+      "group": "before_pipeline_update",
+      "size": 14065230,
+      "sha256": "a0ce9287c99758e64c8d27bdc6b02046d5437e6351c01a9087d69b2acd76c8a9"
+    },
+    "wave_modeling/real_run/_before_pipeline_update/wave_modeling/real_run/final_result.png": {
+      "group": "before_pipeline_update",
+      "size": 1386900,
+      "sha256": "e3f64207ec2f0d4a1a6981bf873fd3640ed0e8c5f0d4cf441bf4a0c40bbb6ede"
+    },
+    "wave_modeling/real_run/_before_pipeline_update/wave_modeling/real_run/pinn_real.pt": {
+      "group": "before_pipeline_update",
+      "size": 107938,
+      "sha256": "e151293090012e9a09d03606f053bf9194bd273020975da0118ae60d80943897"
+    },
+    "wave_modeling/real_run/review_20261209/density_retention/archived_independent_segments_q001.csv": {
+      "group": "review_20261209",
+      "size": 453,
+      "sha256": "8dfc6719527fa2c4f2f56c5a53feb6a7aca2627883a65a3cfee922277301dd24"
+    },
+    "wave_modeling/real_run/review_20261209/density_retention/independent_segments_q001.csv": {
+      "group": "review_20261209",
+      "size": 453,
+      "sha256": "aa0440945b95872c297de5500f36889a3b0e54cbf674282a488a6e07786d9a1f"
+    },
+    "wave_modeling/real_run/review_20261209/density_retention/independent_segments_q001.log": {
+      "group": "review_20261209",
+      "size": 36093,
+      "sha256": "97e77f2dd012e500eb154c01890c9c62cb35dc3f5d2bf9960aeca8db8fd2a0c1"
+    },
+    "wave_modeling/real_run/review_20261209/density_retention/independent_segments_q001.png": {
+      "group": "review_20261209",
+      "size": 183438,
+      "sha256": "67c01fd43fe226289632836d18a0a8b0223af9c82ce8577300891a565986ebae"
+    },
+    "wave_modeling/real_run/review_20261209/density_retention/matched_particles_p001.csv": {
+      "group": "review_20261209",
+      "size": 674,
+      "sha256": "332b51f28b5edb1f09f96b0b179e88d4c8a4e3cc192d31758b8c50eda34d089b"
+    },
+    "wave_modeling/real_run/review_20261209/density_retention/matched_particles_p001.log": {
+      "group": "review_20261209",
+      "size": 29948,
+      "sha256": "9b00a392360d38e47ecccd39807d923b3fb38ed515dbb6ac34252ee234935a7c"
+    },
+    "wave_modeling/real_run/review_20261209/density_retention/unthinned_reference.csv": {
+      "group": "review_20261209",
+      "size": 380,
+      "sha256": "1f7d527fd270a03cd29124debbfa7b0696c3a29e4e91f4529aa31541eb97364d"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/eval_c_block_bootstrap_thinparticle1_s3.png": {
+      "group": "review_20261209",
+      "size": 60376,
+      "sha256": "23e3c700ef662da55cda76427292d24c90df3f598c40543cfa74ba65564a772f"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/eval_c_block_bootstrap_thinparticle1_s4.png": {
+      "group": "review_20261209",
+      "size": 54384,
+      "sha256": "cad554c365cfce6b41860d73915093d2698e4e58d88fc5ebc1fe9ba3b9826568"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/eval_c_block_bootstrap_thinparticle1_s5.png": {
+      "group": "review_20261209",
+      "size": 59954,
+      "sha256": "606073abe8fd0312fe8bfc6a21b31c90f50a50af2da1d9b36f78422a99fecbef"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/run.log": {
+      "group": "review_20261209",
+      "size": 16635,
+      "sha256": "cd15e0ef37b81665ed0c7a1b95059d381d1885733cd81cc5208d081bf0a5759e"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/thin_particle_density_sweep_results.csv": {
+      "group": "review_20261209",
+      "size": 1888,
+      "sha256": "76ec1a798aafe4defd030cbc2be07804af146e521c3ae603828c1fd845c050b1"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/thin_particle_density_sweep_stages.log": {
+      "group": "review_20261209",
+      "size": 28371,
+      "sha256": "79b06cf1be9f6ed990b9414ad1a0f35fafcc4196d1c86d9784917beb176d0b46"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_2d_left_v3nf_thinparticle1_s1.pkl": {
+      "group": "review_20261209",
+      "size": 97980,
+      "sha256": "e4afe9e0114ef79c4df7515917453ec2c1c37cb8fbff1249eefb3d381e9b63a6"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_2d_left_v3nf_thinparticle1_s1.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "18aa83983e0863fe4f0575bbda5d33270999e794d9a54d9b4da5d24970e70dde"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_2d_left_v3nf_thinparticle1_s2.pkl": {
+      "group": "review_20261209",
+      "size": 60512,
+      "sha256": "8d4a729efc13c34efb1ee3e08afb81665835cd250ac8a51459f8f27e62e97194"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_2d_left_v3nf_thinparticle1_s2.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "63446fb89817a78341e15e244825de68a1c89928674d8507b1d597efefd1eaf5"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_2d_left_v3nf_thinparticle1_s3.pkl": {
+      "group": "review_20261209",
+      "size": 109886,
+      "sha256": "63a2cee86c223d6a977f77b74d1a8f405ea166e80d2a49d34f0ff66d6e52685b"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_2d_left_v3nf_thinparticle1_s3.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "99a9151ccfb7d717b6d9aafcbab94d65c3680856eec9503e3aedbde8033d580e"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_2d_left_v3nf_thinparticle1_s4.pkl": {
+      "group": "review_20261209",
+      "size": 106104,
+      "sha256": "11b6592db7d7a85917264f9d9e0c266028ea3df83c5fa5bc92da1c8e9b428bef"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_2d_left_v3nf_thinparticle1_s4.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "af3ed3f85ce6b798b5091822af60aa1be269ad8d8e17084176e30e73f171c9c9"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_2d_left_v3nf_thinparticle1_s5.pkl": {
+      "group": "review_20261209",
+      "size": 186431,
+      "sha256": "d0219d22d1b70d05ba06b702dcc111fb1f1024eef034cf255ec35b8add89e21a"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_2d_left_v3nf_thinparticle1_s5.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "252480afd918aff39293b234dfc3b551e147ec2ea97b1d0a61e3e54db81bc3ed"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_2d_right_v3nf_thinparticle1_s1.pkl": {
+      "group": "review_20261209",
+      "size": 55161,
+      "sha256": "0b3866ba53874caee9ec1ef52cd3834a45b39773d94b36014e0acaffd20ca9e0"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_2d_right_v3nf_thinparticle1_s1.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "0ffb80a6b73dce380053c5ab2435fa73a6fb305e4dd4bac7e8b23f51c59475e4"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_2d_right_v3nf_thinparticle1_s2.pkl": {
+      "group": "review_20261209",
+      "size": 56871,
+      "sha256": "b6fa746523dd694ed27f4508083ace00e400a5f6911b624e54d0822705f3ee90"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_2d_right_v3nf_thinparticle1_s2.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "9d15854932f5cae429b11813a55c893057ff4d84a546caa1de34363950b4fd36"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_2d_right_v3nf_thinparticle1_s3.pkl": {
+      "group": "review_20261209",
+      "size": 110807,
+      "sha256": "47e76fb682cad36fe28b7e930bc78bd8f3d21b906cad9556cc30b0b303f5d2a6"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_2d_right_v3nf_thinparticle1_s3.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "9b4725c977816af77417b7b4b63579ee752607357a536e94d3b16b2e6954882b"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_2d_right_v3nf_thinparticle1_s4.pkl": {
+      "group": "review_20261209",
+      "size": 59259,
+      "sha256": "0e3b7c29d429fce08bc569ec7cbb449c60a7d6a8c1f44ac1ed9bd7afcb81c8d7"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_2d_right_v3nf_thinparticle1_s4.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "767762063b5e2ae6b3650e2f2ff299751da842a6e0504542e7f854589f1c85dd"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_2d_right_v3nf_thinparticle1_s5.pkl": {
+      "group": "review_20261209",
+      "size": 93420,
+      "sha256": "ecec565ab926ae2b33c7ccd2631f2efcb1222bd4aded76ed0fe673b96f224369"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_2d_right_v3nf_thinparticle1_s5.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "284330fd7b94c19b3d83c1090e6a0f6a26f3d25fdf7d1fb13cad905363a25d2e"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_3d_thinparticle1_s1.pkl": {
+      "group": "review_20261209",
+      "size": 70807,
+      "sha256": "59fb63e4aba27aa9df104ef8641e0802a7b560b39f55dcf39262bbb8813f9a6b"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_3d_thinparticle1_s1.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "1835830278b794b6723debb35a99be3d9f89fe1d3424988a258813050f7c414a"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_3d_thinparticle1_s1_ids.pkl": {
+      "group": "review_20261209",
+      "size": 165,
+      "sha256": "20f11435ca336d3d73af99ad5de2f625a49cdfd0ee2a45077ce5c9c37cdb080a"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_3d_thinparticle1_s2.pkl": {
+      "group": "review_20261209",
+      "size": 68206,
+      "sha256": "55825cfc3347c8b04ff4be15878e9e239ac7eab607be7ee6eb35e6701ca70225"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_3d_thinparticle1_s2.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "01672a4ee879e6a6c3bba61abbd6de80e51af313f54f613270ee15a834fe5639"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_3d_thinparticle1_s2_ids.pkl": {
+      "group": "review_20261209",
+      "size": 144,
+      "sha256": "ac808296f1b746d11aa4bd0f3ce5f88267b4d1449f532bb8a584a4c66cb295d2"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_3d_thinparticle1_s3.pkl": {
+      "group": "review_20261209",
+      "size": 131397,
+      "sha256": "19c2be331fa240192c9cfd9a5c538c845af4e61bb16f2eb9d0ff42bf64a25322"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_3d_thinparticle1_s3.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "63ad41c4d30ec962f88ce7c2ed259a0eb9bd1ad3d32789dfc82e62077d477d33"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_3d_thinparticle1_s3_ids.pkl": {
+      "group": "review_20261209",
+      "size": 173,
+      "sha256": "24d9b4ee76107564e2cfa4c66c09114cdcf13ad78a80d52d377257b27f516925"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_3d_thinparticle1_s4.pkl": {
+      "group": "review_20261209",
+      "size": 81347,
+      "sha256": "a9d0576f2e5c9d77845a5453b63adc57d579688ddb4b419176b63a8a7a8145a9"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_3d_thinparticle1_s4.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "6b8c5f5dfb673863cbdd02c595daf0ea79eb4f8329ecc4140861db151a818c2e"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_3d_thinparticle1_s4_ids.pkl": {
+      "group": "review_20261209",
+      "size": 175,
+      "sha256": "d40eb58007e8aadf8e4aa2d8e7c2d5bddbf32ead761f2d7a95163e3262919eb7"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_3d_thinparticle1_s5.pkl": {
+      "group": "review_20261209",
+      "size": 112275,
+      "sha256": "e1e887716acd11cb42ef4e589432991c969da971245cfec8d82cb76a508834b0"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_3d_thinparticle1_s5.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "835382a648381505e4c7d9013e4a1e23134cd3e6ec0b91463a1f8cd2eeb253db"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/matched-particles/trajectories_3d_thinparticle1_s5_ids.pkl": {
+      "group": "review_20261209",
+      "size": 209,
+      "sha256": "afd7d32c2c238fd8155e93cd65f0233814c5d226ae7e8ccc6e1903df6d3d6e65"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/eval_c_block_bootstrap_thintraj10_s1.png": {
+      "group": "review_20261209",
+      "size": 54936,
+      "sha256": "511ddf6b767a661203966cc3ad1032c97eade81904ed1cb480cfa2d68dadd90f"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/eval_c_block_bootstrap_thintraj10_s2.png": {
+      "group": "review_20261209",
+      "size": 54680,
+      "sha256": "e83cd992427a9c0442cf7acdcfa1cecbf0a9fd8f16636dda8e6a9b4ea73370ae"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/eval_c_block_bootstrap_thintraj10_s3.png": {
+      "group": "review_20261209",
+      "size": 58591,
+      "sha256": "9af5725dbb5fc190f90063ec28b9c804efc57842321ef7d5b1808098a99cb361"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/eval_c_block_bootstrap_thintraj10_s4.png": {
+      "group": "review_20261209",
+      "size": 59558,
+      "sha256": "2301370337848c85b141a0782746b6f61114e36239ea5cd6a3165287e61eeda6"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/eval_c_block_bootstrap_thintraj10_s5.png": {
+      "group": "review_20261209",
+      "size": 55499,
+      "sha256": "758979af179810cc73679bb2408dfd3bd10931624749f139961728dc04dd9957"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/run.log": {
+      "group": "review_20261209",
+      "size": 18984,
+      "sha256": "72a0624d484ea87cfd94f31cf2cfc6a415254475de1fc971d4729c5363c7a88b"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/thin_traj_density_sweep_results.csv": {
+      "group": "review_20261209",
+      "size": 1688,
+      "sha256": "cf4ca0cfc0bb296547adf277d3f13d87eb9b75e06d02d6890910226e3702cb50"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/thin_traj_density_sweep_stages.log": {
+      "group": "review_20261209",
+      "size": 36748,
+      "sha256": "b746604203738ae8e97b929cedd3394daf5a00d71fca6fc3abd0580d8686192f"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_2d_left_v3nf_thintraj10_s1.pkl": {
+      "group": "review_20261209",
+      "size": 1651400,
+      "sha256": "d278a3ef7f3fd8f3820af25ff4f39baff4a694694fb69a63f72419618b699772"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_2d_left_v3nf_thintraj10_s1.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "b2d79385cd6d57b54dc429dd5aa9f961d3d4d38d202f0a2f90f0dcde3b5a4471"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_2d_left_v3nf_thintraj10_s2.pkl": {
+      "group": "review_20261209",
+      "size": 1400231,
+      "sha256": "08bab57366d89a3159e8d4fb2ba0f1fd6901ea256fdd26fa4254ddd55264d1d6"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_2d_left_v3nf_thintraj10_s2.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "5d2a6e52c38d11c3a6adc790c07cc1a3a61832e5a7cb0728470d7f5a3c90fc98"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_2d_left_v3nf_thintraj10_s3.pkl": {
+      "group": "review_20261209",
+      "size": 1757338,
+      "sha256": "2dc6df1e13939a7058b44f077732905b9156e5585bcbc7049a9dd624f3854aa8"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_2d_left_v3nf_thintraj10_s3.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "3df65c74ee3e122dc423c94be5f1cbd4f8f9a2186eb6c988c2a63b258e4e4ecb"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_2d_left_v3nf_thintraj10_s4.pkl": {
+      "group": "review_20261209",
+      "size": 1440535,
+      "sha256": "01938721216fcd179cfc85b8f9aa7d959814fee6f1e5fef6f6ad3f458adfdc7f"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_2d_left_v3nf_thintraj10_s4.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "378178003e7e2ac683b17f42b4e442f88b16474d70692a556262f11d52262e03"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_2d_left_v3nf_thintraj10_s5.pkl": {
+      "group": "review_20261209",
+      "size": 1469850,
+      "sha256": "933aa31902477fc90ff7873de52e99f26bb7da0f74be2fb7bf3f08a8990fad1c"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_2d_left_v3nf_thintraj10_s5.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "77a137256f99b0f05da027c606e84b4d3e21b0cacd52dffa09ef8d1cf65128cf"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_2d_right_v3nf_thintraj10_s1.pkl": {
+      "group": "review_20261209",
+      "size": 1803624,
+      "sha256": "9289137318e170d2d63bfed5c77a036898584aaf20e235c2739dfbda474068b2"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_2d_right_v3nf_thintraj10_s1.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "b90ed2136d8331e21a2fa584066f3a0ad79ebf168891fed9758900f483655806"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_2d_right_v3nf_thintraj10_s2.pkl": {
+      "group": "review_20261209",
+      "size": 1943072,
+      "sha256": "1c621de0e2187a12a2e38f0ce9e51b1e8f528587ba3b0a3b89aa6274685e8a78"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_2d_right_v3nf_thintraj10_s2.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "ce269e30d3fd52840c4215d86d96b16dc2055b64ae6fe2f7d3aa36df37fc2b10"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_2d_right_v3nf_thintraj10_s3.pkl": {
+      "group": "review_20261209",
+      "size": 1854100,
+      "sha256": "53d61ec786b5c77151ad2d00ee0102cf7917436fa541c10d03fb9be4a342d492"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_2d_right_v3nf_thintraj10_s3.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "eadd1526f817e8228bcc94bc14d1bec3f0d1ad5e62d1619a3ed07aeab03581b1"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_2d_right_v3nf_thintraj10_s4.pkl": {
+      "group": "review_20261209",
+      "size": 1840897,
+      "sha256": "81d96ba600eb4f175f086927bc77f1c5d23894952bbaa3bec3fe9212c7278ba5"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_2d_right_v3nf_thintraj10_s4.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "525b71ccd1f2f8be252d85d9d76ec16da2621341477dafdb15d35c88c34e45af"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_2d_right_v3nf_thintraj10_s5.pkl": {
+      "group": "review_20261209",
+      "size": 1741154,
+      "sha256": "e1fd8313c9cded8c317a4f21390c5a9ca241bd12ef014ace4c8155b2cd0c8a3b"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_2d_right_v3nf_thintraj10_s5.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "c3c5f6402003fd2a37dce1604f0efd29e5c0e1836162873e8d1823cc7619e557"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_3d_thintraj10_s1.pkl": {
+      "group": "review_20261209",
+      "size": 263740,
+      "sha256": "728e1e358a686f9026d7aa26805de8782ea064a5c025805d7d2fe82cb2710260"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_3d_thintraj10_s1.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "3f2e94ee3a6f603d96a038057f4bf49599f88cfcb24103339a3dfe4646b61206"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_3d_thintraj10_s1_ids.pkl": {
+      "group": "review_20261209",
+      "size": 252,
+      "sha256": "0ba1a083dff5131e762c682a96fca84eca226f2241995ce3f1d3d3b8f0d55426"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_3d_thintraj10_s2.pkl": {
+      "group": "review_20261209",
+      "size": 169581,
+      "sha256": "85dffdd72cd5ebf6adc46139bc0bbca92101b5e1582e07bb9b82c091dea02dae"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_3d_thintraj10_s2.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "4a15a9b115b210aef53d71412203207acec03bd96987dd9311f48228b187c2d1"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_3d_thintraj10_s2_ids.pkl": {
+      "group": "review_20261209",
+      "size": 250,
+      "sha256": "b90dd0acc1a10ea2daa8d82b2751b84443d921419cde82ca4ba6efbb5819f5ad"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_3d_thintraj10_s3.pkl": {
+      "group": "review_20261209",
+      "size": 239635,
+      "sha256": "2825446e012ede4947018297494313f58a218f9ee1748da752e07b6731555190"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_3d_thintraj10_s3.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "b548a44b191f5ef9ff675e60cd64b56353a7f2baf7a456450e4576f02be557b6"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_3d_thintraj10_s3_ids.pkl": {
+      "group": "review_20261209",
+      "size": 257,
+      "sha256": "39c5d24233b2012f1ef79f45c290123234145475bee27f1997e95fcfc47ff1dc"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_3d_thintraj10_s4.pkl": {
+      "group": "review_20261209",
+      "size": 135313,
+      "sha256": "bb4d4fac1f485a5dd1ef68b62547fd70797a75b1e8616d593e7c3ea99249175e"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_3d_thintraj10_s4.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "7df562f39f3045c9c86e0be6e1e20010011ee0f4c289f10b75d12c32d9b2ec22"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_3d_thintraj10_s4_ids.pkl": {
+      "group": "review_20261209",
+      "size": 204,
+      "sha256": "2793018f42c5adf7365cfd2ac6cf25c1733cbfb90093e402ba55b8e8c6e5456e"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_3d_thintraj10_s5.pkl": {
+      "group": "review_20261209",
+      "size": 163265,
+      "sha256": "8ae0f9fa39453d27adf27fd92e63c3a235ecd738cb45f88a2575f2201c97ed34"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_3d_thintraj10_s5.pkl.inputs.json": {
+      "group": "review_20261209",
+      "size": 157,
+      "sha256": "7e63216960f568633907991d2540f2d1178a2e444e9f07d34950d120cda91f2c"
+    },
+    "wave_modeling/real_run/review_20261209/density_verified/segments/trajectories_3d_thintraj10_s5_ids.pkl": {
+      "group": "review_20261209",
+      "size": 218,
+      "sha256": "20ad7070c1e3c55b7f02204c1f28eed016507168b4a223a211e805938f341c8f"
+    },
+    "wave_modeling/real_run/review_20261209/eval_tracks.log": {
+      "group": "review_20261209",
+      "size": 818,
+      "sha256": "6f480afc64462fe059783722d274eb05c796cf1f9d4d0206678f8dee13cc4d17"
+    },
+    "wave_modeling/real_run/review_20261209/field_comparison.png": {
+      "group": "review_20261209",
+      "size": 474362,
+      "sha256": "303e8877afeb3afc94b18a4b270a063f38decabaebb107f92c6475a72fa95d71"
+    },
+    "wave_modeling/real_run/review_20261209/final_field.log": {
+      "group": "review_20261209",
+      "size": 895,
+      "sha256": "18d13f39b2351a95ec12bc2a1186060215e5b616e4bf5e47936b0eef84d69132"
+    },
+    "wave_modeling/real_run/review_20261209/final_field.npz": {
+      "group": "review_20261209",
+      "size": 14068298,
+      "sha256": "38c2a7ad6718eac0a322f42e5113bf1e6c5e1ab0dcda2c66aecc604cc362758d"
+    },
+    "wave_modeling/real_run/review_20261209/final_result.png": {
+      "group": "review_20261209",
+      "size": 1377850,
+      "sha256": "d10509d6dd169eca197a28142bd3e8a9887550a3c9dd8ef4caf0e8cfabe33e19"
+    },
+    "wave_modeling/real_run/review_20261209/fixed_score/recon_baselines_results.json": {
+      "group": "review_20261209",
+      "size": 78814,
+      "sha256": "911bc0e0aa4a462332c1190db984543a7a20c3590d60ab0deb8d704f226b0cbd"
+    },
+    "wave_modeling/real_run/review_20261209/fixed_score/recon_baselines_summary.csv": {
+      "group": "review_20261209",
+      "size": 11922,
+      "sha256": "6b00b6dd26b2ada63c1e9ed687f6a10281bcbcaafdb806caae7ecd1041f82417"
+    },
+    "wave_modeling/real_run/review_20261209/fixed_score/run.log": {
+      "group": "review_20261209",
+      "size": 8372,
+      "sha256": "9d07f2b0b5ee75c70630b54336f9ce90f2a62ce07886ca4661ca5f776df3ab4b"
+    },
+    "wave_modeling/real_run/review_20261209/holdout_particle_overlap.json": {
+      "group": "review_20261209",
+      "size": 6856,
+      "sha256": "d65865fa812cd5791015658a9a96703897514df066274be66b474e2fec8fba35"
+    },
+    "wave_modeling/real_run/review_20261209/marker_area.csv": {
+      "group": "review_20261209",
+      "size": 56260,
+      "sha256": "46fd8ebfb5a444dd2a1473f950f26b29b2f278c5faa1785afa1070d2349a1165"
+    },
+    "wave_modeling/real_run/review_20261209/particle_bootstrap.log": {
+      "group": "review_20261209",
+      "size": 3141,
+      "sha256": "bbce7b78b2524a12975faad9f2151d26acae7d68ae16a2ae71b5fb5a0121e622"
+    },
+    "wave_modeling/real_run/review_20261209/particle_bootstrap.png": {
+      "group": "review_20261209",
+      "size": 56741,
+      "sha256": "d1c5deae326af9632cbd0486b7ab9ee8db533185147d2b0a8edf41346be4c6b8"
+    },
+    "wave_modeling/real_run/review_20261209/pinn_real.pt": {
+      "group": "review_20261209",
+      "size": 108066,
+      "sha256": "b218c0b37d613ff263cc6d950ca040189de8787d5fa640d34d4607878735e7bf"
+    },
+    "wave_modeling/real_run/review_20261209/pinn_train.log": {
+      "group": "review_20261209",
+      "size": 1689,
+      "sha256": "35d18d66f6cd223fa19fb4c655f818404cf91db5ca3c294f4c0278014790ee50"
+    },
+    "wave_modeling/real_run/review_20261209/planewave_fit.log": {
+      "group": "review_20261209",
+      "size": 509,
+      "sha256": "e05b9c86930a76e1381bcf8e4d78642a9e6faf2b37d525f9f60d0944bab3a2a6"
+    },
+    "wave_modeling/real_run/review_20261209/strict_sparse/recon_baselines_results.json": {
+      "group": "review_20261209",
+      "size": 72831,
+      "sha256": "50b6eddbf36777b34b830152340e10e909c31c2cc8d27af1c52d6ca5fc8cd15f"
+    },
+    "wave_modeling/real_run/review_20261209/strict_sparse/recon_baselines_summary.csv": {
+      "group": "review_20261209",
+      "size": 9535,
+      "sha256": "db4f4ccd64eebd7b43b6fa5a61e0060ccdd6a3d448780a9d37f80f17f26196d4"
+    },
+    "wave_modeling/real_run/review_20261209/strict_sparse/run.log": {
+      "group": "review_20261209",
+      "size": 8356,
+      "sha256": "b023ba4f0ec48e80183da8d7129c89633d908bca11f9d0318882e42f11cf177b"
+    },
+    "wave_modeling/real_run/review_20261209/synchronized_deletion.json": {
+      "group": "review_20261209",
+      "size": 3793,
+      "sha256": "1839179345871807162baab3f8b659d3b60c9f8b411d9bf2943dbe7c5b4b5cf6"
+    },
+    "wave_modeling/real_run/review_20261209/trajectories_3d.pkl": {
+      "group": "review_20261209",
+      "size": 12100108,
+      "sha256": "af1b8d2d1f292347cd4a365b393d3a6222c363c748c72e826c28bd23ff5a6225"
+    },
+    "wave_modeling/real_run/review_20261209/trajectories_3d_ids.pkl": {
+      "group": "review_20261209",
+      "size": 7751,
+      "sha256": "101a7a57f129372a810899236a8ee3ff6797441f8ee5ac11cbece714ec8a743d"
+    },
+    "wave_modeling/real_run/review_20261209/verify_results.log": {
+      "group": "review_20261209",
+      "size": 1126,
+      "sha256": "f974f546430023b51ccee211462a42b9e9d8b3ab8dafc5ebd77f9ef9d2abe5c7"
+    },
+    "wave_modeling/real_run/review_20261209/verify_results.png": {
+      "group": "review_20261209",
+      "size": 621710,
+      "sha256": "ae0b9620a870ef3f475b15c91fff42eb138181b21c385f7523c2fe267abbc3bc"
+    },
+    "wave_modeling/real_run/review_20261209/visual_forliu_sparse/benchmark_meta.json": {
+      "group": "review_20261209",
+      "size": 109,
+      "sha256": "3af40f59156fc2446d74fcf908cbbfd77f70a7dbd07cbc0967acbd4b7b3520ef"
+    },
+    "wave_modeling/real_run/review_20261209/visual_forliu_sparse/forliu_sparse_by_seed.csv": {
+      "group": "review_20261209",
+      "size": 31711,
+      "sha256": "5d673b182f6ed2e2bc1c97ae630f687479ac069a2eb6b9673dc01443ad38fb1c"
+    },
+    "wave_modeling/real_run/review_20261209/visual_forliu_sparse/forliu_sparse_summary.csv": {
+      "group": "review_20261209",
+      "size": 11599,
+      "sha256": "e38722e3e4882fb6e5a841581ef7050c3af556a1c65f1090b0843fb03f29d232"
+    },
+    "wave_modeling/real_run/review_20261209/visual_forliu_sparse/run.log": {
+      "group": "review_20261209",
+      "size": 5205,
+      "sha256": "76e97779c443f5343237e5d587a5b9d4af9a35cd9ddb311f4eec39f3dd5bd3f0"
+    },
+    "wave_modeling/real_run/review_20261209/visual_sjtu/benchmark_meta.json": {
+      "group": "review_20261209",
+      "size": 551,
+      "sha256": "134e148b1cc8eb3e9a1767e455e476dfb6916011b8bd57ce2f67be0a252d438d"
+    },
+    "wave_modeling/real_run/review_20261209/visual_sjtu/geometric_leak_audit.csv": {
+      "group": "review_20261209",
+      "size": 2424,
+      "sha256": "98f92705e3b9abc1705c7a6a0ef8005abbf221d3e2ddebe29f8920859f0e2dd3"
+    },
+    "wave_modeling/real_run/review_20261209/visual_sjtu/sjtu_wrong_time_control.csv": {
+      "group": "review_20261209",
+      "size": 916,
+      "sha256": "996d812db033cbe3a9ff07370c0fcbfee45d72a8ab79beccc74d4a3ef2c61a42"
+    }
+  }
+}

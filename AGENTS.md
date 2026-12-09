@@ -117,5 +117,11 @@ v3 检测(02c_detection_v3_localmax.py: 白顶帽 + 圆形局部极大值 r=6 + 
 
 ## 环境
 
-`.venv_fs/Scripts/python.exe`（全部依赖已装：torch+cu128, cv2, streamlit, plotly）。
+`.venv_fs/Scripts/python.exe`（全部依赖已装：torch+cu128, cv2, streamlit, plotly, ruff）。
 打印中文/特殊符号时设 `PYTHONIOENCODING=utf-8`（GBK 控制台会炸）。
+
+## 软件工程防错门禁
+
+- **统一自检入口**：`.venv_fs/Scripts/python.exe scripts/guard.py`（~5s：检查未跟踪 `.py` / 大文件与二进制禁入 + AST/Ruff 致命错误扫描 `E9,F63,F7,F82` + 定稿快照只读锁与大小快检 + 并行运行 4 组 43 项回归单测）。修改核心算法后运行 `--golden`（~45s）附加逐字节 SHA-256 与 2026-12-09 论文金标准物理指标契约断言。
+- **Git 提交钩子**：仓库通过 `git config core.hooksPath .githooks` 启用 `.githooks/pre-commit`（自动调用 `scripts/guard.py --staged`）。**禁止使用 `--no-verify` 绕过门禁**；新克隆环境首次需运行一次 `git config core.hooksPath .githooks`。
+- **定稿快照只读锁**：`wave_modeling/real_run/review_20261209/`、`wave_modeling/real_run/_before_pipeline_update/` 与 `camera_calibration/params/*.npz` 已在文件系统设为只读，并由 `scripts/snapshots_manifest.json` 记录 SHA-256 指纹（里程碑标签 `v2026.12.09-review`）。新实验必须指定独立 `--output-dir`，**严禁擅自解锁或覆写定稿快照**。
