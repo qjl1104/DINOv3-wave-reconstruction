@@ -143,8 +143,8 @@ def render_fig1_sustech(extractor: StreamingDinoExtractor) -> Path:
         rep_triplets[side] = (trip[0], trip[1], trip[2])
         gc.collect()
 
-    # Train winning KISS decoder (D0_Ridge on FixedBG L6 3f_diff) strictly on 16-20s
-    X_tr = assemble_features(sampled_dino, {}, ds.sides, "dino", "delta_fixed", ("L6",), "3f_diff", "tr16")
+    # Train winning strictly online-causal KISS decoder (D0_Ridge on FixedBG L6 2f_causal) on 16-20s
+    X_tr = assemble_features(sampled_dino, {}, ds.sides, "dino", "delta_fixed", ("L6",), "2f_causal", "tr16")
     y_tr = ds.df_tr16["eta_mm"].to_numpy(dtype=np.float64)
     f_tr = ds.df_tr16["frame"].to_numpy(dtype=int)
     dec = RidgeDecoder(device=extractor.device).fit(X_tr, y_tr, f_tr)
@@ -161,7 +161,7 @@ def render_fig1_sustech(extractor: StreamingDinoExtractor) -> Path:
     )
 
     X_dense = extractor.extract_dense_frame_points(
-        rep_triplets, grid_spec.side_uv_norm, ds.sides, layers=("L6",), temporal="3f_diff"
+        rep_triplets, grid_spec.side_uv_norm, ds.sides, layers=("L6",), temporal="2f_causal"
     )
     eta_dense = dec.predict(X_dense)
     field_2d = _render_field_2d(grid_spec.valid_mask_2d, eta_dense)
@@ -171,12 +171,13 @@ def render_fig1_sustech(extractor: StreamingDinoExtractor) -> Path:
     t_te = cache["t_s"]
     y_te = cache["y_te"]
     seg_te = cache["seg_id"]
+    p_l6_2fc = cache["pred_tr16_dino_l6_2f_causal"]
     p_l6 = cache["pred_tr16_dino_l6_3f"]
     p_su = cache["pred_tr16_su_l612_3f"]
     p_pix = cache["pred_tr16_pixel3f"]
     p_msk = cache["pred_tr16_mask3f"]
     m26 = (t_te >= 26.0) & (t_te < 36.21)
-    m_l6 = compute_metrics(p_l6[m26], y_te[m26])
+    m_l6_2fc = compute_metrics(p_l6_2fc[m26], y_te[m26])
 
     # Compose 2-row publication figure (generous wspace to avoid colorbar/ylabel overlap)
     fig = plt.figure(figsize=(16.0, 8.8))
@@ -224,13 +225,12 @@ def render_fig1_sustech(extractor: StreamingDinoExtractor) -> Path:
     ax2.set_ylabel("v (mm)")
     ax2.legend(loc="lower right", framealpha=0.85)
 
-    # (d) Scatter on all 1391 independent 26-36.2s points
+    # (d) Scatter on all 1391 independent 26-36.2s points (strictly online-causal 2f_causal)
     ax3 = fig.add_subplot(gs[0, 3])
-    ax3.scatter(y_te[m26], p_l6[m26], s=7, alpha=0.35, color="#1f77b4", edgecolors="none")
+    ax3.scatter(y_te[m26], p_l6_2fc[m26], s=7, alpha=0.35, color="#1f77b4", edgecolors="none")
     lim = 40.0
     ax3.plot([-lim, lim], [-lim, lim], "k--", lw=1.1, label="y = x")
-    # Linear fit line illustrating regression-to-the-mean slope
-    slope, intercept = np.polyfit(y_te[m26], p_l6[m26], 1)
+    slope, intercept = np.polyfit(y_te[m26], p_l6_2fc[m26], 1)
     xs = np.array([-lim, lim])
     ax3.plot(xs, slope * xs + intercept, color="#d62728", lw=1.4, label=f"Fit slope={slope:.2f}")
     ax3.set_xlim(-lim, lim)
@@ -238,10 +238,10 @@ def render_fig1_sustech(extractor: StreamingDinoExtractor) -> Path:
     ax3.set_aspect("equal", "box")
     ax3.grid(alpha=0.3)
     ax3.set_xlabel("Stereo 3D GT $\\eta$ (mm)")
-    ax3.set_ylabel("DINOv3 Pred $\\hat{\\eta}$ (mm)")
+    ax3.set_ylabel("DINOv3 Causal $\\hat{\\eta}$ (mm)")
     ax3.set_title(
-        f"(d) 26-36.2s Indep. Eval (N={int(m26.sum())})\n"
-        f"RMSE={m_l6['RMSE']:.2f}mm, $R^2$={m_l6['R2']:.3f}, r={m_l6['r']:.3f}"
+        f"(d) 26-36.2s Online-Causal (N={int(m26.sum())})\n"
+        f"RMSE={m_l6_2fc['RMSE']:.2f}mm, $R^2$={m_l6_2fc['R2']:.3f}, r={m_l6_2fc['r']:.3f}"
     )
     ax3.legend(loc="upper left", framealpha=0.85)
 
@@ -255,7 +255,7 @@ def render_fig1_sustech(extractor: StreamingDinoExtractor) -> Path:
         yy = y_te[ms][ord_i]
         ax_b.plot(tt, yy, "k-", lw=2.0, label=f"Stereo 3D GT (seg #{sid}, n={len(tt)})")
         for pred_arr, lbl, col, ls in [
-            (p_l6, "DINOv3 FixedBG L6 3f", "#d62728", "-"),
+            (p_l6_2fc, "DINOv3 L6 (2f_causal)", "#d62728", "-"),
             (p_su, "STATIC_UNION (0 mask motion)", "#1f77b4", "--"),
             (p_pix, "Pixel_Delta 3f", "#2ca02c", ":"),
             (p_msk, "MASK_ONLY 3f (leak ceil)", "#7f7f7f", "-."),
@@ -429,54 +429,69 @@ def render_fig2_forliu(extractor: StreamingDinoExtractor) -> Path:
     cb = fig.colorbar(im_last, ax=top_axes, fraction=0.018, pad=0.018)
     cb.set_label(r"$\eta$ (mm)")
 
-    # Bottom-left: Out-of-Convex-Hull RMSE across 5%-100% sparsity
+    # Bottom-left: Out-of-Convex-Hull RMSE across 5%-100% sparsity (3-seed mean +- std)
     ax_bl = fig.add_subplot(gs[1, 0:3])
     method_styles = [
         ("Delaunay (+NN out-hull)", "Delaunay (+NN)", "#7f7f7f", "s", "--"),
         ("Pixel_Delta (3f_diff)", "Pixel_Delta (3f)", "#2ca02c", "^", ":"),
         ("1_MASK_ONLY (3f, leak ceil)", "MASK_ONLY (3f, leak)", "#9467bd", "v", "-."),
-        ("2_DINO_Delta (3f_diff)", "DINOv3 Visual (3f)", "#1f77b4", "o", "-"),
+        ("2_DINO_Delta (2f_causal)", "DINOv3 Causal (2f)", "#1f77b4", "o", "-"),
         ("3a_GaussianBlend (Anchor+DINO)", "Hybrid GaussianBlend", "#d62728", "D", "-"),
-        ("3c_ResidualKrig350 (Anchor+DINO)", "ResidualKrig (350mm)", "#ff7f0e", "P", "--"),
+        ("3c_ResidualKrig350_LOO (Anchor+DINO)", "ResidualKrig LOO (350mm)", "#ff7f0e", "P", "--"),
     ]
     for mkey, mlbl, col, mk, ls in method_styles:
         sub = sp_df[sp_df["method"] == mkey].sort_values("sparsity_pct")
-        ax_bl.plot(sub["sparsity_pct"], sub["OutHull_RMSE"], color=col, marker=mk, ls=ls, lw=1.8, ms=5.5, label=mlbl)
+        if len(sub) == 0:
+            continue
+        x_v = sub["sparsity_pct"].to_numpy()
+        y_v = sub["OutHull_RMSE"].to_numpy()
+        ax_bl.plot(x_v, y_v, color=col, marker=mk, ls=ls, lw=1.8, ms=5.5, label=mlbl)
+        if "OutHull_RMSE_std" in sub.columns and mkey in ("Delaunay (+NN out-hull)", "3a_GaussianBlend (Anchor+DINO)"):
+            sd_v = sub["OutHull_RMSE_std"].to_numpy()
+            ax_bl.fill_between(x_v, y_v - sd_v, y_v + sd_v, color=col, alpha=0.14)
     ax_bl.set_xscale("log")
     ax_bl.set_xticks([5, 10, 25, 100])
     ax_bl.get_xaxis().set_major_formatter(matplotlib.ticker.ScalarFormatter())
-    ax_bl.set_xlabel("Retained Training Track Fraction (%) [5% ~3 anchors/f -> 100% ~48 anchors/f]")
+    ax_bl.set_xlabel("Retained 3D Anchor Track Fraction (%) [5% ~3 anchors/f -> 100% ~51 anchors/f]")
     ax_bl.set_ylabel("Out-of-Convex-Hull RMSE (mm)")
-    ax_bl.set_title("(d) Out-of-Hull Extrapolation Error vs. Anchor Density")
+    ax_bl.set_title("(d) Out-of-Hull Error vs. 3D Anchor Fraction (3-Seed Mean $\\pm$ Std)")
     ax_bl.grid(alpha=0.3)
-    ax_bl.legend(loc="upper right", ncol=2, fontsize=7.4, framealpha=0.9)
+    ax_bl.legend(loc="upper right", ncol=2, fontsize=7.3, framealpha=0.9)
 
-    # Bottom-right: Overall ALL RMSE across 5%-100% sparsity
+    # Bottom-right: Overall ALL RMSE across 5%-100% sparsity (3-seed mean +- std)
     ax_br = fig.add_subplot(gs[1, 3:6])
     for mkey, mlbl, col, mk, ls in method_styles:
         sub = sp_df[sp_df["method"] == mkey].sort_values("sparsity_pct")
-        ax_br.plot(sub["sparsity_pct"], sub["ALL_RMSE"], color=col, marker=mk, ls=ls, lw=1.8, ms=5.5, label=mlbl)
+        if len(sub) == 0:
+            continue
+        x_v = sub["sparsity_pct"].to_numpy()
+        y_v = sub["ALL_RMSE"].to_numpy()
+        ax_br.plot(x_v, y_v, color=col, marker=mk, ls=ls, lw=1.8, ms=5.5, label=mlbl)
+        if "ALL_RMSE_std" in sub.columns and mkey in ("Delaunay (+NN out-hull)", "3a_GaussianBlend (Anchor+DINO)"):
+            sd_v = sub["ALL_RMSE_std"].to_numpy()
+            ax_br.fill_between(x_v, y_v - sd_v, y_v + sd_v, color=col, alpha=0.14)
     # Annotate 100% Hybrid champion point cleanly above the curve
     h100 = sp_df[(sp_df["method"] == "3a_GaussianBlend (Anchor+DINO)") & (sp_df["sparsity_pct"] == 100)].iloc[0]
+    h100_sd = float(h100["ALL_RMSE_std"]) if "ALL_RMSE_std" in sp_df.columns else 0.0
     ax_br.annotate(
-        f"100% Hybrid:\n{h100['ALL_RMSE']:.2f}mm ($R^2$={h100['ALL_R2']:.3f})",
-        xy=(100, h100["ALL_RMSE"]), xytext=(36, 17.5),
+        f"100% Hybrid (3-seed):\n{h100['ALL_RMSE']:.2f}$\\pm${h100_sd:.2f}mm ($R^2$={h100['ALL_R2']:.3f})",
+        xy=(100, h100["ALL_RMSE"]), xytext=(28, 17.5),
         arrowprops={"arrowstyle": "->", "color": "#d62728", "lw": 1.3},
-        fontsize=8.0, fontweight="bold", color="#d62728",
+        fontsize=7.8, fontweight="bold", color="#d62728",
         bbox={"boxstyle": "round,pad=0.25", "fc": "white", "ec": "#d62728", "alpha": 0.9},
     )
     ax_br.set_xscale("log")
     ax_br.set_xticks([5, 10, 25, 100])
     ax_br.get_xaxis().set_major_formatter(matplotlib.ticker.ScalarFormatter())
-    ax_br.set_xlabel("Retained Training Track Fraction (%)")
+    ax_br.set_xlabel("Retained 3D Anchor Track Fraction (%) [Same-Window B1 Evaluation]")
     ax_br.set_ylabel("Overall Held-Out Track RMSE (mm)")
-    ax_br.set_title("(e) Overall Field Reconstruction Error vs. Anchor Density (25% Held-Out Tracks)")
+    ax_br.set_title("(e) Overall Same-Window Reconstruction Error (25% Held-Out Tracks, 3 Seeds)")
     ax_br.grid(alpha=0.3)
-    ax_br.legend(loc="upper right", ncol=2, fontsize=7.4, framealpha=0.9)
+    ax_br.legend(loc="upper right", ncol=2, fontsize=7.3, framealpha=0.9)
 
     fig.suptitle(
-        "For Liu Irregular Wave (5,000 Raw Stereo Pairs): Out-of-Convex-Hull Visual Completion & Anchor Fusion",
-        fontsize=12.5, fontweight="bold", y=0.985,
+        "For Liu Irregular Wave (Block 1): Same-Window Sparse 3D Anchor Spatial Completion & Out-of-Hull Recovery",
+        fontsize=12.2, fontweight="bold", y=0.985,
     )
     out_path = OUT_DIR / "fig2_forliu_hull_completion.png"
     fig.savefig(out_path, dpi=300, bbox_inches="tight")
@@ -503,6 +518,7 @@ def render_fig3_sjtu(extractor: StreamingDinoExtractor) -> Path:
     v_te = cache["v_mm"]
     y_te = cache["y_te"]
     p_pinn = cache["pred_pinn"]
+    p_causal = cache["pred_dino_l612_2fc"]
     p_ridge = cache["pred_dino_l612_3f"]
     p_mlp = cache["ablate_D2b_PCAResMLP_Huber"]
     p_msk = cache["pred_mask3f"]
@@ -516,33 +532,23 @@ def render_fig3_sjtu(extractor: StreamingDinoExtractor) -> Path:
     m_rep = (fr_te == rep_fr)
     print(f"  Selected SJTU future frame={rep_fr} (t={rep_t:.2f}s, N_pts={int(m_rep.sum())})", flush=True)
 
-    # Fit FixedBG & D2b_PCAResMLP_Huber strictly on first 80% train frames for dense snapshot
-    need_tr = sorted({fr + off for fr in ds.tr_frames_sel for off in (-ds.dt_frames, 0, ds.dt_frames) if 0 <= fr + off < 1000})
-    f2i_tr = {fr: i for i, fr in enumerate(need_tr)}
-    tr_bg_idx = np.array([f2i_tr[fr] for fr in ds.tr_frames_sel], dtype=int)
-
+    # Fit causal FixedBG strictly on guard-banded train frames (fr <= 795)
     g_list, m_list = [], []
-    for fr in need_tr:
+    for fr in ds.tr_frames_sel:
         a, b = mask_and_downscale(ds.read_raw("R", fr), SJTU_RIGHT_MASK)
         g_list.append(a)
         m_list.append(b)
-    g_st = np.stack(g_list)
-    m_st = np.stack(m_list)
+    bg = CausalBackgroundModel().fit(np.stack(g_list), np.stack(m_list))
     del g_list, m_list
-
-    bg = CausalBackgroundModel().fit(g_st[tr_bg_idx], m_st[tr_bg_idx])
-    u8_tr = bg.build_delta_fixed(g_st, m_st)
-    q_tr = make_query_sets([("tr", ds.df_train, None)], "R", f2i_tr, sx, sy, nw, nh, ds.dt_frames, normalized=True)
-    sd_tr = {("delta_fixed", "R"): extractor.extract_and_sample_streaming(u8_tr, q_tr, layers=("L6", "L12"))}
-    del u8_tr, g_st, m_st
     gc.collect()
 
-    X_tr = assemble_features(sd_tr, {}, ds.sides, "dino", "delta_fixed", ("L6", "L12"), "3f_diff", "tr")
-    dec_mlp = PCAMLPDecoder(
-        k_dim=128, hidden_dim=128, dropout=0.25, loss_type="huber", use_uv=False, device=extractor.device
-    ).fit(X_tr, ds.df_train["eta_mm"].to_numpy(dtype=np.float64), ds.df_train["frame"].to_numpy(dtype=int))
-    del sd_tr, X_tr
-    gc.collect()
+    # Load EXACT benchmark-evaluated PCAMLP checkpoint (100% weight consistency with time-series!)
+    ckpt_path = OUT_DIR / "cache_sjtu_mlp.pt"
+    if ckpt_path.exists():
+        dec_mlp = PCAMLPDecoder.load_checkpoint(ckpt_path, device=extractor.device)
+        print(f"  Loaded exact evaluated checkpoint: {ckpt_path.name}", flush=True)
+    else:
+        raise FileNotFoundError(f"Expected benchmark checkpoint {ckpt_path}; run run_benchmarks.py first.")
 
     # Build rep frame triplet & dense physical mesh
     trip = []
@@ -582,7 +588,7 @@ def render_fig3_sjtu(extractor: StreamingDinoExtractor) -> Path:
                 fr / 50.0,
                 float(np.median(y_te[mg])),
                 float(np.median(p_mlp[mg])),
-                float(np.median(p_ridge[mg])),
+                float(np.median(p_causal[mg])),
                 float(np.median(p_pinn[mg])),
                 float(np.median(p_msk[mg])),
             ))
@@ -591,7 +597,7 @@ def render_fig3_sjtu(extractor: StreamingDinoExtractor) -> Path:
     m_pinn = compute_metrics(p_pinn, y_te)
     m_pix = compute_metrics(p_pix, y_te)
     m_msk = compute_metrics(p_msk, y_te)
-    m_ridge = compute_metrics(p_ridge, y_te)
+    m_causal = compute_metrics(p_causal, y_te)
     m_mlp = compute_metrics(p_mlp, y_te)
     m_wt = compute_metrics(p_wt, y_te)
 
@@ -615,50 +621,50 @@ def render_fig3_sjtu(extractor: StreamingDinoExtractor) -> Path:
     r_rep_dino = compute_metrics(p_mlp[m_rep], y_te[m_rep])["RMSE"]
     ax1.set_xlim(ext[0], ext[1])
     ax1.set_ylim(ext[2], ext[3])
-    ax1.set_title(f"(b) DINOv3 Dense Extrap (t={rep_t:.2f}s)\nFrame RMSE={r_rep_dino:.2f}mm (vs GT Circles)")
+    ax1.set_title(f"(b) DINOv3 Visual Recon (t={rep_t:.2f}s)\nFrame RMSE={r_rep_dino:.2f}mm (vs GT Circles)")
     ax1.set_xlabel("u (mm)")
     ax1.set_ylabel("v (mm)")
     ax1.legend(loc="lower right", fontsize=7.4, framealpha=0.88)
 
-    # (c) PINN spatial snapshot on exact same future frame (phase-collapsed)
+    # (c) PINN blind coordinate extrapolation on exact same future frame (phase-collapsed)
     ax2 = fig.add_subplot(gs[0, 4:6])
     ax2.scatter(u_te[m_rep], v_te[m_rep], c=p_pinn[m_rep], cmap="RdBu_r", vmin=-vmax, vmax=vmax,
-                s=34, edgecolors="none", label="PINN Pred")
+                s=34, edgecolors="none", label="PINN Blind Pred")
     ax2.scatter(u_te[m_rep][::4], v_te[m_rep][::4], c=y_te[m_rep][::4], cmap="RdBu_r", vmin=-vmax, vmax=vmax,
                 s=40, edgecolors="k", linewidths=0.9, label="Stereo GT (every 4th)")
     r_rep_pinn = compute_metrics(p_pinn[m_rep], y_te[m_rep])["RMSE"]
     ax2.set_xlim(ext[0], ext[1])
     ax2.set_ylim(ext[2], ext[3])
     ax2.set_yticklabels([])
-    ax2.set_title(f"(c) PINNWaveV2 Extrap (t={rep_t:.2f}s)\nAnti-Phase Collapse (Frame RMSE={r_rep_pinn:.1f}mm)")
+    ax2.set_title(f"(c) PINNWaveV2 Blind Extrap (t={rep_t:.2f}s)\nNo Future Images (Frame RMSE={r_rep_pinn:.1f}mm)")
     ax2.set_xlabel("u (mm)")
     ax2.legend(loc="lower right", fontsize=7.4, framealpha=0.88)
     cb12 = fig.colorbar(im1, ax=[ax1, ax2], fraction=0.024, pad=0.02)
     cb12.set_label(r"$\eta$ (mm)")
 
-    # (d) Virtual center-gauge time series across entire last 20% (16.0-19.9s)
+    # (d) Virtual center-gauge time series across guard-banded last 20% (fr 804-994)
     ax3 = fig.add_subplot(gs[1, 0:4])
     ax3.plot(ts_arr[:, 0], ts_arr[:, 1], "k-", lw=2.2, label="Stereo 3D GT (center virtual gauge)")
-    ax3.plot(ts_arr[:, 0], ts_arr[:, 2], "#d62728", lw=1.7, label=f"DINOv3 PCAResMLP (RMSE={m_mlp['RMSE']:.2f}mm, $R^2$={m_mlp['R2']:.3f})")
-    ax3.plot(ts_arr[:, 0], ts_arr[:, 3], "#ff7f0e", ls="--", lw=1.4, label=f"DINOv3 Ridge (RMSE={m_ridge['RMSE']:.2f}mm, $R^2$={m_ridge['R2']:.3f})")
-    ax3.plot(ts_arr[:, 0], ts_arr[:, 4], "#9467bd", ls="-.", lw=1.6, label=f"PINNWaveV2 Extrap (RMSE={m_pinn['RMSE']:.2f}mm, $R^2$={m_pinn['R2']:.2f})")
-    ax3.plot(ts_arr[:, 0], ts_arr[:, 5], "#7f7f7f", ls=":", lw=1.3, label=f"MASK_ONLY 3f (RMSE={m_msk['RMSE']:.2f}mm, leak ceil)")
+    ax3.plot(ts_arr[:, 0], ts_arr[:, 2], "#d62728", lw=1.7, label=f"DINOv3 ResMLP (3f: {m_mlp['RMSE']:.2f}mm, $R^2$={m_mlp['R2']:.3f})")
+    ax3.plot(ts_arr[:, 0], ts_arr[:, 3], "#ff7f0e", ls="--", lw=1.4, label=f"DINOv3 Ridge (2f_causal: {m_causal['RMSE']:.2f}mm, $R^2$={m_causal['R2']:.3f})")
+    ax3.plot(ts_arr[:, 0], ts_arr[:, 4], "#9467bd", ls="-.", lw=1.6, label=f"PINN Blind Extrap ({m_pinn['RMSE']:.2f}mm, $R^2$={m_pinn['R2']:.2f})")
+    ax3.plot(ts_arr[:, 0], ts_arr[:, 5], "#7f7f7f", ls=":", lw=1.3, label=f"MASK_ONLY 3f ({m_msk['RMSE']:.2f}mm, leak ceil)")
     ax3.axvline(rep_t, color="#1f77b4", ls=":", lw=1.2, alpha=0.8)
     ax3.set_ylim(-50, 72)
-    ax3.set_xlabel("t (s)  [Unseen Future 20% Window: fr 800-995]")
+    ax3.set_xlabel("t (s)  [Guard-Banded Unseen Last 20% Window: fr 804-994]")
     ax3.set_ylabel(r"Center Surface $\eta$ (mm)")
-    ax3.set_title("(d) Future Time-Series Extrapolation (First 80% Train -> Last 20% Unseen)")
+    ax3.set_title("(d) Unseen Last-20% Time Series: Real-Time Visual Recon vs. Blind PINN Extrapolation")
     ax3.grid(alpha=0.3)
-    ax3.legend(loc="upper right", ncol=2, fontsize=7.3, framealpha=0.92)
+    ax3.legend(loc="upper right", ncol=2, fontsize=7.2, framealpha=0.92)
 
-    # (e) Bar summary on all N=38,210 aligned future points
+    # (e) Bar summary on all N=37,460 guard-banded future points
     ax4 = fig.add_subplot(gs[1, 4:6])
     bars = [
-        ("PINN\nExtrap", m_pinn["RMSE"], m_pinn["R2"], "#9467bd"),
+        ("PINN\n(Blind)", m_pinn["RMSE"], m_pinn["R2"], "#9467bd"),
         ("TestWT\n(Perm)", m_wt["RMSE"], m_wt["R2"], "#bdbdbd"),
         ("Pixel\nDelta", m_pix["RMSE"], m_pix["R2"], "#2ca02c"),
         ("MASK\nONLY 3f", m_msk["RMSE"], m_msk["R2"], "#7f7f7f"),
-        ("DINO\nRidge", m_ridge["RMSE"], m_ridge["R2"], "#ff7f0e"),
+        ("DINO\nCausal 2f", m_causal["RMSE"], m_causal["R2"], "#ff7f0e"),
         ("DINO\nResMLP", m_mlp["RMSE"], m_mlp["R2"], "#d62728"),
     ]
     xs = np.arange(len(bars))
@@ -668,15 +674,15 @@ def render_fig3_sjtu(extractor: StreamingDinoExtractor) -> Path:
     for i, (_, rm, r2, _) in enumerate(bars):
         ax4.text(i, rm + 1.0, f"{rm:.1f}\n({r2:+.2f})", ha="center", va="bottom", fontsize=7.2, fontweight="bold")
     ax4.set_xticks(xs)
-    ax4.set_xticklabels([b[0] for b in bars], fontsize=7.6)
+    ax4.set_xticklabels([b[0] for b in bars], fontsize=7.4)
     ax4.set_ylim(0, max(rmses) * 1.24)
-    ax4.set_ylabel("Future 20% RMSE (mm)")
-    ax4.set_title(f"(e) Aligned Eval (N={len(y_te):,})\nTop: RMSE (mm) & ($R^2$)")
+    ax4.set_ylabel("Last 20% RMSE (mm)")
+    ax4.set_title(f"(e) Guard-Banded Eval (N={len(y_te):,})\nTop: RMSE (mm) & ($R^2$)")
     ax4.grid(axis="y", alpha=0.3)
 
     fig.suptitle(
-        "SJTU Regular Wave (Right Raw View): First 80% -> Last 20% Temporal Extrapolation vs. PINNWaveV2",
-        fontsize=12.5, fontweight="bold", y=0.985,
+        "SJTU Regular Wave (Right Raw View, Guard-Banded Last 20%): Real-Time Visual Recon vs. Blind PINN Extrap",
+        fontsize=12.1, fontweight="bold", y=0.985,
     )
     out_path = OUT_DIR / "fig3_sjtu_temporal_extrap.png"
     fig.savefig(out_path, dpi=300, bbox_inches="tight")
@@ -703,46 +709,46 @@ def render_fig4_overview() -> Path:
         row = df[(df["dataset"] == dataset) & (df["method"] == method)].iloc[0]
         return float(row["WT_RMSE"]), float(row["WT_R2"])
 
-    fig, axes = plt.subplots(1, 3, figsize=(15.4, 4.9))
+    fig, axes = plt.subplots(1, 3, figsize=(15.6, 4.9))
 
-    # Panel 1: SUSTech 11/23 (16-20s -> 26-36.2s)
+    # Panel 1: SUSTech 11/23 (16-20s & 14.1-20s -> 26-36.2s)
     sus_items = [
         ("Train\nMean", *_pick("SUSTech_16to20", "0_TrainMean"), "#b0b0b0"),
-        ("TestWT\n(Perm)", *_pick_wt("SUSTech_16to20", "2_DINO_FixedBG L6 (3f_diff)"), "#c7c7c7"),
+        ("TestWT\n(Perm)", *_pick_wt("SUSTech_16to20", "2_DINO_FixedBG L6 (2f_causal)"), "#c7c7c7"),
         ("MASK\n1f L12", *_pick("SUSTech_16to20", "1_MASK_ONLY L12 (1f, leak ceil)"), "#969696"),
         ("MASK\n3f L6+12", *_pick("SUSTech_16to20", "1_MASK_ONLY L6+12 (3f_diff, leak)"), "#737373"),
         ("Pixel\nDelta 1f", *_pick("SUSTech_16to20", "Pixel_Delta (FixedBG, 1f)"), "#2ca02c"),
-        ("DINO L6\n16-20s", *_pick("SUSTech_16to20", "2_DINO_FixedBG L6 (3f_diff)"), "#ff7f0e"),
-        ("DINO L6\n14-20s", *_pick("SUSTech_14to20", "2_DINO_FixedBG L6 (3f_diff)"), "#d62728"),
+        ("DINO 2f\nCausal 16s", *_pick("SUSTech_16to20", "2_DINO_FixedBG L6 (2f_causal)"), "#ff7f0e"),
+        ("DINO 3f\n14-20s", *_pick("SUSTech_14to20", "2_DINO_FixedBG L6 (3f_diff)"), "#d62728"),
     ]
 
     # Panel 2: For Liu Cross-Block (B1 -> B2/B3)
     fl_items = [
         ("Train\nMean", *_pick("ForLiu_CrossBlock", "0_TrainMean"), "#b0b0b0"),
-        ("TestWT\n(Perm)", *_pick_wt("ForLiu_CrossBlock", "2_DINO_SlidingBG L6+12 (3f_diff)"), "#c7c7c7"),
-        ("Pixel\nDelta 3f", *_pick("ForLiu_CrossBlock", "Pixel_Delta (FixedBG, 3f_diff)"), "#2ca02c"),
+        ("TestWT\n(Perm)", *_pick_wt("ForLiu_CrossBlock", "2_DINO_SlidingBG L6+12 (2f_causal)"), "#c7c7c7"),
+        ("Pixel\nDelta 2f", *_pick("ForLiu_CrossBlock", "Pixel_Delta (FixedBG, 2f_causal)"), "#2ca02c"),
         ("MASK\n1f L12", *_pick("ForLiu_CrossBlock", "1_MASK_ONLY L12 (1f, leak ceil)"), "#969696"),
         ("MASK\n3f L6+12", *_pick("ForLiu_CrossBlock", "1_MASK_ONLY L6+12 (3f_diff, leak)"), "#737373"),
-        ("DINO Fix\nL6+12 1f", *_pick("ForLiu_CrossBlock", "2_DINO_FixedBG L6+12 (1f)"), "#ff7f0e"),
-        ("DINO Slid\nL6+12 3f", *_pick("ForLiu_CrossBlock", "2_DINO_SlidingBG L6+12 (3f_diff)"), "#d62728"),
+        ("DINO Fix\n1f L6+12", *_pick("ForLiu_CrossBlock", "2_DINO_FixedBG L6+12 (1f)"), "#ff7f0e"),
+        ("DINO Slid\nCausal 2f", *_pick("ForLiu_CrossBlock", "2_DINO_SlidingBG L6+12 (2f_causal)"), "#d62728"),
     ]
 
-    # Panel 3: SJTU Right View (80% -> 20% vs PINN)
+    # Panel 3: SJTU Right View (Guard-Banded 80% -> 20% vs Blind PINN)
     sj_mlp = abl[(abl["dataset"] == "SJTU_Temporal80_20") & (abl["decoder"] == "D2b_PCAResMLP_Huber")].iloc[0]
     sj_items = [
-        ("PINN\nExtrap", *_pick("SJTU_Temporal80_20", "0_PINNWaveV2 (Temporal Extrap)"), "#9467bd"),
-        ("TestWT\n(Perm)", *_pick_wt("SJTU_Temporal80_20", "2_DINO_FixedBG L6+12 (3f_diff)"), "#c7c7c7"),
+        ("PINN\n(Blind)", *_pick("SJTU_Temporal80_20", "0_PINNWaveV2 (Blind Coord Extrap)"), "#9467bd"),
+        ("TestWT\n(Perm)", *_pick_wt("SJTU_Temporal80_20", "2_DINO_FixedBG L6+12 (2f_causal)"), "#c7c7c7"),
         ("MASK\n1f L6", *_pick("SJTU_Temporal80_20", "1_MASK_ONLY L6 (1f, leak ceil)"), "#969696"),
-        ("Pixel\nDelta 3f", *_pick("SJTU_Temporal80_20", "Pixel_Delta (FixedBG, 3f_diff)"), "#2ca02c"),
+        ("Pixel\nDelta 2f", *_pick("SJTU_Temporal80_20", "Pixel_Delta (FixedBG, 2f_causal)"), "#2ca02c"),
         ("MASK\n3f L6+12", *_pick("SJTU_Temporal80_20", "1_MASK_ONLY L6+12 (3f_diff, leak)"), "#737373"),
-        ("DINO\nRidge 3f", *_pick("SJTU_Temporal80_20", "2_DINO_FixedBG L6+12 (3f_diff)"), "#ff7f0e"),
+        ("DINO\nCausal 2f", *_pick("SJTU_Temporal80_20", "2_DINO_FixedBG L6+12 (2f_causal)"), "#ff7f0e"),
         ("DINO\nResMLP", float(sj_mlp["RMSE"]), float(sj_mlp["R2"]), "#d62728"),
     ]
 
     specs = [
-        (axes[0], sus_items, "(a) SUSTech 11/23 (<1% Sparse)\nLong-Horizon 6-16s Extrap (N=1,391)"),
+        (axes[0], sus_items, "(a) SUSTech 11/23 (<1% Sparse)\nLong-Horizon 6-16s Visual Recon (N=1,391)"),
         (axes[1], fl_items, "(b) For Liu Irregular Wave\nCross-Block B1 -> B2/B3 (N=8,557)"),
-        (axes[2], sj_items, "(c) SJTU Regular Wave (Right Raw)\nFirst 80% -> Last 20% vs PINN (N=38,210)"),
+        (axes[2], sj_items, "(c) SJTU Regular Wave (Guard-Banded)\nVisual Recon vs. Blind PINN (N=37,460)"),
     ]
     for ax, items, title in specs:
         xs = np.arange(len(items))

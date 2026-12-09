@@ -1,6 +1,6 @@
 {
   "device": "cuda",
-  "datasets": [
+  "last_run_datasets": [
     "sustech",
     "forliu",
     "sjtu"
@@ -13,22 +13,27 @@
       "L": {
         "mask_pct": 7.499941454701281,
         "static_union_pct": 75.0762939453125,
-        "delta_std": 6.14068078994751,
-        "d_scale": 21.492382764816284
+        "delta_std_16": 6.14068078994751,
+        "delta_std_14": 6.157321929931641
       },
       "R": {
         "mask_pct": 14.063052815665483,
         "static_union_pct": 88.9666748046875,
-        "delta_std": 6.549729347229004,
-        "d_scale": 22.924052715301514
+        "delta_std_16": 6.549729347229004,
+        "delta_std_14": 6.660007476806641
       }
     },
-    "elapsed_s": 194.4
+    "elapsed_s": 267.9
   },
   "forliu": {
     "n_b1": 7143,
     "n_b2": 3725,
     "n_b3": 4832,
+    "sparse_seeds": [
+      42,
+      43,
+      44
+    ],
     "sides": {
       "L": {
         "mask_pct": 21.019099764644352,
@@ -41,14 +46,27 @@
         "d_scale": 12.925857424736023
       }
     },
-    "elapsed_s": 102.7
+    "elapsed_s": 128.9
   },
   "sjtu": {
     "f_split": 799,
-    "n_train": 59260,
-    "n_test": 38210,
-    "mask_pct": 15.503248882627283,
-    "delta_std": 3.8672091960906982,
+    "train_fr_range": [
+      4,
+      794
+    ],
+    "test_fr_range": [
+      804,
+      994
+    ],
+    "n_train": 58885,
+    "n_test": 37460,
+    "mask_pct": 15.500322772823838,
+    "delta_std": 3.868969202041626,
+    "mlp_3seed_rmse": [
+      6.418,
+      6.47,
+      6.427
+    ],
     "pinn_baseline": {
       "c_prior": 1995.4688261696585,
       "dir_prior": [
@@ -56,14 +74,14 @@
         -0.685478641909487
       ],
       "full_test_N": 78423,
-      "full_test_RMSE": 42.997668406951675,
-      "full_test_R2": -1.2163552046271149,
-      "aligned_test_N": 38210,
-      "aligned_test_RMSE": 42.958509498365146,
-      "aligned_test_R2": -1.2174680998664287,
-      "elapsed_s": 56.2
+      "full_test_RMSE": 42.99771321321054,
+      "full_test_R2": -1.2163598237909183,
+      "aligned_test_N": 37460,
+      "aligned_test_RMSE": 43.37568188735661,
+      "aligned_test_R2": -1.2547330297363204,
+      "elapsed_s": 56.4
     },
-    "elapsed_s": 295.1
+    "elapsed_s": 6942.6
   },
-  "total_elapsed_s": 594.1
+  "last_run_elapsed_s": 7341.8
 }

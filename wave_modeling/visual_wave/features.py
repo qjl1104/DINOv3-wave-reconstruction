@@ -142,12 +142,19 @@ class StreamingDinoExtractor:
             ``(M, D)`` float32 feature matrix ready for decoder inference.
         """
         per_off = {"m": [], "0": [], "p": []}
-        offsets = ("0",) if temporal == "1f" else ("m", "0", "p")
+        if temporal == "1f":
+            offsets = ("0",)
+        elif temporal == "2f_causal":
+            offsets = ("m", "0")
+        else:
+            offsets = ("m", "0", "p")
 
         for side in sides:
             img_m, img_0, img_p = side_triplets_u8[side]
             if temporal == "1f":
                 batch = img_0[None, :, :]
+            elif temporal == "2f_causal":
+                batch = np.stack([img_m, img_0], axis=0)
             else:
                 batch = np.stack([img_m, img_0, img_p], axis=0)
             grids = self._forward_batch(batch, layers)
@@ -164,6 +171,8 @@ class StreamingDinoExtractor:
         if temporal == "1f":
             return f_0
         f_m = np.hstack(per_off["m"]).astype(np.float32)
+        if temporal == "2f_causal":
+            return np.hstack([f_0, f_0 - f_m])
         f_p = np.hstack(per_off["p"]).astype(np.float32)
         if temporal == "3f_diff":
             return np.hstack([f_0, f_p - f_m])
@@ -232,6 +241,9 @@ def assemble_features(
     if temporal == "1f":
         return f0
     fm = _one_offset("m")
+    if temporal == "2f_causal":
+        # Strictly online-causal backward difference [f(t), f(t) - f(t-dt)] (zero future frames)
+        return np.hstack([f0, f0 - fm])
     fp = _one_offset("p")
     if temporal == "3f_diff":
         return np.hstack([f0, fp - fm])

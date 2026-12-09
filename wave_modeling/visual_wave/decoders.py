@@ -146,18 +146,21 @@ class BaseDecoder:
 
 
 class RidgeDecoder(BaseDecoder):
-    """D0: Closed-form GPU ridge regression (exact regression anchor for Stage 1 & 2)."""
+    """D0: Closed-form GPU ridge regression with strict inner-train standardization & exact LOO."""
 
     def __init__(
         self,
-        alphas: Sequence[float] = (30.0, 100.0, 300.0, 1000.0, 3000.0, 10000.0, 30000.0, 100000.0, 300000.0),
+        alphas: Sequence[float] = (
+            0.3, 1.0, 3.0, 10.0, 30.0, 100.0, 300.0,
+            1000.0, 3000.0, 10000.0, 30000.0, 100000.0, 300000.0,
+        ),
         device: Optional[str | torch.device] = None,
         name: str = "D0_Ridge",
     ) -> None:
         super().__init__(device=device)
         self.alphas = tuple(float(a) for a in alphas)
         self.name = name
-        self._state: dict[str, torch.Tensor] = {}
+        self._state: dict[str, Any] = {}
 
     @torch.inference_mode()
     def fit(
@@ -169,30 +172,37 @@ class RidgeDecoder(BaseDecoder):
     ) -> "RidgeDecoder":
         X = torch.from_numpy(np.asarray(X_tr, dtype=np.float32)).to(self.device)
         y = torch.from_numpy(np.asarray(y_tr, dtype=np.float32)).to(self.device)
-        Xs, mu, sd_safe, active = _standardize_fit(X)
-        ym = y.mean()
-        yc = y - ym
 
         in_tr_np, in_va_np = make_inner_val_mask(tr_frames, 0.75)
         in_tr = torch.from_numpy(in_tr_np).to(self.device)
         in_va = torch.from_numpy(in_va_np).to(self.device)
 
-        best_a = self.alphas[min(3, len(self.alphas) - 1)]
+        best_a = 1000.0
         best_mse = float("inf")
         best_va_pred = None
         if int(in_va.sum().item()) >= 20 and int(in_tr.sum().item()) >= 30:
-            A_in, y_in = Xs[in_tr], yc[in_tr]
-            A_va, y_va = Xs[in_va], yc[in_va]
+            # Fit standardization & target mean STRICTLY on inner-train (zero inner-val leak)
+            A_in, mu_in, sd_in, act_in = _standardize_fit(X[in_tr])
+            A_va = _standardize_apply(X[in_va], mu_in, sd_in, act_in)
+            ym_in = y[in_tr].mean()
+            y_in = y[in_tr] - ym_in
+            y_va = y[in_va] - ym_in
             for a in self.alphas:
                 w = _solve_ridge_torch(A_in, y_in, a)
                 pv = A_va @ w
                 mse = float(((pv - y_va) ** 2).mean().item())
                 if mse < best_mse:
                     best_mse, best_a = mse, a
-                    best_va_pred = (pv + ym).cpu().numpy()
+                    best_va_pred = (pv + ym_in).cpu().numpy()
 
+        # Refit cleanly on ALL training frames using selected best_a
+        Xs, mu, sd_safe, active = _standardize_fit(X)
+        ym = y.mean()
+        yc = y - ym
         w_full = _solve_ridge_torch(Xs, yc, best_a)
-        self._state = {"w": w_full, "mu": mu, "sd_safe": sd_safe, "active": active, "ym": ym}
+        self._state = {
+            "w": w_full, "mu": mu, "sd_safe": sd_safe, "active": active, "ym": ym, "alpha": best_a
+        }
         self.val_pred_ = best_va_pred
         self.val_true_ = np.asarray(y_tr, dtype=np.float64)[in_va_np] if best_va_pred is not None else None
         self.info = {
@@ -208,14 +218,44 @@ class RidgeDecoder(BaseDecoder):
         Xs = _standardize_apply(X, s["mu"], s["sd_safe"], s["active"])
         return (Xs @ s["w"] + s["ym"]).cpu().numpy()
 
+    @torch.inference_mode()
+    def predict_loo_train(self, X_tr: np.ndarray, y_tr: np.ndarray) -> np.ndarray:
+        """Exact closed-form Leave-One-Out predictions on training anchors via Hat matrix diagonal.
+
+        Avoids in-sample residual collapse when feeding ridge priors into ResidualAnchorFusion.
+        """
+        s = self._state
+        a = float(s["alpha"])
+        X = torch.from_numpy(np.asarray(X_tr, dtype=np.float32)).to(self.device)
+        y = torch.from_numpy(np.asarray(y_tr, dtype=np.float32)).to(self.device)
+        A = _standardize_apply(X, s["mu"], s["sd_safe"], s["active"])
+        pred_in = A @ s["w"] + s["ym"]
+        n_s, d = A.shape
+        if n_s < d:
+            K = A @ A.T
+            K.diagonal().add_(a)
+            K_inv = torch.linalg.inv(K)
+            h_ridge = 1.0 - a * torch.diagonal(K_inv)
+        else:
+            G = A.T @ A
+            G.diagonal().add_(a)
+            M = torch.linalg.solve(G, A.T)
+            h_ridge = (A * M.T).sum(dim=1)
+        denom = (1.0 - (1.0 / max(n_s, 1)) - h_ridge).clamp(min=1e-3)
+        pred_loo = y - (y - pred_in) / denom
+        return pred_loo.cpu().numpy()
+
 
 class PCARidgeDecoder(BaseDecoder):
-    """D1: Train-fitted truncated PCA + Ridge with joint inner-val (k, alpha) tuning."""
+    """D1: Train-fitted truncated PCA + Ridge with expanded (k, alpha) grid."""
 
     def __init__(
         self,
-        k_grid: Sequence[int] = (64, 128, 256),
-        alphas: Sequence[float] = (1.0, 10.0, 30.0, 100.0, 300.0, 1000.0, 3000.0, 10000.0, 30000.0),
+        k_grid: Sequence[int] = (64, 128, 256, 512),
+        alphas: Sequence[float] = (
+            0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0, 300.0,
+            1000.0, 3000.0, 10000.0, 30000.0,
+        ),
         use_uv: bool = False,
         uv_weight: float = 1.0,
         device: Optional[str | torch.device] = None,
@@ -367,7 +407,7 @@ class PCAMLPDecoder(BaseDecoder):
 
     def __init__(
         self,
-        k_dim: int = 128,
+        k_dim: int = 256,
         hidden_dim: int = 128,
         dropout: float = 0.25,
         lr: float = 1.5e-3,
@@ -515,9 +555,9 @@ class PCAMLPDecoder(BaseDecoder):
             Z_in, uv_mu_i, uv_sd_i = self._augment_uv(Z_in, uv_in)
             Z_va, _, _ = self._augment_uv(Z_va, uv_va, uv_mu_i, uv_sd_i)
 
-            # Pick best ridge init alpha on inner-val
+            # Pick best ridge init alpha on inner-val (expanded range to prevent boundary clipping)
             best_a, best_r_mse = 300.0, float("inf")
-            for a in (10.0, 30.0, 100.0, 300.0, 1000.0, 3000.0, 10000.0):
+            for a in (0.3, 1.0, 3.0, 10.0, 30.0, 100.0, 300.0, 1000.0, 3000.0, 10000.0):
                 w = _solve_ridge_torch(Z_in, y_in_c, a)
                 mse = float(((Z_va @ w - y_va_c) ** 2).mean().item())
                 if mse < best_r_mse:
@@ -569,6 +609,51 @@ class PCAMLPDecoder(BaseDecoder):
         Z = (Xs @ s["V"]) / s["z_sd"]
         Z, _, _ = self._augment_uv(Z, uv_te, s["uv_mu"], s["uv_sd"])
         return (s["model"](Z) + s["ym"]).cpu().numpy()
+
+    def save_checkpoint(self, path: str | Any) -> None:
+        s = self._state
+        payload = {
+            "in_dim": int(s["model"].linear.in_features),
+            "hidden_dim": self.hidden_dim,
+            "dropout": self.dropout,
+            "use_uv": self.use_uv,
+            "uv_weight": self.uv_weight,
+            "mu": s["mu"].cpu(),
+            "sd_safe": s["sd_safe"].cpu(),
+            "active": s["active"].cpu(),
+            "V": s["V"].cpu(),
+            "z_sd": s["z_sd"].cpu(),
+            "ym": s["ym"].cpu(),
+            "uv_mu": None if s["uv_mu"] is None else s["uv_mu"].cpu(),
+            "uv_sd": None if s["uv_sd"] is None else s["uv_sd"].cpu(),
+            "model_state": {k: v.cpu() for k, v in s["model"].state_dict().items()},
+            "info": self.info,
+        }
+        torch.save(payload, path)
+
+    @classmethod
+    def load_checkpoint(cls, path: str | Any, device: Optional[str | torch.device] = None) -> "PCAMLPDecoder":
+        dev = torch.device(device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu"))
+        p = torch.load(path, map_location=dev, weights_only=False)
+        obj = cls(
+            hidden_dim=int(p["hidden_dim"]),
+            dropout=float(p["dropout"]),
+            use_uv=bool(p["use_uv"]),
+            uv_weight=float(p["uv_weight"]),
+            device=dev,
+        )
+        mdl = _ResidualBottleneckMLP(int(p["in_dim"]), hidden_dim=obj.hidden_dim, dropout=obj.dropout).to(dev)
+        mdl.load_state_dict(p["model_state"])
+        mdl.eval()
+        obj._state = {
+            "mu": p["mu"].to(dev), "sd_safe": p["sd_safe"].to(dev), "active": p["active"].to(dev),
+            "V": p["V"].to(dev), "z_sd": p["z_sd"].to(dev), "ym": p["ym"].to(dev),
+            "uv_mu": None if p["uv_mu"] is None else p["uv_mu"].to(dev),
+            "uv_sd": None if p["uv_sd"] is None else p["uv_sd"].to(dev),
+            "model": mdl,
+        }
+        obj.info = dict(p.get("info", {}))
+        return obj
 
 
 class UVAugmentWrapper(BaseDecoder):
@@ -626,15 +711,15 @@ class ValCalWrapper(BaseDecoder):
         return self.center_ + self.gain_ * (raw - self.center_)
 
 
-def build_decoder_suite(device: Optional[str | torch.device] = None) -> list[BaseDecoder]:
-    """Return ordered KISS ablation suite D0 -> D4."""
+def build_decoder_suite(device: Optional[str | torch.device] = None, seed: int = 42) -> list[BaseDecoder]:
+    """Return ordered KISS ablation suite D0 -> D4 (fair k_dim=256 for PCA-MLP)."""
     return [
         RidgeDecoder(device=device, name="D0_Ridge"),
-        PCARidgeDecoder(k_grid=(64, 128, 256), use_uv=False, device=device, name="D1_PCARidge"),
-        PCAMLPDecoder(k_dim=128, hidden_dim=128, dropout=0.25, loss_type="mse", use_uv=False, device=device, name="D2_PCAResMLP_MSE"),
-        PCAMLPDecoder(k_dim=128, hidden_dim=128, dropout=0.25, loss_type="huber", use_uv=False, device=device, name="D2b_PCAResMLP_Huber"),
-        PCARidgeDecoder(k_grid=(64, 128, 256), use_uv=True, uv_weight=1.0, device=device, name="D3_PCARidge+UV"),
-        PCAMLPDecoder(k_dim=128, hidden_dim=128, dropout=0.25, loss_type="mse", use_uv=True, uv_weight=1.0, device=device, name="D3b_PCAResMLP+UV"),
+        PCARidgeDecoder(k_grid=(64, 128, 256, 512), use_uv=False, device=device, name="D1_PCARidge"),
+        PCAMLPDecoder(k_dim=256, hidden_dim=128, dropout=0.25, loss_type="mse", use_uv=False, seed=seed, device=device, name="D2_PCAResMLP_MSE"),
+        PCAMLPDecoder(k_dim=256, hidden_dim=128, dropout=0.25, loss_type="huber", use_uv=False, seed=seed, device=device, name="D2b_PCAResMLP_Huber"),
+        PCARidgeDecoder(k_grid=(64, 128, 256, 512), use_uv=True, uv_weight=1.0, device=device, name="D3_PCARidge+UV"),
+        PCAMLPDecoder(k_dim=256, hidden_dim=128, dropout=0.25, loss_type="mse", use_uv=True, uv_weight=1.0, seed=seed, device=device, name="D3b_PCAResMLP+UV"),
         ValCalWrapper(RidgeDecoder(device=device, name="D0_Ridge"), name="D4_Ridge+ValCal"),
     ]
 

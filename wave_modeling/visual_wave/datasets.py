@@ -226,13 +226,15 @@ class SUSTech1123Adapter:
 
         rel = pd.read_csv(base_dir / "size10" / "reliable_points.csv")
         rel["t_s"] = (rel["frame"] + 937) / 50.0
-        tr16_l_ids = set(m16["left_track_id"].unique())
-        tr16_r_ids = set(m16["right_track_id"].unique())
+        tr14_raw_src = rel[(rel["t_s"] >= 14.10) & (rel["t_s"] < 20.0)].copy()
+        # Explicitly exclude BOTH 16-20s and 14.1-20s training track IDs from forward test set
+        tr_l_ids = set(m16["left_track_id"].unique()) | set(tr14_raw_src["left_track_id"].unique())
+        tr_r_ids = set(m16["right_track_id"].unique()) | set(tr14_raw_src["right_track_id"].unique())
 
         df_tr16_raw = self._prep_df(m16)
-        df_tr14_raw = self._prep_df(rel[(rel["t_s"] >= 14.10) & (rel["t_s"] < 20.0)].copy())
+        df_tr14_raw = self._prep_df(tr14_raw_src)
         rel_fwd = rel[(rel["t_s"] >= 24.0) & (rel["t_s"] < 36.21)].copy()
-        indep = (~rel_fwd["left_track_id"].isin(tr16_l_ids)) & (~rel_fwd["right_track_id"].isin(tr16_r_ids))
+        indep = (~rel_fwd["left_track_id"].isin(tr_l_ids)) & (~rel_fwd["right_track_id"].isin(tr_r_ids))
         df_test_raw = self._prep_df(rel_fwd[indep].copy())
 
         core = set(df_tr14_raw["frame"].unique()) | set(df_tr16_raw["frame"].unique()) | set(df_test_raw["frame"].unique())
@@ -265,7 +267,8 @@ class SUSTech1123Adapter:
     def _prep_df(self, df_in: pd.DataFrame) -> pd.DataFrame:
         xyz = df_in[["x_mm", "y_mm", "z_mm"]].to_numpy(dtype=np.float64)
         eta = xyz @ self.n_plane + self.d_plane
-        xyz_p = xyz - np.outer(eta, self.n_plane)
+        n_norm2 = float(np.dot(self.n_plane, self.n_plane))
+        xyz_p = xyz - np.outer(eta / n_norm2, self.n_plane)
         uvL = self.project_left(xyz_p)
         uvR = self.project_right(xyz_p)
         u_mm = (xyz_p - self.c0) @ self.e1
@@ -318,8 +321,12 @@ class ForLiuAdapter:
         self.rvec_r = cv2.Rodrigues(self.calib["R"])[0]
         self.tvec_r = self.calib["T"]
 
-        # Fit static mean plane STRICTLY on Block 1 training tracks
+        sample_img = cv2.imread(str(raw_l / "22505-100001.bmp"), 0)
+        self.h0, self.w0 = sample_img.shape
+
+        # Fit static mean plane STRICTLY on Block 1 training tracks (zero B2/B3 leakage)
         b1_tracks = pickle.load((fl_data / "stereo" / "tracks_3d.pkl").open("rb"))
+        self.b1_tracks_raw = b1_tracks
         self.c0, self.n0 = fit_mean_plane(np.vstack([t[:, 1:4] for t in b1_tracks]))
         self.e1, self.e2 = plane_tangent_basis(self.n0)
 
@@ -342,9 +349,6 @@ class ForLiuAdapter:
         )
         self.f2i = {fr: i for i, fr in enumerate(self.all_frames)}
         self.wt_perm = make_wrong_time_perm(self.df_b23["frame"].unique(), min_shift=150, seed=99)
-
-        sample_img = cv2.imread(str(raw_l / "22505-100001.bmp"), 0)
-        self.h0, self.w0 = sample_img.shape
 
     def project_left(self, xyz: np.ndarray) -> np.ndarray:
         return cv2.projectPoints(xyz, np.zeros(3), np.zeros(3), self.calib["K1"], self.calib["D1"])[0].reshape(-1, 2)
@@ -370,7 +374,10 @@ class ForLiuAdapter:
             global_tid = block_id * 100000 + tid
             for k in range(len(gfr)):
                 if int(gfr[k]) in sampled_frames:
-                    if 20 <= uvL[k, 0] < 1260 and 20 <= uvL[k, 1] < 780 and 20 <= uvR[k, 0] < 1260 and 20 <= uvR[k, 1] < 780:
+                    if (
+                        20 <= uvL[k, 0] < self.w0 - 20 and 20 <= uvL[k, 1] < self.h0 - 20
+                        and 20 <= uvR[k, 0] < self.w0 - 20 and 20 <= uvR[k, 1] < self.h0 - 20
+                    ):
                         rows.append((
                             block_id, int(gfr[k]), global_tid, eta[k], eta_dyn[k],
                             u_mm[k], v_mm[k], uvL[k, 0], uvL[k, 1], uvR[k, 0], uvR[k, 1],
@@ -450,9 +457,17 @@ class SJTURegularAdapter:
         df_tr_full = self._pts_to_df(self.pinn_tr_pts)
         df_te_full = self._pts_to_df(self.pinn_te_pts)
 
-        # Keep frames with valid [fr - dt, fr + dt] inside [0, 999]
-        valid_tr_frs = sorted(fr for fr in df_tr_full["frame"].unique() if self.dt_frames <= fr <= 999 - self.dt_frames)
-        valid_te_frs = sorted(fr for fr in df_te_full["frame"].unique() if self.dt_frames <= fr <= 999 - self.dt_frames)
+        # Strictly isolate train/test temporal windows with +-dt_frames guard band:
+        #   train: fr + dt <= f_split  (zero peek into test frames >= f_split + 1)
+        #   test : fr - dt >  f_split  (zero overlap with train frames <= f_split)
+        valid_tr_frs = sorted(
+            fr for fr in df_tr_full["frame"].unique()
+            if self.dt_frames <= fr <= self.f_split - self.dt_frames
+        )
+        valid_te_frs = sorted(
+            fr for fr in df_te_full["frame"].unique()
+            if self.f_split + 1 + self.dt_frames <= fr <= 999 - self.dt_frames
+        )
         self.tr_frames_sel = valid_tr_frs[::train_frame_step]
         self.te_frames_sel = valid_te_frs[::test_frame_step]
 
