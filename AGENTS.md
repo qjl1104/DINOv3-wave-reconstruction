@@ -14,7 +14,7 @@ v3 检测(02c_detection_v3_localmax.py: 白顶帽 + 圆形局部极大值 r=6 + 
 → PINN自主反演(run_real_pinn.py: 默认 learn_c=True) → final_visualize.py
 ```
 
-**12 月 9 日复核快照**位于 `wave_modeling/real_run/review_20261209/`，下列指标来自其中配对的轨迹、粒子 ID、模型和波场。生产入口统一使用 `data/trajectories/trajectories_3d_v3nf_hung_dino.pkl` 和 `wave_modeling/real_run/`。复核时生产文件仍为 `7b30b86` 的 937 个合格片段、4.61 mm。新版管线首次运行会将已有生产产物备份到 `wave_modeling/real_run/_before_pipeline_update/`，再按依赖时间戳重建。
+**12 月 9 日复核快照**位于 `wave_modeling/real_run/review_20261209/`，下列指标来自其中配对的轨迹、粒子 ID、模型和波场。生产入口统一使用 `data/trajectories/trajectories_3d_v3nf_hung_dino.pkl` 和 `wave_modeling/real_run/`（已重跑对齐至 12-09 最新代码：936 合格段、PINN 留出 RMSE 4.68 mm，并写入完整 SHA-256 指纹；更新前的 `7b30b86` 937 段/4.61 mm 旧产物已只读备份于 `wave_modeling/real_run/_before_pipeline_update/`）。
 
 - 3D **936 段（≥30 帧）/ 375148 点**，属于 880 个参考粒子簇。所有长度合计 1007 段、376971 点，≥100 帧长段 427 条；轨迹间偏移 std **12.1 mm**（旧 20.8 mm，−42%）；单帧 >15 mm 跳变 **0.48%**（旧 1.10%，部分受 5px 跳切门直接约束，不作独立外部旁证）；主峰率 **100%**（零填充消除粗 bin 量化盲区，属指标修正）。
 - **无场景专属常数的自动视差平面与自适应容差**（`rematch_rectified.py`）：默认 `DISP_PLANE=None, DISP_PLANE_AUTO=True, DISP_PLANE_TOL=None`，移除硬编码 SJTU 视差常数（仅保留通用宽物理界：正视差 `(50, 1800)`、深度 `(2.5, 10) m`、斜率 `|a|≤0.7, |b|≤1.5`）；从有波浪左右 2D 轨迹经极线 `dy` 同带条件采样 RANSAC（按二分图最大匹配数计算 `±3 px` 独立内点）+ 两轮 `±5 px` 精修自动锁定平均液面（实测 `d=-8.620e-3·x+0.3592·y+327.4`，611 个独立内点，精修 996 对，残差中位 `0.56 px`），再由内点逐帧扣平面后的波浪视差振幅自洽给出全局 $\mathrm{TOL}=\max(5.0, \mathrm{P}_{90}(a_\perp)+3\,\mathrm{MAD}_{\mathrm{plane}})$（全量自动 `11.6 px`，物理上对应法向距 `h≈3.25 m`、斜视 `55.7°` 下的 `40 mm` 波幅；注：远场 `d≈350 px` 处局部波幅仅 `~4–5 px`，后续可改进为按 `d_pred` 比例缩放）。

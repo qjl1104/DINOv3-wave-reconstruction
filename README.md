@@ -25,7 +25,7 @@
 
 ### 2026-12-09 复核与复现
 
-生产管线、PINN、工序调试台及 SJTU 视觉实验默认读取 `data/trajectories/trajectories_3d_v3nf_hung_dino.pkl`，生产权重和波场位于 `wave_modeling/real_run/`。本机此次复核前的生产文件对应 `7b30b86`，含 937 个合格片段，PINN 留出 RMSE 为 4.61 mm。首次使用新版管线时，已有的生产检测、2D/3D 轨迹、边车、权重和波场先备份到 `wave_modeling/real_run/_before_pipeline_update/`。代码更新也会触发重算，普通运行就可能从检测开始。
+生产管线、PINN、工序调试台及 SJTU 视觉实验默认读取 `data/trajectories/trajectories_3d_v3nf_hung_dino.pkl`，生产权重和波场位于 `wave_modeling/real_run/`。复核前的旧生产文件（对应 `7b30b86`，937 个合格片段、PINN 留出 RMSE 4.61 mm）已备份并只读锁定于 `wave_modeling/real_run/_before_pipeline_update/`；默认生产路径现已按最新代码全链重算同步（936 个合格片段、PINN 留出 RMSE 4.68 mm，含完整 SHA-256 配对指纹）。代码更新也会触发重算，普通运行就可能从检测开始。
 
 复核快照位于 `wave_modeling/real_run/review_20261209/`。其中 `trajectories_3d.pkl`、`trajectories_3d_ids.pkl`、`pinn_real.pt` 和 `final_field.npz` 使用同一批重匹配结果，含 936 个合格片段，PINN 留出 RMSE 为 4.683 mm。新导出取朝向水面上方相机的高程为正，记录坐标基底及输入指纹。下方命令显式选择复核轨迹。工序调试台的磁盘行读取当前生产文件。
 
