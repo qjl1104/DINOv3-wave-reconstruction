@@ -1,0 +1,36 @@
+{
+  "version": "v2_honest_label_sparsity_with_wt_and_pixel_fusion",
+  "r_blind": 64,
+  "seeds": [
+    42,
+    43,
+    44
+  ],
+  "fractions": [
+    0.05,
+    0.1,
+    0.25,
+    1.0
+  ],
+  "swallow_audit": {
+    "lag_0": {
+      "n": 2258,
+      "p95_px": 23.90091662410418,
+      "max_px": 42.587003550239096,
+      "frac_in_hole": 1.0
+    },
+    "lag_4": {
+      "n": 2194,
+      "p95_px": 20.833806799729892,
+      "max_px": 33.42247191590415,
+      "frac_in_hole": 1.0
+    },
+    "lag_8": {
+      "n": 2155,
+      "p95_px": 17.789747672199887,
+      "max_px": 30.17641169706902,
+      "frac_in_hole": 1.0
+    }
+  },
+  "elapsed_s": 1220.7
+}

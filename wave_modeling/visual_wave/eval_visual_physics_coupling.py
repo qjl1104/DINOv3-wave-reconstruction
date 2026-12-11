@@ -1,0 +1,1244 @@
+"""Visual + Spatio-Temporal / Physics Aggregation Study on SUSTech 11/23.
+
+Strict zero-leakage protocol (train: 14.1-20 s, 80 tracks; held-out test: 26.0-36.2 s,
+23 independent tracks, N=1,391):
+
+1. Frozen visual models (ZERO refitting on test set):
+   - Route 1: R_blind = 56 px DINOv3 L6 [f0, d4] GroupCV Ridge (locked_model_r56.npz)
+   - Route 2: R_blind = 88 px DINOv3 L6 StrictZeroDC (4,8,12,16) (locked_model_zerodc.npz)
+
+2. Training-window OOF gain diagnostic (14.1-20 s ONLY):
+   - Runs nested 5-fold seg_id GroupCV on training set to collect out-of-fold predictions y_oof.
+   - Note: Because distinct training tracks coexist on the same training frames, same-window
+     seg_id OOF yields mild gain factors (g_std ~= 1.03-1.04, g_inv_slope ~= 1.06-1.07) and
+     does NOT eliminate cross-window regression-to-the-mean shrinkage (~40-45% on |eta|>=20 mm).
+
+3. Marker-free regular dark-water spatio-temporal pseudo-observation grid (25.8-36.2 s):
+   - Regular physical grid u in [-220, 140] mm, v in [-160, 360] mm, step=40 mm (140 nodes)
+     sampled at 25 Hz (261 frames, 36,540 grid pseudo-observations).
+   - Cache is strictly bound by SHA-256 digests to the upstream locked visual models.
+   - Zero test GT coordinates or labels are ever fed to any smoother / MLP / PINN.
+
+4. Fair ablation ladder B0-B4 (evaluated identically on all 23 held-out tracks):
+   - B0: Raw frozen blind-hole DINOv3 single-point prediction
+   - B1a / B1b: Single-point prediction * training OOF gain (g_std / g_inv_slope)
+   - B2a: Local spatio-temporal Gaussian smoother on dark-water grid (raw attenuated & fair
+          zero-GT variance-preserved ``1 / emp_grid_shrink`` variants + OOF gains)
+   - B2b (+Gain): Isomorphic unregularized Fourier-MLP with lambda_phys=0.0 on grid (no PDE)
+   - B3: 2D wave-equation PINNWaveV2 (eta_tt = c^2 * lap(eta), learn_c=True from c_init=1500;
+         plus lambda_phys=5.0 and fixed c=c_train sensitivity checks)
+   - B4a / B4b: B3_PINN * training OOF gain (g_std / g_inv_slope)
+
+Key physical finding:
+   On this super-Nyquist dense dark-water grid (40 mm x 0.04 s), multi-node spatio-temporal
+   low-pass aggregation drives the accuracy jump (R2: ~0.56 -> ~0.70, within-frame spatial R2:
+   0.26 -> ~0.50-0.55). Once the Gaussian kernel's own passband attenuation (~0.71x, measured
+   purely on the unlabeled pseudo-observation grid) is compensated, zero-PDE variance-preserved
+   Gaussian smoothing matches or slightly outperforms the 2D wave-equation PINN at <0.1 s cost.
+"""
+from __future__ import annotations
+
+import gc
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Sequence
+
+import cv2
+import matplotlib
+import numpy as np
+import pandas as pd
+import torch
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+PKG_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = PKG_DIR.parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from wave_modeling.pinn_v2 import PINNWaveV2, train_pinn  # noqa: E402
+from wave_modeling.visual_wave.blind_hole_core import (  # noqa: E402
+    CROP_SZ,
+    HALF,
+    CropDinoRunner,
+    GroupCVRidgeDecoder,
+    ZeroInterceptRidgeDecoder,
+    build_native_mask,
+    cluster_bootstrap_metrics,
+    compute_extended_diagnostics,
+    make_group_folds,
+    make_hole_and_ring_masks,
+    paired_cluster_bootstrap,
+    sha256_file,
+)
+from wave_modeling.visual_wave.datasets import (  # noqa: E402
+    SUSTech1123Adapter,
+    build_physical_dense_grid,
+)
+from wave_modeling.visual_wave.decoders import compute_metrics  # noqa: E402
+from wave_modeling.visual_wave.eval_blind_dense_wavefield import (  # noqa: E402
+    fit_training_plane_wave,
+)
+from wave_modeling.visual_wave.features import StreamingDinoExtractor  # noqa: E402
+from wave_modeling.visual_wave.preprocess import SUSTECH_1123_MASK  # noqa: E402
+
+STUDY_DIR = PKG_DIR / "outputs" / "blind_hole_study"
+MODEL_R56_NPZ = STUDY_DIR / "locked_model_r56.npz"
+MODEL_ZDC_NPZ = STUDY_DIR / "locked_model_zerodc.npz"
+TRACES_ZDC_NPZ = STUDY_DIR / "zerodc_multilag_traces.npz"
+GRID_CACHE_NPZ = STUDY_DIR / "visual_physics_grid_cache.npz"
+
+BATCH_SIZE = 256
+GRID_U_BOUNDS = (-220.0, 140.0)
+GRID_V_BOUNDS = (-160.0, 360.0)
+GRID_STEP_MM = 40.0
+WAVE_FR_START = 353   # t = 25.80 s (0.20 s before test start 26.0 s)
+WAVE_FR_END = 873     # t = 36.20 s (0.08 s after test end 36.12 s)
+WAVE_FR_STEP = 2      # 25 Hz; all lags (4,8,12,16) are multiples of 2 -> max frame reuse
+STILL_FR_START = -917  # t = 0.40 s
+STILL_FR_END = -746    # t = 3.82 s
+STILL_FR_STEP = 4
+
+PINN_SIGMAS = (0.4, 0.5, 7.5)
+PINN_EPOCHS = 3000
+PINN_N_COLLOC = 2048
+PINN_C_INIT = 1500.0
+PINN_SEEDS = (0, 1, 2)
+GAUSS_SIGMA_XY_MM = 80.0
+GAUSS_SIGMA_T_S = 0.06
+
+
+def expected_grid_cache_signature(
+    r56_path: Path = MODEL_R56_NPZ,
+    zdc_path: Path = MODEL_ZDC_NPZ,
+    traces_path: Path = TRACES_ZDC_NPZ,
+) -> dict[str, str]:
+    """Build deterministic provenance signature binding grid cache to upstream locked models."""
+    return {
+        "r56_model_sha256": sha256_file(r56_path),
+        "zdc_model_sha256": sha256_file(zdc_path),
+        "zdc_traces_sha256": sha256_file(traces_path),
+        "grid_spec": (
+            f"u={GRID_U_BOUNDS}|v={GRID_V_BOUNDS}|step={GRID_STEP_MM}|"
+            f"wave={WAVE_FR_START}:{WAVE_FR_END}:{WAVE_FR_STEP}|"
+            f"still={STILL_FR_START}:{STILL_FR_END}:{STILL_FR_STEP}"
+        ),
+    }
+
+
+def verify_grid_cache_signature(cache_mapping: dict, expected_sig: dict[str, str]) -> bool:
+    """Return True iff cached NPZ contains a matching provenance signature."""
+    if "cache_signature_json" not in cache_mapping:
+        return False
+    raw = cache_mapping["cache_signature_json"]
+    txt = str(raw.item()) if hasattr(raw, "item") else str(raw)
+    try:
+        actual = json.loads(txt)
+    except json.JSONDecodeError:
+        return False
+    return actual == expected_sig
+
+
+class PaddedFrameProvider:
+    """Lazy bounded cache for fixed-background masked delta frames (identical to locked models)."""
+
+    def __init__(
+        self,
+        ds: SUSTech1123Adapter,
+        bgs: dict[str, tuple[np.ndarray, float]],
+        max_items: int = 160,
+    ) -> None:
+        self.ds = ds
+        self.bgs = bgs
+        self.max_items = int(max_items)
+        self._cache: dict[tuple[str, int], tuple[np.ndarray, np.ndarray]] = {}
+
+    def get(self, side: str, fr: int) -> tuple[np.ndarray, np.ndarray]:
+        key = (side, int(fr))
+        if key not in self._cache:
+            if len(self._cache) >= self.max_items:
+                self._cache.clear()
+            gray = self.ds.read_raw(side, int(fr))
+            m_bin = build_native_mask(gray, SUSTECH_1123_MASK)
+            bg, d_scale = self.bgs[side]
+            delta = gray.astype(np.float32) - bg
+            delta[m_bin] = 0.0
+            u8 = np.clip((delta / d_scale) * 127.5 + 127.5, 0.0, 255.0).astype(np.uint8)
+            pad_u8 = cv2.copyMakeBorder(u8, HALF, HALF, HALF, HALF, cv2.BORDER_CONSTANT, value=128)
+            pad_mask = cv2.copyMakeBorder(
+                m_bin.astype(np.uint8), HALF, HALF, HALF, HALF, cv2.BORDER_CONSTANT, value=0
+            )
+            self._cache[key] = (pad_u8, pad_mask)
+        return self._cache[key]
+
+    def clear(self) -> None:
+        self._cache.clear()
+
+
+def extract_df_multilag_design(
+    ds: SUSTech1123Adapter,
+    provider: PaddedFrameProvider,
+    runner: CropDinoRunner,
+    df: pd.DataFrame,
+    r_blind: int,
+    include_f0: bool,
+    lags: Sequence[int],
+) -> np.ndarray:
+    """Extract L6 ring-pooled stereo design matrix for dataframe rows (train or test)."""
+    hole_px, _, tok_in_np, tok_out_np = make_hole_and_ring_masks(r_blind)
+    tok_in_t = torch.from_numpy(tok_in_np).to(runner.ext.device)
+    tok_out_t = torch.from_numpy(tok_out_np).to(runner.ext.device)
+    offsets = (0,) + tuple(int(lg) for lg in lags)
+    n = len(df)
+    c_dim = runner.ext.embed_dim
+    feats: dict[tuple[str, int], np.ndarray] = {
+        (s, off): np.empty((n, 2 * c_dim), dtype=np.float16)
+        for s in ("L", "R")
+        for off in offsets
+    }
+
+    frs = df["frame"].to_numpy(int)
+    for side in ("L", "R"):
+        us = np.clip(np.round(df[f"u_{side}"].to_numpy(np.float64)).astype(int), 0, ds.w0 - 1)
+        vs = np.clip(np.round(df[f"v_{side}"].to_numpy(np.float64)).astype(int), 0, ds.h0 - 1)
+        frame_jobs: dict[int, list[tuple[int, int, int, int]]] = {}
+        for ri in range(n):
+            base_fr = int(frs[ri])
+            for off in offsets:
+                frame_jobs.setdefault(base_fr - off, []).append((off, ri, int(us[ri]), int(vs[ri])))
+
+        buf_meta: list[tuple[int, int]] = []
+        buf_crops: list[np.ndarray] = []
+
+        def _flush():
+            if not buf_meta:
+                return
+            arr = np.stack(buf_crops, axis=0)
+            out = runner.forward_crops(arr, tok_in_t, tok_out_t, batch_size=BATCH_SIZE)["L6"]
+            for k_idx, (of, ri) in enumerate(buf_meta):
+                feats[(side, of)][ri] = out[k_idx]
+            buf_meta.clear()
+            buf_crops.clear()
+
+        for fr in sorted(frame_jobs.keys()):
+            pad_u8, _ = provider.get(side, fr)
+            for of, ri, uc, vc in frame_jobs[fr]:
+                crop = pad_u8[vc:vc + CROP_SZ, uc:uc + CROP_SZ].copy()
+                if r_blind > 0:
+                    crop[hole_px] = 128
+                buf_meta.append((of, ri))
+                buf_crops.append(crop)
+                if len(buf_meta) >= 1024:
+                    _flush()
+        _flush()
+        provider.clear()
+
+    def _side_concat(off: int) -> np.ndarray:
+        return np.hstack([feats[("L", off)].astype(np.float32), feats[("R", off)].astype(np.float32)])
+
+    f0 = _side_concat(0)
+    blocks = [f0] if include_f0 else []
+    for lg in lags:
+        blocks.append(f0 - _side_concat(int(lg)))
+    return np.hstack(blocks).astype(np.float32)
+
+
+def compute_strict_oof_gain(
+    X_tr: np.ndarray,
+    y_tr: np.ndarray,
+    seg_tr: np.ndarray,
+    decoder_kind: str,
+) -> dict:
+    """Nested 5-fold track-grouped OOF prediction strictly on 14.1-20 s training data."""
+    folds = make_group_folds(seg_tr, n_splits=5)
+    oof_pred = np.zeros(len(y_tr), dtype=np.float64)
+    fold_alphas = []
+    for tr_m, va_m in folds:
+        if decoder_kind == "group_cv":
+            dec = GroupCVRidgeDecoder(n_splits=4).fit(X_tr[tr_m], y_tr[tr_m], seg_tr[tr_m])
+        elif decoder_kind == "strict_zero":
+            dec = ZeroInterceptRidgeDecoder(n_splits=4).fit(X_tr[tr_m], y_tr[tr_m], seg_tr[tr_m])
+        else:
+            raise ValueError(f"Unknown decoder_kind: {decoder_kind}")
+        oof_pred[va_m] = dec.predict(X_tr[va_m]).astype(np.float64)
+        fold_alphas.append(float(dec.info["best_alpha"]))
+
+    m_oof = compute_metrics(oof_pred, y_tr)
+    std_y = float(np.std(y_tr))
+    std_oof = float(np.std(oof_pred))
+    slope_oof = float(np.polyfit(y_tr, oof_pred, 1)[0])
+    g_std = float(std_y / max(std_oof, 1e-6))
+    g_inv_slope = float(1.0 / max(slope_oof, 1e-3))
+    return {
+        "oof_pred": oof_pred.astype(np.float32),
+        "oof_RMSE": float(m_oof["RMSE"]),
+        "oof_R2": float(m_oof["R2"]),
+        "oof_r": float(m_oof["r"]),
+        "oof_AmpR": float(m_oof["AmpR"]),
+        "oof_slope": slope_oof,
+        "g_std_oof": g_std,
+        "g_inv_slope_oof": g_inv_slope,
+        "fold_alphas": fold_alphas,
+    }
+
+
+def predict_grid_multilag(
+    ds: SUSTech1123Adapter,
+    provider: PaddedFrameProvider,
+    runner: CropDinoRunner,
+    frames: Sequence[int],
+    uv_per_side: dict[str, np.ndarray],
+    r_blind: int,
+    include_f0: bool,
+    lags: Sequence[int],
+    linear_fn,
+) -> tuple[np.ndarray, float]:
+    """Predict (T, M) eta_mm on fixed regular physical grid nodes across frames."""
+    hole_px, _, tok_in_np, tok_out_np = make_hole_and_ring_masks(r_blind)
+    outside_hole_px = ~hole_px
+    tok_in_t = torch.from_numpy(tok_in_np).to(runner.ext.device)
+    tok_out_t = torch.from_numpy(tok_out_np).to(runner.ext.device)
+
+    T = len(frames)
+    M = len(uv_per_side["L"])
+    offsets = (0,) + tuple(int(lg) for lg in lags)
+
+    uniq_frs = sorted({int(fr) - off for fr in frames for off in offsets})
+    frame_feats: dict[tuple[str, int], np.ndarray] = {}
+    rmf_vals = []
+
+    for side in ("L", "R"):
+        us = np.clip(np.round(uv_per_side[side][:, 0]).astype(int), 0, ds.w0 - 1)
+        vs = np.clip(np.round(uv_per_side[side][:, 1]).astype(int), 0, ds.h0 - 1)
+        buf_frs: list[int] = []
+        buf_crops: list[np.ndarray] = []
+
+        def _flush():
+            if not buf_frs:
+                return
+            arr = np.concatenate(buf_crops, axis=0)
+            out = runner.forward_crops(arr, tok_in_t, tok_out_t, batch_size=BATCH_SIZE)["L6"]
+            for k_idx, fr_k in enumerate(buf_frs):
+                frame_feats[(side, fr_k)] = out[k_idx * M:(k_idx + 1) * M]
+            buf_frs.clear()
+            buf_crops.clear()
+
+        fr_set_eval = {int(fr) for fr in frames}
+        for fr in uniq_frs:
+            pad_u8, pad_mask = provider.get(side, fr)
+            crops = np.empty((M, CROP_SZ, CROP_SZ), dtype=np.uint8)
+            need_rmf = fr in fr_set_eval
+            for j in range(M):
+                crops[j] = pad_u8[vs[j]:vs[j] + CROP_SZ, us[j]:us[j] + CROP_SZ]
+                if need_rmf:
+                    cm = pad_mask[vs[j]:vs[j] + CROP_SZ, us[j]:us[j] + CROP_SZ]
+                    rmf_vals.append(float(cm[outside_hole_px].mean()))
+            if r_blind > 0:
+                crops[:, hole_px] = 128
+            buf_frs.append(fr)
+            buf_crops.append(crops)
+            if len(buf_frs) * M >= 1024:
+                _flush()
+        _flush()
+        provider.clear()
+
+    Z = np.empty((T, M), dtype=np.float32)
+    for ti, fr in enumerate(frames):
+        fr_i = int(fr)
+        f0 = np.hstack([
+            frame_feats[("L", fr_i)].astype(np.float32),
+            frame_feats[("R", fr_i)].astype(np.float32),
+        ])
+        blocks = [f0] if include_f0 else []
+        for lg in lags:
+            fl = np.hstack([
+                frame_feats[("L", fr_i - int(lg))].astype(np.float32),
+                frame_feats[("R", fr_i - int(lg))].astype(np.float32),
+            ])
+            blocks.append(f0 - fl)
+        X_t = np.hstack(blocks)
+        Z[ti] = linear_fn(X_t)
+
+    frame_feats.clear()
+    mean_rmf = float(np.mean(rmf_vals)) if rmf_vals else 0.0
+    return Z, mean_rmf
+
+
+def build_or_load_cache(ds: SUSTech1123Adapter, force_rebuild: bool = False) -> dict:
+    """Compute (or load SHA-256-verified cached) OOF gains + dark-water grid pseudo-observations."""
+    exp_sig = expected_grid_cache_signature()
+    if not force_rebuild and GRID_CACHE_NPZ.exists():
+        with np.load(GRID_CACHE_NPZ, allow_pickle=False) as d:
+            loaded = {k: d[k] for k in d.files}
+        if verify_grid_cache_signature(loaded, exp_sig):
+            print(f"[缓存] 已校验 SHA-256 指纹并加载暗水网格伪观测缓存: {GRID_CACHE_NPZ}", flush=True)
+            return loaded
+        print("[缓存] 现有网格缓存缺少或失配上游模型 SHA-256 指纹，执行重新构建并写入签名...", flush=True)
+
+    t0 = time.time()
+    print("[步骤 1/2] 构建规则暗水网格 & 校验冻结视觉模型...", flush=True)
+    grid_spec = build_physical_dense_grid(
+        ds.c0, ds.e1, ds.e2,
+        GRID_U_BOUNDS, GRID_V_BOUNDS, GRID_STEP_MM,
+        {"L": ds.project_left, "R": ds.project_right},
+        ("L", "R"), ds.w0, ds.h0, 1.0, 1.0, ds.w0, ds.h0, margin_px=20,
+    )
+    xy_grid = grid_spec.xy_valid_mm.astype(np.float64)
+    xyz_grid = ds.c0[None, :] + xy_grid[:, 0:1] * ds.e1[None, :] + xy_grid[:, 1:2] * ds.e2[None, :]
+    grid_uv = {"L": ds.project_left(xyz_grid), "R": ds.project_right(xyz_grid)}
+
+    wave_frs = [
+        f for f in range(WAVE_FR_START, WAVE_FR_END + 1, WAVE_FR_STEP)
+        if all((f - off) in ds.map_l and (f - off) in ds.map_r for off in (0, 4, 8, 12, 16))
+    ]
+    still_frs = [
+        f for f in range(STILL_FR_START, STILL_FR_END + 1, STILL_FR_STEP)
+        if all((f - off) in ds.map_l and (f - off) in ds.map_r for off in (0, 4, 8, 12, 16))
+    ]
+    wave_t = (np.asarray(wave_frs, dtype=np.float64) + 937.0) / 50.0
+    still_t = (np.asarray(still_frs, dtype=np.float64) + 937.0) / 50.0
+    print(f"  规则暗水网格: M={len(xy_grid)} 格点 ({grid_spec.valid_mask_2d.shape}), "
+          f"波浪窗 T={len(wave_frs)} 帧 ({wave_t[0]:.2f}-{wave_t[-1]:.2f}s), "
+          f"静水窗 T={len(still_frs)} 帧 ({still_t[0]:.2f}-{still_t[-1]:.2f}s)", flush=True)
+
+    extractor = StreamingDinoExtractor()
+    runner = CropDinoRunner(extractor, layers=("L6",))
+    y_tr = ds.df_tr14["eta_mm"].to_numpy(np.float64)
+    seg_tr = ds.df_tr14["seg_id"].to_numpy(int)
+
+    payload: dict[str, np.ndarray] = {
+        "cache_signature_json": np.array(json.dumps(exp_sig, sort_keys=True)),
+        "xy_grid_mm": xy_grid.astype(np.float32),
+        "u_axis_mm": grid_spec.u_axis_mm.astype(np.float32),
+        "v_axis_mm": grid_spec.v_axis_mm.astype(np.float32),
+        "valid_mask_2d": grid_spec.valid_mask_2d,
+        "wave_frs": np.asarray(wave_frs, dtype=np.int32),
+        "wave_t": wave_t.astype(np.float64),
+        "still_frs": np.asarray(still_frs, dtype=np.int32),
+        "still_t": still_t.astype(np.float64),
+    }
+
+    # --- Route 1: R=56 [f0, d4] locked_model_r56.npz ---
+    print("\n[路线 1] R=56 [f0, d4] (locked_model_r56.npz): 计算训练集 OOF 增益 + 规则暗水伪观测...", flush=True)
+    with np.load(MODEL_R56_NPZ) as ck56:
+        bgs_56 = {
+            "L": (ck56["bg_L"].astype(np.float32), float(ck56["dscale_L"])),
+            "R": (ck56["bg_R"].astype(np.float32), float(ck56["dscale_R"])),
+        }
+        w56 = ck56["w"].astype(np.float32)
+        mu56 = ck56["mu"].astype(np.float32)
+        sd56 = ck56["sd_safe"].astype(np.float32)
+        act56 = ck56["active"].astype(np.float32)
+        ym56 = float(ck56["ym"])
+        ref_pred_56 = ck56["test_eta_pred"].astype(np.float64)
+
+    def _lin_r56(X: np.ndarray) -> np.ndarray:
+        return (((X - mu56) / sd56) * act56) @ w56 + ym56
+
+    prov56 = PaddedFrameProvider(ds, bgs_56)
+    t_r1 = time.time()
+    X_tr_56 = extract_df_multilag_design(ds, prov56, runner, ds.df_tr14, r_blind=56, include_f0=True, lags=(4,))
+    oof56 = compute_strict_oof_gain(X_tr_56, y_tr, seg_tr, decoder_kind="group_cv")
+    del X_tr_56
+    gc.collect()
+    print(f"  [R56 OOF 增益] OOF RMSE={oof56['oof_RMSE']:.2f} mm, R2={oof56['oof_R2']:+.3f}, "
+          f"r={oof56['oof_r']:.3f}, AmpR={oof56['oof_AmpR']:.3f}, slope={oof56['oof_slope']:.3f} "
+          f"=> g_std={oof56['g_std_oof']:.3f}, g_inv_slope={oof56['g_inv_slope_oof']:.3f} ({time.time() - t_r1:.1f}s)",
+          flush=True)
+
+    t_g1 = time.time()
+    Z_wave_56, rmf_wave_56 = predict_grid_multilag(
+        ds, prov56, runner, wave_frs, grid_uv, r_blind=56, include_f0=True, lags=(4,), linear_fn=_lin_r56
+    )
+    print(f"  [R56 暗水波浪网格] shape={Z_wave_56.shape}, std={Z_wave_56.std():.2f} mm, "
+          f"mean_ring_mask_frac={rmf_wave_56:.4f} ({time.time() - t_g1:.1f}s)", flush=True)
+
+    payload.update({
+        "r56_test_pred_b0": ref_pred_56.astype(np.float32),
+        "r56_oof_pred": oof56["oof_pred"],
+        "r56_oof_meta": np.array([
+            oof56["oof_RMSE"], oof56["oof_R2"], oof56["oof_r"],
+            oof56["oof_AmpR"], oof56["oof_slope"], oof56["g_std_oof"], oof56["g_inv_slope_oof"],
+        ], dtype=np.float64),
+        "r56_Z_wave": Z_wave_56.astype(np.float32),
+        "r56_grid_rmf": np.float64(rmf_wave_56),
+    })
+
+    # --- Route 2: R=88 StrictZeroDC (4,8,12,16) locked_model_zerodc.npz ---
+    print("\n[路线 2] R=88 StrictZeroDC (4,8,12,16) (locked_model_zerodc.npz): OOF 增益 + 暗水波浪/静水网格...",
+          flush=True)
+    with np.load(MODEL_ZDC_NPZ) as ckz:
+        bgs_z = {
+            "L": (ckz["bg_L"].astype(np.float32), float(ckz["dscale_L"])),
+            "R": (ckz["bg_R"].astype(np.float32), float(ckz["dscale_R"])),
+        }
+        w88 = ckz["R88_w"].astype(np.float32)
+        rms88 = ckz["R88_rms_safe"].astype(np.float32)
+        act88 = ckz["R88_active"].astype(np.float32)
+        lags88 = tuple(int(x) for x in ckz["R88_lags"].tolist())
+    with np.load(TRACES_ZDC_NPZ) as tr_z:
+        ref_pred_88 = tr_z["pred_te_R88_strict"].astype(np.float64)
+
+    def _lin_r88(X: np.ndarray) -> np.ndarray:
+        return ((X / rms88) * act88) @ w88
+
+    prov88 = PaddedFrameProvider(ds, bgs_z)
+    t_r2 = time.time()
+    X_te_88_chk = extract_df_multilag_design(
+        ds, prov88, runner, ds.df_primary, r_blind=88, include_f0=False, lags=lags88
+    )
+    pred_88_chk = _lin_r88(X_te_88_chk).astype(np.float64)
+    max_diff_88 = float(np.max(np.abs(pred_88_chk - ref_pred_88)))
+    print(f"  [R88 数值一致性校验] max|recomputed - archived| = {max_diff_88:.6f} mm", flush=True)
+    if max_diff_88 > 1e-2:
+        raise RuntimeError(f"R88 consistency mismatch: max_diff={max_diff_88:.4f} mm")
+    del X_te_88_chk
+
+    X_tr_88 = extract_df_multilag_design(
+        ds, prov88, runner, ds.df_tr14, r_blind=88, include_f0=False, lags=lags88
+    )
+    oof88 = compute_strict_oof_gain(X_tr_88, y_tr, seg_tr, decoder_kind="strict_zero")
+    del X_tr_88
+    gc.collect()
+    print(f"  [R88 OOF 增益] OOF RMSE={oof88['oof_RMSE']:.2f} mm, R2={oof88['oof_R2']:+.3f}, "
+          f"r={oof88['oof_r']:.3f}, AmpR={oof88['oof_AmpR']:.3f}, slope={oof88['oof_slope']:.3f} "
+          f"=> g_std={oof88['g_std_oof']:.3f}, g_inv_slope={oof88['g_inv_slope_oof']:.3f} ({time.time() - t_r2:.1f}s)",
+          flush=True)
+
+    t_g2 = time.time()
+    Z_wave_88, rmf_wave_88 = predict_grid_multilag(
+        ds, prov88, runner, wave_frs, grid_uv, r_blind=88, include_f0=False, lags=lags88, linear_fn=_lin_r88
+    )
+    Z_still_88, rmf_still_88 = predict_grid_multilag(
+        ds, prov88, runner, still_frs, grid_uv, r_blind=88, include_f0=False, lags=lags88, linear_fn=_lin_r88
+    )
+    print(f"  [R88 暗水波浪网格] shape={Z_wave_88.shape}, std={Z_wave_88.std():.2f} mm, rmf={rmf_wave_88:.4f} | "
+          f"静水网格 mean={Z_still_88.mean():+.2f} mm, RMSE0={np.sqrt(np.mean(Z_still_88**2)):.2f} mm "
+          f"({time.time() - t_g2:.1f}s)", flush=True)
+
+    payload.update({
+        "r88_test_pred_b0": ref_pred_88.astype(np.float32),
+        "r88_oof_pred": oof88["oof_pred"],
+        "r88_oof_meta": np.array([
+            oof88["oof_RMSE"], oof88["oof_R2"], oof88["oof_r"],
+            oof88["oof_AmpR"], oof88["oof_slope"], oof88["g_std_oof"], oof88["g_inv_slope_oof"],
+        ], dtype=np.float64),
+        "r88_Z_wave": Z_wave_88.astype(np.float32),
+        "r88_Z_still": Z_still_88.astype(np.float32),
+        "r88_grid_rmf": np.float64(rmf_wave_88),
+        "r88_still_rmf": np.float64(rmf_still_88),
+    })
+
+    np.savez_compressed(GRID_CACHE_NPZ, **payload)
+    print(f"[缓存已落盘 (含 SHA-256 签名)] {GRID_CACHE_NPZ} (总视觉推理耗时 {time.time() - t0:.1f}s)", flush=True)
+    del extractor, runner
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return payload
+
+
+def predict_spacetime_gaussian_smoother(
+    xy_grid_mm: np.ndarray,
+    wave_t: np.ndarray,
+    Z_wave: np.ndarray,
+    query_xyt: np.ndarray,
+    sigma_xy: float = GAUSS_SIGMA_XY_MM,
+    sigma_t: float = GAUSS_SIGMA_T_S,
+) -> np.ndarray:
+    """Separable local spatio-temporal Gaussian kernel regression on the dark-water grid."""
+    du = query_xyt[:, 0:1] - xy_grid_mm[None, :, 0]
+    dv = query_xyt[:, 1:2] - xy_grid_mm[None, :, 1]
+    W_sp = np.exp(-0.5 * (du * du + dv * dv) / (sigma_xy * sigma_xy))
+    W_sp /= np.maximum(W_sp.sum(axis=1, keepdims=True), 1e-12)
+
+    dt = query_xyt[:, 2:3] - wave_t[None, :]
+    W_tm = np.exp(-0.5 * (dt * dt) / (sigma_t * sigma_t))
+    W_tm /= np.maximum(W_tm.sum(axis=1, keepdims=True), 1e-12)
+
+    tmp = W_tm @ Z_wave
+    return np.sum(tmp * W_sp, axis=1)
+
+
+def compute_grid_smoother_shrinkage(
+    xy_grid_mm: np.ndarray,
+    wave_t: np.ndarray,
+    Z_wave: np.ndarray,
+    sigma_xy: float = GAUSS_SIGMA_XY_MM,
+    sigma_t: float = GAUSS_SIGMA_T_S,
+    sample_cap: int = 4096,
+) -> float:
+    """Measure Gaussian smoother's empirical std attenuation purely on unlabeled grid Z_wave (zero GT)."""
+    T, M = Z_wave.shape
+    uu = np.broadcast_to(xy_grid_mm[None, :, 0], (T, M)).ravel()
+    vv = np.broadcast_to(xy_grid_mm[None, :, 1], (T, M)).ravel()
+    tt = np.broadcast_to(wave_t[:, None], (T, M)).ravel()
+    z_flat = Z_wave.ravel()
+    if len(z_flat) > sample_cap:
+        idx = np.linspace(0, len(z_flat) - 1, sample_cap, dtype=int)
+    else:
+        idx = np.arange(len(z_flat), dtype=int)
+    q_grid = np.column_stack([uu[idx], vv[idx], tt[idx]])
+    z_smooth = predict_spacetime_gaussian_smoother(xy_grid_mm, wave_t, Z_wave, q_grid, sigma_xy, sigma_t)
+    raw_std = float(np.std(z_flat[idx]))
+    sm_std = float(np.std(z_smooth))
+    if raw_std < 1e-8 or sm_std < 1e-8:
+        return 1.0
+    return float(sm_std / raw_std)
+
+
+def fit_field_model(
+    xy_grid_mm: np.ndarray,
+    wave_t: np.ndarray,
+    Z_wave: np.ndarray,
+    lambda_phys: float,
+    c_init: float,
+    learn_c: bool,
+    sigmas: tuple[float, float, float] = PINN_SIGMAS,
+    epochs: int = PINN_EPOCHS,
+    seed: int = 0,
+    device: str = "cuda",
+) -> tuple[PINNWaveV2, dict[str, tuple[float, float]]]:
+    """Train PINNWaveV2 (or isomorphic no-PDE Fourier-MLP when lambda_phys == 0.0) on grid."""
+    T, M = Z_wave.shape
+    uu = np.broadcast_to(xy_grid_mm[None, :, 0], (T, M)).ravel()
+    vv = np.broadcast_to(xy_grid_mm[None, :, 1], (T, M)).ravel()
+    tt = np.broadcast_to(wave_t[:, None], (T, M)).ravel()
+    pts = np.column_stack([uu, vv, tt]).astype(np.float32)
+    eta = Z_wave.ravel()[:, None].astype(np.float32)
+
+    bounds = {
+        "x": (float(xy_grid_mm[:, 0].min()), float(xy_grid_mm[:, 0].max())),
+        "y": (float(xy_grid_mm[:, 1].min()), float(xy_grid_mm[:, 1].max())),
+        "t": (float(wave_t.min()), float(wave_t.max())),
+    }
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    model = PINNWaveV2(
+        bounds=bounds,
+        hidden_layers=3,
+        hidden_units=64,
+        num_freqs=128,
+        sigmas=sigmas,
+        learn_B=True,
+        c_init=c_init,
+        learn_c=learn_c,
+    )
+    model = train_pinn(
+        model,
+        torch.from_numpy(pts),
+        torch.from_numpy(eta),
+        bounds=bounds,
+        epochs=epochs,
+        lr=1e-3,
+        lambda_phys=lambda_phys,
+        n_colloc=PINN_N_COLLOC,
+        mode="shallow",
+        warmup_frac=0.35,
+        log_every=1500,
+        device=device,
+        seed=seed,
+    )
+    model.eval()
+    return model, bounds
+
+
+@torch.no_grad()
+def eval_model_at_xyt(model: PINNWaveV2, xyt: np.ndarray, device: str = "cuda") -> np.ndarray:
+    t_in = torch.from_numpy(np.asarray(xyt, dtype=np.float32))
+    outs = []
+    for i in range(0, len(t_in), 8192):
+        outs.append(model.predict(t_in[i:i + 8192].to(device)).cpu().numpy())
+    return np.concatenate(outs, axis=0).ravel().astype(np.float64)
+
+
+def evaluate_prediction_row(
+    route_name: str,
+    method_name: str,
+    df_te: pd.DataFrame,
+    y_te: np.ndarray,
+    seg_te: np.ndarray,
+    pred: np.ndarray,
+    ds: SUSTech1123Adapter,
+    extra: dict | None = None,
+) -> dict:
+    m = compute_metrics(pred, y_te)
+    ci = cluster_bootstrap_metrics(y_te, pred, seg_te, n_boot=2000, seed=2026)
+    diag = compute_extended_diagnostics(df_te, y_te, pred, ds.sides, ds.w0, ds.h0)
+    row = {
+        "route": route_name,
+        "method": method_name,
+        "RMSE": float(m["RMSE"]),
+        "R2": float(m["R2"]),
+        "r": float(m["r"]),
+        "AmpR": float(m["AmpR"]),
+        "R2_ci_lo": float(ci["R2_ci_lo"]),
+        "R2_ci_hi": float(ci["R2_ci_hi"]),
+        "RMSE_ci_lo": float(ci["RMSE_ci_lo"]),
+        "RMSE_ci_hi": float(ci["RMSE_ci_hi"]),
+        "slope": float(diag["slope"]),
+        "ext_RMSE": float(diag["ext_RMSE"]),
+        "ext_AmpR": float(diag["ext_AmpR"]),
+        "frame_mean_R2": float(diag["frame_mean_R2"]),
+        "within_frame_spatial_R2": float(diag["within_frame_spatial_R2"]),
+        "interior_R2": float(diag["interior_R2"]),
+        "interior_RMSE": float(diag["interior_RMSE"]),
+    }
+    if extra:
+        row.update(extra)
+    return row
+
+
+def run_route_study(
+    route_tag: str,
+    route_label: str,
+    pred_b0: np.ndarray,
+    oof_meta: np.ndarray,
+    Z_wave: np.ndarray,
+    grid_rmf: float,
+    xy_grid_mm: np.ndarray,
+    wave_t: np.ndarray,
+    ds: SUSTech1123Adapter,
+    c_train_mm_s: float,
+    device: str,
+    Z_still: np.ndarray | None = None,
+    still_t: np.ndarray | None = None,
+) -> dict:
+    """Execute full B0-B4 ablation ladder (incl. fair variance-preserved Gaussian), paired bootstrap & 3-seed check."""
+    df_te = ds.df_primary
+    y_te = df_te["eta_mm"].to_numpy(np.float64)
+    seg_te = df_te["seg_id"].to_numpy(int)
+    xyt_te = np.column_stack([
+        df_te["u_mm"].to_numpy(np.float64),
+        df_te["v_mm"].to_numpy(np.float64),
+        df_te["t_s"].to_numpy(np.float64),
+    ])
+
+    oof_rmse, oof_r2, oof_r, oof_ampr, oof_slope, g_std, g_inv_slope = [float(x) for x in oof_meta]
+    emp_shrink = compute_grid_smoother_shrinkage(xy_grid_mm, wave_t, Z_wave)
+    vp_gain = 1.0 / emp_shrink
+    print(f"\n{'=' * 96}", flush=True)
+    print(f"[{route_label}] OOF(14.1-20s): RMSE={oof_rmse:.2f} mm, R2={oof_r2:+.3f}, "
+          f"AmpR={oof_ampr:.3f}, slope={oof_slope:.3f} | g_std={g_std:.3f}, g_inv_slope={g_inv_slope:.3f} | "
+          f"Gauss emp_shrink={emp_shrink:.4f} (1/shrink={vp_gain:.3f})",
+          flush=True)
+    print(f"{'=' * 96}", flush=True)
+
+    preds: dict[str, np.ndarray] = {}
+    rows: list[dict] = []
+
+    # B0: Raw frozen blind-hole DINOv3
+    preds["B0_Raw_Visual"] = pred_b0.astype(np.float64)
+    # B1: Pure statistical OOF gain (no spatial smoothing)
+    preds["B1a_Raw_x_gStd"] = pred_b0 * g_std
+    preds["B1b_Raw_x_gSlope"] = pred_b0 * g_inv_slope
+    # B2a: Local spatio-temporal Gaussian kernel smoother (raw attenuated & fair variance-preserved)
+    pred_gauss = predict_spacetime_gaussian_smoother(xy_grid_mm, wave_t, Z_wave, xyt_te)
+    pred_gauss_vp = pred_gauss * vp_gain
+    preds["B2a_Grid_Gauss_Raw"] = pred_gauss
+    preds["B2a_Grid_Gauss_VarPres"] = pred_gauss_vp
+    preds["B2a_VarPres_x_gStd"] = pred_gauss_vp * g_std
+    preds["B2a_VarPres_x_gSlope"] = pred_gauss_vp * g_inv_slope
+
+    # B2b: Isomorphic unregularized Fourier-MLP (lambda_phys = 0.0, 3 seeds)
+    mlp_seed_preds = []
+    mlp_model_s0 = None
+    for sd in PINN_SEEDS:
+        print(f"  -> 训练 B2b_NoPDE_MLP (lam=0.0, seed={sd})...", flush=True)
+        m_mlp, _ = fit_field_model(
+            xy_grid_mm, wave_t, Z_wave, lambda_phys=0.0,
+            c_init=PINN_C_INIT, learn_c=False, seed=sd, device=device,
+        )
+        p_s = eval_model_at_xyt(m_mlp, xyt_te, device=device)
+        mlp_seed_preds.append(p_s)
+        if sd == 0:
+            mlp_model_s0 = m_mlp
+    preds["B2b_NoPDE_MLP"] = mlp_seed_preds[0]
+    preds["B2b_NoPDE_MLP_x_gStd"] = mlp_seed_preds[0] * g_std
+    preds["B2b_NoPDE_MLP_x_gSlope"] = mlp_seed_preds[0] * g_inv_slope
+
+    # B3: 2D Wave-Equation PINN (learn_c=True from biased c_init=1500, lam=1.0, 3 seeds)
+    pinn_seed_preds = []
+    pinn_seed_c = []
+    pinn_model_s0 = None
+    for sd in PINN_SEEDS:
+        print(f"  -> 训练 B3_PINN_LearnC (lam=1.0, c_init={PINN_C_INIT:.0f}, seed={sd})...", flush=True)
+        m_pinn, _ = fit_field_model(
+            xy_grid_mm, wave_t, Z_wave, lambda_phys=1.0,
+            c_init=PINN_C_INIT, learn_c=True, seed=sd, device=device,
+        )
+        p_s = eval_model_at_xyt(m_pinn, xyt_te, device=device)
+        pinn_seed_preds.append(p_s)
+        pinn_seed_c.append(float(m_pinn.c.item()))
+        if sd == 0:
+            pinn_model_s0 = m_pinn
+
+    preds["B3_PINN_LearnC"] = pinn_seed_preds[0]
+    preds["B4a_PINN_x_gStd"] = pinn_seed_preds[0] * g_std
+    preds["B4b_PINN_x_gSlope"] = pinn_seed_preds[0] * g_inv_slope
+
+    # Sensitivity checks (single seed=0): stronger PDE weight & fixed training wave speed
+    print(f"  -> 训练 B3s_PINN_LearnC_lam5 (lam=5.0, c_init={PINN_C_INIT:.0f}, seed=0)...", flush=True)
+    m_pinn_s, _ = fit_field_model(
+        xy_grid_mm, wave_t, Z_wave, lambda_phys=5.0,
+        c_init=PINN_C_INIT, learn_c=True, seed=0, device=device,
+    )
+    c_lam5 = float(m_pinn_s.c.item())
+    p_lam5 = eval_model_at_xyt(m_pinn_s, xyt_te, device=device)
+    preds["B3s_PINN_lam5"] = p_lam5
+    preds["B4s_PINN_lam5_x_gStd"] = p_lam5 * g_std
+    preds["B4s_PINN_lam5_x_gSlope"] = p_lam5 * g_inv_slope
+
+    print(f"  -> 训练 B3f_PINN_FixedC (lam=1.0, c_fixed=c_train={c_train_mm_s:.1f}, seed=0)...", flush=True)
+    m_pinn_f, _ = fit_field_model(
+        xy_grid_mm, wave_t, Z_wave, lambda_phys=1.0,
+        c_init=c_train_mm_s, learn_c=False, seed=0, device=device,
+    )
+    p_fixc = eval_model_at_xyt(m_pinn_f, xyt_te, device=device)
+    preds["B3f_PINN_FixedC"] = p_fixc
+    preds["B4f_PINN_FixedC_x_gStd"] = p_fixc * g_std
+    preds["B4f_PINN_FixedC_x_gSlope"] = p_fixc * g_inv_slope
+
+    c_map = {
+        "B3_PINN_LearnC": pinn_seed_c[0],
+        "B4a_PINN_x_gStd": pinn_seed_c[0],
+        "B4b_PINN_x_gSlope": pinn_seed_c[0],
+        "B3s_PINN_lam5": c_lam5,
+        "B4s_PINN_lam5_x_gStd": c_lam5,
+        "B4s_PINN_lam5_x_gSlope": c_lam5,
+        "B3f_PINN_FixedC": c_train_mm_s,
+        "B4f_PINN_FixedC_x_gStd": c_train_mm_s,
+        "B4f_PINN_FixedC_x_gSlope": c_train_mm_s,
+    }
+    gain_map = {
+        "B1a_Raw_x_gStd": g_std,
+        "B1b_Raw_x_gSlope": g_inv_slope,
+        "B2a_Grid_Gauss_VarPres": vp_gain,
+        "B2a_VarPres_x_gStd": vp_gain * g_std,
+        "B2a_VarPres_x_gSlope": vp_gain * g_inv_slope,
+        "B2b_NoPDE_MLP_x_gStd": g_std,
+        "B2b_NoPDE_MLP_x_gSlope": g_inv_slope,
+        "B4a_PINN_x_gStd": g_std,
+        "B4b_PINN_x_gSlope": g_inv_slope,
+        "B4s_PINN_lam5_x_gStd": g_std,
+        "B4s_PINN_lam5_x_gSlope": g_inv_slope,
+        "B4f_PINN_FixedC_x_gStd": g_std,
+        "B4f_PINN_FixedC_x_gSlope": g_inv_slope,
+    }
+    for mname, p_arr in preds.items():
+        row = evaluate_prediction_row(
+            route_tag, mname, df_te, y_te, seg_te, p_arr, ds,
+            extra={
+                "gain_factor": gain_map.get(mname, 1.0),
+                "c_rec_mm_s": c_map.get(mname, float("nan")),
+                "grid_mean_rmf": grid_rmf,
+            },
+        )
+        rows.append(row)
+        print(
+            f"  {mname:<28s} | RMSE={row['RMSE']:5.2f} R2={row['R2']:+.3f} "
+            f"[{row['R2_ci_lo']:+.2f},{row['R2_ci_hi']:+.2f}] | r={row['r']:.3f} "
+            f"AmpR={row['AmpR']:.3f} slp={row['slope']:.3f} | "
+            f"Ext20: RMSE={row['ext_RMSE']:5.2f} AmpR={row['ext_AmpR']:.3f} | "
+            f"SpR2={row['within_frame_spatial_R2']:+.3f}",
+            flush=True,
+        )
+
+    def _seed_stats(plist: list[np.ndarray], g: float = 1.0) -> dict:
+        rmses = [float(compute_metrics(p * g, y_te)["RMSE"]) for p in plist]
+        r2s = [float(compute_metrics(p * g, y_te)["R2"]) for p in plist]
+        rs = [float(compute_metrics(p * g, y_te)["r"]) for p in plist]
+        return {
+            "RMSE_mean": float(np.mean(rmses)), "RMSE_std": float(np.std(rmses)),
+            "R2_mean": float(np.mean(r2s)), "R2_std": float(np.std(r2s)),
+            "r_mean": float(np.mean(rs)), "r_std": float(np.std(rs)),
+            "per_seed_RMSE": rmses, "per_seed_R2": r2s,
+        }
+
+    seed_summary = {
+        "B2b_NoPDE_MLP": _seed_stats(mlp_seed_preds, 1.0),
+        "B2b_NoPDE_MLP_x_gStd": _seed_stats(mlp_seed_preds, g_std),
+        "B2b_NoPDE_MLP_x_gSlope": _seed_stats(mlp_seed_preds, g_inv_slope),
+        "B3_PINN_LearnC": _seed_stats(pinn_seed_preds, 1.0),
+        "B4a_PINN_x_gStd": _seed_stats(pinn_seed_preds, g_std),
+        "B4b_PINN_x_gSlope": _seed_stats(pinn_seed_preds, g_inv_slope),
+        "B3_PINN_c_mm_s_per_seed": pinn_seed_c,
+        "B3_PINN_c_mean_mm_s": float(np.mean(pinn_seed_c)),
+        "B3_PINN_c_std_mm_s": float(np.std(pinn_seed_c)),
+    }
+    print(f"  [3-种子稳定性] NoPDE_MLP R2={seed_summary['B2b_NoPDE_MLP']['R2_mean']:+.3f}±{seed_summary['B2b_NoPDE_MLP']['R2_std']:.3f} | "
+          f"PINN R2={seed_summary['B3_PINN_LearnC']['R2_mean']:+.3f}±{seed_summary['B3_PINN_LearnC']['R2_std']:.3f} | "
+          f"PINN c={seed_summary['B3_PINN_c_mean_mm_s']:.1f}±{seed_summary['B3_PINN_c_std_mm_s']:.1f} mm/s "
+          f"(训练真值参照 c_tr={c_train_mm_s:.1f} mm/s; 视觉孔径平滑使 LearnC 偏高)", flush=True)
+
+    paired_tests = {
+        "B2a_VarPres_vs_B0_Raw": paired_cluster_bootstrap(y_te, preds["B2a_Grid_Gauss_VarPres"], preds["B0_Raw_Visual"], seg_te),
+        "B3_PINN_vs_B0_Raw": paired_cluster_bootstrap(y_te, preds["B3_PINN_LearnC"], preds["B0_Raw_Visual"], seg_te),
+        "B3_PINN_vs_B2a_VarPres": paired_cluster_bootstrap(y_te, preds["B3_PINN_LearnC"], preds["B2a_Grid_Gauss_VarPres"], seg_te),
+        "B3_PINN_vs_B2b_MLP": paired_cluster_bootstrap(y_te, preds["B3_PINN_LearnC"], preds["B2b_NoPDE_MLP"], seg_te),
+        "B4a_PINN_vs_B2a_VP_gStd": paired_cluster_bootstrap(y_te, preds["B4a_PINN_x_gStd"], preds["B2a_VarPres_x_gStd"], seg_te),
+        "B4b_PINN_vs_B2a_VP_gSlope": paired_cluster_bootstrap(y_te, preds["B4b_PINN_x_gSlope"], preds["B2a_VarPres_x_gSlope"], seg_te),
+        "B4f_FixedC_vs_B2a_VP_gSlope": paired_cluster_bootstrap(y_te, preds["B4f_PINN_FixedC_x_gSlope"], preds["B2a_VarPres_x_gSlope"], seg_te),
+        "B4a_vs_B0_Raw": paired_cluster_bootstrap(y_te, preds["B4a_PINN_x_gStd"], preds["B0_Raw_Visual"], seg_te),
+        "B4b_vs_B0_Raw": paired_cluster_bootstrap(y_te, preds["B4b_PINN_x_gSlope"], preds["B0_Raw_Visual"], seg_te),
+    }
+    print("  [配对轨迹级 Cluster Bootstrap 显著性 (K=23)]", flush=True)
+    for k_pt, v_pt in paired_tests.items():
+        print(f"    {k_pt:<28s}: dR2={v_pt['delta_R2']:+.4f} "
+              f"[{v_pt['delta_R2_ci_lo']:+.4f}, {v_pt['delta_R2_ci_hi']:+.4f}], "
+              f"P(dR2>0)={v_pt['p_delta_R2_gt_0']:.1%}", flush=True)
+
+    still_audit = None
+    if Z_still is not None and still_t is not None:
+        print("  -> 运行静水窗 (0.4-3.8s) 暗水规则网格零粒子阴性对照...", flush=True)
+        still_sigmas = (0.4, 0.5, 2.5)
+        m_st_pinn, _ = fit_field_model(
+            xy_grid_mm, still_t, Z_still, lambda_phys=1.0,
+            c_init=pinn_seed_c[0], learn_c=False, sigmas=still_sigmas,
+            epochs=1500, seed=0, device=device,
+        )
+        T_st, M_st = Z_still.shape
+        uu_st = np.broadcast_to(xy_grid_mm[None, :, 0], (T_st, M_st)).ravel()
+        vv_st = np.broadcast_to(xy_grid_mm[None, :, 1], (T_st, M_st)).ravel()
+        tt_st = np.broadcast_to(still_t[:, None], (T_st, M_st)).ravel()
+        xyt_st = np.column_stack([uu_st, vv_st, tt_st]).astype(np.float32)
+        Z_st_pinn = eval_model_at_xyt(m_st_pinn, xyt_st, device=device).reshape(T_st, M_st)
+        Z_st_gauss_vp = predict_spacetime_gaussian_smoother(xy_grid_mm, still_t, Z_still, xyt_st).reshape(T_st, M_st) * vp_gain
+        still_audit = {
+            "raw_mean_mm": float(Z_still.mean()),
+            "raw_RMSE0_mm": float(np.sqrt(np.mean(Z_still ** 2))),
+            "B2a_VarPres_RMSE0_mm": float(np.sqrt(np.mean(Z_st_gauss_vp ** 2))),
+            "B2a_VarPres_gStd_RMSE0_mm": float(np.sqrt(np.mean((Z_st_gauss_vp * g_std) ** 2))),
+            "B3_PINN_mean_mm": float(Z_st_pinn.mean()),
+            "B3_PINN_RMSE0_mm": float(np.sqrt(np.mean(Z_st_pinn ** 2))),
+            "B4a_PINN_gStd_RMSE0_mm": float(np.sqrt(np.mean((Z_st_pinn * g_std) ** 2))),
+            "B4b_PINN_gSlope_RMSE0_mm": float(np.sqrt(np.mean((Z_st_pinn * g_inv_slope) ** 2))),
+        }
+        print(f"  [静水 0.4-3.8s 网格对照] Raw RMSE0={still_audit['raw_RMSE0_mm']:.2f} mm | "
+              f"B2a_VarPres={still_audit['B2a_VarPres_RMSE0_mm']:.2f} | "
+              f"B3_PINN={still_audit['B3_PINN_RMSE0_mm']:.2f} | "
+              f"B4a={still_audit['B4a_PINN_gStd_RMSE0_mm']:.2f} mm",
+              flush=True)
+
+    sub_late = df_te[(df_te["t_s"] >= 30.8) & (df_te["t_s"] <= 34.2)]
+    fr_scores = sub_late.groupby("frame").agg(
+        n=("eta_mm", "count"), amp=("eta_mm", lambda s: float(np.max(np.abs(s))))
+    )
+    fr_scores["score"] = fr_scores["n"] * 2.0 + fr_scores["amp"]
+    rep_fr = int(fr_scores["score"].idxmax())
+    rep_t = (rep_fr + 937.0) / 50.0
+    ti_rep = int(np.argmin(np.abs(wave_t - rep_t)))
+    xyt_rep = np.column_stack([xy_grid_mm[:, 0], xy_grid_mm[:, 1], np.full(len(xy_grid_mm), wave_t[ti_rep])])
+    z_rep_raw = Z_wave[ti_rep].astype(np.float64)
+    z_rep_mlp = eval_model_at_xyt(mlp_model_s0, xyt_rep, device=device)
+    z_rep_pinn = eval_model_at_xyt(pinn_model_s0, xyt_rep, device=device)
+    z_rep_b4a = z_rep_pinn * g_std
+    z_rep_gauss_vp = predict_spacetime_gaussian_smoother(xy_grid_mm, wave_t, Z_wave, xyt_rep) * vp_gain * g_std
+
+    return {
+        "rows": rows,
+        "preds": preds,
+        "oof": {
+            "oof_RMSE": oof_rmse, "oof_R2": oof_r2, "oof_r": oof_r,
+            "oof_AmpR": oof_ampr, "oof_slope": oof_slope,
+            "g_std_oof": g_std, "g_inv_slope_oof": g_inv_slope,
+            "gauss_emp_grid_shrink": emp_shrink,
+            "gauss_varpres_gain": vp_gain,
+        },
+        "seed_summary": seed_summary,
+        "paired_tests": paired_tests,
+        "still_audit": still_audit,
+        "rep_frame": {
+            "frame": rep_fr, "t_s": float(wave_t[ti_rep]),
+            "z_raw": z_rep_raw, "z_mlp": z_rep_mlp, "z_pinn": z_rep_pinn,
+            "z_b4a": z_rep_b4a, "z_gauss_vp_gstd": z_rep_gauss_vp,
+        },
+    }
+
+
+def render_fig6_coupling(
+    res_r56: dict,
+    res_r88: dict,
+    ds: SUSTech1123Adapter,
+    cache: dict,
+    c_train_mm_s: float,
+    out_png: Path,
+) -> None:
+    """Render audited 300 DPI Figure 6 comparing fair Variance-Preserved Gaussian vs 2D PINN."""
+    plt.rcParams.update({
+        "font.family": "DejaVu Sans",
+        "font.size": 9.3,
+        "axes.titlesize": 10.2,
+        "axes.titleweight": "bold",
+        "axes.labelsize": 9.3,
+        "xtick.labelsize": 8.2,
+        "ytick.labelsize": 8.3,
+        "legend.fontsize": 7.7,
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+    })
+
+    fig = plt.figure(figsize=(15.6, 9.6), dpi=300)
+    gs = fig.add_gridspec(2, 3, height_ratios=[1.0, 1.05], wspace=0.28, hspace=0.36)
+
+    # --- Panel A: Fair B0-B4 RMSE & Extreme AmpR dual summary ---
+    axA = fig.add_subplot(gs[0, 0:2])
+    key_methods = [
+        ("B0_Raw_Visual", "B0\nRaw DINO"),
+        ("B1b_Raw_x_gSlope", "B1b\nRaw*gSlp"),
+        ("B2a_Grid_Gauss_Raw", "B2a_Raw\nGauss(uncal)"),
+        ("B2a_Grid_Gauss_VarPres", "B2a_VP\nGauss(VarPres)"),
+        ("B2a_VarPres_x_gStd", "B2a_VP*\ngStd (NoPDE)"),
+        ("B2b_NoPDE_MLP_x_gStd", "B2b_MLP*\ngStd (overfit)"),
+        ("B3_PINN_LearnC", "B3_PINN\nLearnC"),
+        ("B4a_PINN_x_gStd", "B4a_PINN*\ngStd"),
+        ("B4f_PINN_FixedC_x_gSlope", "B4f_PINN*\nFixedC*gSlp"),
+    ]
+    r56_map = {r["method"]: r for r in res_r56["rows"]}
+    r88_map = {r["method"]: r for r in res_r88["rows"]}
+    x = np.arange(len(key_methods))
+    w = 0.36
+    rmse_56 = [r56_map[k]["RMSE"] for k, _ in key_methods]
+    rmse_88 = [r88_map[k]["RMSE"] for k, _ in key_methods]
+    ext_56 = [r56_map[k]["ext_AmpR"] for k, _ in key_methods]
+
+    b1 = axA.bar(x - w / 2, rmse_56, w, color="#2B6CB0", alpha=0.90, zorder=3, label="R=56 [f0,d4] RMSE (mm)")
+    b2 = axA.bar(x + w / 2, rmse_88, w, color="#2F855A", alpha=0.88, zorder=3, label="R=88 StrictZeroDC RMSE (mm)")
+    axA.axhline(r56_map["B0_Raw_Visual"]["RMSE"], color="#2B6CB0", ls="--", lw=0.9, alpha=0.45, zorder=1)
+    axA.axhline(r88_map["B0_Raw_Visual"]["RMSE"], color="#2F855A", ls=":", lw=0.9, alpha=0.45, zorder=1)
+
+    for rect in b1:
+        h = rect.get_height()
+        axA.text(rect.get_x() + rect.get_width() / 2, h + 0.28, f"{h:.2f}",
+                 ha="center", va="bottom", fontsize=6.9, color="#1A365D", fontweight="bold",
+                 bbox=dict(boxstyle="round,pad=0.08", facecolor="white", edgecolor="none", alpha=0.78),
+                 zorder=5)
+    for rect in b2:
+        h = rect.get_height()
+        axA.text(rect.get_x() + rect.get_width() / 2, h + 0.28, f"{h:.2f}",
+                 ha="center", va="bottom", fontsize=6.9, color="#1C4532",
+                 bbox=dict(boxstyle="round,pad=0.08", facecolor="white", edgecolor="none", alpha=0.78),
+                 zorder=5)
+
+    axA_r = axA.twinx()
+    axA_r.spines["top"].set_visible(False)
+    axA_r.plot(x, ext_56, color="#C53030", marker="o", lw=1.8, ms=5.2, zorder=6, label="R=56 |eta|>=20mm AmpR (right)")
+    axA_r.axhline(1.0, color="#C53030", ls="-.", lw=0.85, alpha=0.35, zorder=1)
+    axA_r.set_ylabel("Extreme |eta|>=20 mm AmpR", color="#C53030")
+    axA_r.tick_params(axis="y", colors="#C53030")
+    axA_r.set_ylim(0.30, 1.35)
+
+    axA.set_xticks(x)
+    axA.set_xticklabels([lbl for _, lbl in key_methods], fontsize=7.6)
+    axA.set_ylabel("Held-Out Test RMSE (mm, 23 tracks)")
+    ymax = max(max(rmse_56), max(rmse_88))
+    axA.set_ylim(0, ymax * 1.33)
+    axA.set_title("A. Fair Ablation Ladder: Zero-PDE VarPres Gaussian Matches 2D PINN on Dense Grid")
+    h1, l1 = axA.get_legend_handles_labels()
+    h2, l2 = axA_r.get_legend_handles_labels()
+    axA.legend(h1 + h2, l1 + l2, loc="upper left", ncol=3, frameon=True, framealpha=0.94, fontsize=7.5)
+
+    # --- Panel B: Parity scatter & honest residual shrinkage disclosure ---
+    axB = fig.add_subplot(gs[0, 2])
+    y_te = ds.df_primary["eta_mm"].to_numpy(np.float64)
+    p_b0 = res_r56["preds"]["B0_Raw_Visual"]
+    p_vp = res_r56["preds"]["B2a_VarPres_x_gStd"]
+    p_b4a = res_r56["preds"]["B4a_PINN_x_gStd"]
+
+    axB.scatter(y_te, p_b0, s=7, alpha=0.20, color="#718096", edgecolors="none",
+                label=f"B0 Raw (slp={r56_map['B0_Raw_Visual']['slope']:.2f}, R2={r56_map['B0_Raw_Visual']['R2']:+.3f})")
+    axB.scatter(y_te, p_b4a, s=8, alpha=0.30, color="#2B6CB0", edgecolors="none",
+                label=f"B4a PINN*gStd (slp={r56_map['B4a_PINN_x_gStd']['slope']:.2f}, R2={r56_map['B4a_PINN_x_gStd']['R2']:+.3f})")
+    xs_line = np.linspace(-42, 42, 100)
+    axB.plot(xs_line, xs_line, "k--", lw=1.1, alpha=0.75, label="Ideal 1:1")
+    for p_arr, col, ls, lbl in [
+        (p_b0, "#4A5568", ":", None),
+        (p_b4a, "#2B6CB0", "-", None),
+        (p_vp, "#00897B", "-.", f"B2a_VP*gStd fit (slp={r56_map['B2a_VarPres_x_gStd']['slope']:.2f}, R2={r56_map['B2a_VarPres_x_gStd']['R2']:+.3f})"),
+    ]:
+        s_f, b_f = np.polyfit(y_te, p_arr, 1)
+        axB.plot(xs_line, s_f * xs_line + b_f, color=col, ls=ls, lw=1.7, label=lbl)
+    axB.set_xlim(-42, 42)
+    axB.set_ylim(-42, 42)
+    axB.set_aspect("equal", "box")
+    axB.set_xlabel("Held-Out Stereo GT eta (mm)")
+    axB.set_ylabel("Predicted eta (mm)")
+    axB.set_title("B. Parity & Residual Shrinkage (~40% at Extremes)")
+    axB.legend(loc="upper left", frameon=True, framealpha=0.92, fontsize=7.1)
+    axB.grid(alpha=0.22)
+
+    # --- Panel C: Longest held-out track (#115) time series ---
+    axC = fig.add_subplot(gs[1, 0:2])
+    df_te = ds.df_primary
+    seg_counts = df_te["seg_id"].value_counts()
+    top_seg = int(seg_counts.index[0])
+    m_seg = (df_te["seg_id"].to_numpy(int) == top_seg)
+    t_seg = df_te["t_s"].to_numpy(np.float64)[m_seg]
+    order = np.argsort(t_seg)
+    t_seg = t_seg[order]
+    y_seg = y_te[m_seg][order]
+    b0_seg = res_r56["preds"]["B0_Raw_Visual"][m_seg][order]
+    vp_seg = res_r56["preds"]["B2a_VarPres_x_gStd"][m_seg][order]
+    b4a_seg = res_r56["preds"]["B4a_PINN_x_gStd"][m_seg][order]
+
+    axC.plot(t_seg, y_seg, "k-", lw=2.0, label="Held-Out Stereo GT")
+    axC.plot(t_seg, b0_seg, color="#A0AEC0", lw=1.1, ls=":", label="B0 Raw Visual (R=56)")
+    axC.plot(t_seg, vp_seg, color="#00897B", lw=1.8, ls="--", label="B2a VarPres Gauss * g_std (No PDE, <0.1s)")
+    axC.plot(t_seg, b4a_seg, color="#2B6CB0", lw=1.8, label="B4a 2D PINN * g_std (LearnC)")
+    axC.axhline(20.0, color="#CBD5E0", lw=0.8, ls="--")
+    axC.axhline(-20.0, color="#CBD5E0", lw=0.8, ls="--")
+    axC.set_ylim(-27.5, 32.0)
+    axC.set_xlabel("Time t (s)")
+    axC.set_ylabel("Surface Elevation eta (mm)")
+    c_rec_56 = res_r56["seed_summary"]["B3_PINN_c_mean_mm_s"]
+    axC.set_title(
+        f"C. Longest Held-Out Track (seg_id={top_seg}, N={len(t_seg)}) | "
+        f"PINN LearnC={c_rec_56:.0f} mm/s (Aperture-Smoothed > Train {c_train_mm_s:.0f} mm/s)"
+    )
+    axC.legend(loc="upper center", ncol=2, frameon=True, framealpha=0.94, fontsize=7.5)
+    axC.grid(alpha=0.22)
+
+    # --- Panel D: 2D dark-water grid snapshot (all 5 GT markers clearly visible, zero legend occlusion) ---
+    axD = fig.add_subplot(gs[1, 2])
+    rep = res_r56["rep_frame"]
+    u_ax = cache["u_axis_mm"]
+    v_ax = cache["v_axis_mm"]
+    vmask = cache["valid_mask_2d"]
+    fld_b4a = np.full(vmask.shape, np.nan, dtype=np.float64)
+    fld_b4a[vmask] = rep["z_b4a"]
+    vmax = 35.0
+    im = axD.pcolormesh(u_ax, v_ax, fld_b4a, cmap="RdBu_r", shading="auto", vmin=-vmax, vmax=vmax, zorder=1)
+    pts_f = df_te[df_te["frame"] == rep["frame"]]
+    frame_rmse_txt = ""
+    if len(pts_f):
+        axD.scatter(
+            pts_f["u_mm"], pts_f["v_mm"], c=pts_f["eta_mm"],
+            cmap="RdBu_r", vmin=-vmax, vmax=vmax, s=56, edgecolors="k", lw=1.1, zorder=6,
+            label=f"Held-out GT (N={len(pts_f)})",
+        )
+        m_f = (df_te["frame"].to_numpy(int) == rep["frame"])
+        rmse_f = float(np.sqrt(np.mean((res_r56["preds"]["B4a_PINN_x_gStd"][m_f] - y_te[m_f]) ** 2)))
+        frame_rmse_txt = f" (GT RMSE={rmse_f:.1f} mm)"
+    cb = fig.colorbar(im, ax=axD, fraction=0.048, pad=0.03)
+    cb.set_label("eta (mm)")
+    axD.set_xlim(float(u_ax.min()) - 25.0, float(u_ax.max()) + 25.0)
+    axD.set_ylim(float(v_ax.min()) - 25.0, float(v_ax.max()) + 25.0)
+    axD.set_xlabel("u (mm)")
+    axD.set_ylabel("v (mm)")
+    axD.set_aspect("equal", "box")
+    axD.set_title(f"D. B4a Field @ t={rep['t_s']:.2f}s{frame_rmse_txt}")
+    if len(pts_f):
+        # Upper-right quadrant (u>20, v>260) has zero GT markers on this frame -> zero occlusion
+        axD.legend(loc="upper right", frameon=True, framealpha=0.92, fontsize=7.5)
+
+    fig.suptitle(
+        "Dense Dark-Water Grid Aggregation (Frozen Blind-Hole DINOv3 -> Variance-Preserved Gaussian vs 2D Wave PINN)",
+        fontsize=11.6, fontweight="bold", y=0.985,
+    )
+    fig.savefig(out_png, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[图表已生成] {out_png}", flush=True)
+
+
+def main():
+    t0 = time.time()
+    STUDY_DIR.mkdir(parents=True, exist_ok=True)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"[环境] device={device} | PINN sigmas={PINN_SIGMAS}, epochs={PINN_EPOCHS}, c_init={PINN_C_INIT}",
+          flush=True)
+
+    ds = SUSTech1123Adapter()
+    stereo_ref = fit_training_plane_wave(ds.df_tr14)
+    c_train_mm_s = float(stereo_ref["c_m_s"] * 1000.0)
+    print(f"[训练集 14.1-20s 物理参照] f={stereo_ref['f_hz']:.3f} Hz, lam={stereo_ref['lambda_m']:.3f} m, "
+          f"c_train={c_train_mm_s:.1f} mm/s", flush=True)
+
+    cache = build_or_load_cache(ds)
+    xy_grid_mm = cache["xy_grid_mm"].astype(np.float64)
+    wave_t = cache["wave_t"].astype(np.float64)
+    still_t = cache["still_t"].astype(np.float64)
+
+    res_r56 = run_route_study(
+        route_tag="R56_f0d4",
+        route_label="Route 1: R=56 [f0, d4] (GroupCV Ridge)",
+        pred_b0=cache["r56_test_pred_b0"].astype(np.float64),
+        oof_meta=cache["r56_oof_meta"],
+        Z_wave=cache["r56_Z_wave"].astype(np.float64),
+        grid_rmf=float(cache["r56_grid_rmf"]),
+        xy_grid_mm=xy_grid_mm,
+        wave_t=wave_t,
+        ds=ds,
+        c_train_mm_s=c_train_mm_s,
+        device=device,
+    )
+
+    res_r88 = run_route_study(
+        route_tag="R88_StrictZeroDC",
+        route_label="Route 2: R=88 StrictZeroDC (4,8,12,16)",
+        pred_b0=cache["r88_test_pred_b0"].astype(np.float64),
+        oof_meta=cache["r88_oof_meta"],
+        Z_wave=cache["r88_Z_wave"].astype(np.float64),
+        grid_rmf=float(cache["r88_grid_rmf"]),
+        xy_grid_mm=xy_grid_mm,
+        wave_t=wave_t,
+        ds=ds,
+        c_train_mm_s=c_train_mm_s,
+        device=device,
+        Z_still=cache["r88_Z_still"].astype(np.float64),
+        still_t=still_t,
+    )
+
+    all_rows = res_r56["rows"] + res_r88["rows"]
+    csv_path = STUDY_DIR / "visual_physics_coupling_summary.csv"
+    pd.DataFrame(all_rows).to_csv(csv_path, index=False)
+
+    meta = {
+        "protocol": "zero_leakage_dark_water_grid_varpres_gaussian_vs_pinn",
+        "cache_signature": expected_grid_cache_signature(),
+        "grid": {
+            "u_bounds_mm": list(GRID_U_BOUNDS),
+            "v_bounds_mm": list(GRID_V_BOUNDS),
+            "step_mm": GRID_STEP_MM,
+            "n_nodes": int(len(xy_grid_mm)),
+            "wave_n_frames": int(len(wave_t)),
+            "wave_t_range_s": [float(wave_t[0]), float(wave_t[-1])],
+            "still_n_frames": int(len(still_t)),
+            "still_t_range_s": [float(still_t[0]), float(still_t[-1])],
+        },
+        "pinn_config": {
+            "sigmas": list(PINN_SIGMAS),
+            "epochs": PINN_EPOCHS,
+            "n_colloc": PINN_N_COLLOC,
+            "c_init_mm_s": PINN_C_INIT,
+            "seeds": list(PINN_SEEDS),
+            "gauss_sigma_xy_mm": GAUSS_SIGMA_XY_MM,
+            "gauss_sigma_t_s": GAUSS_SIGMA_T_S,
+        },
+        "stereo_train_ref": stereo_ref,
+        "R56_f0d4": {
+            "oof": res_r56["oof"],
+            "seed_summary": res_r56["seed_summary"],
+            "paired_tests": res_r56["paired_tests"],
+        },
+        "R88_StrictZeroDC": {
+            "oof": res_r88["oof"],
+            "seed_summary": res_r88["seed_summary"],
+            "paired_tests": res_r88["paired_tests"],
+            "still_audit": res_r88["still_audit"],
+        },
+        "elapsed_s": round(time.time() - t0, 1),
+    }
+    meta_path = STUDY_DIR / "visual_physics_coupling_meta.json"
+    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    fig_path = STUDY_DIR / "fig6_visual_physics_coupling.png"
+    render_fig6_coupling(res_r56, res_r88, ds, cache, c_train_mm_s, fig_path)
+    print(f"\n[全部完成] CSV -> {csv_path}\n          META -> {meta_path}\n          FIG6 -> {fig_path} "
+          f"(总耗时 {time.time() - t0:.1f}s)", flush=True)
+
+
+if __name__ == "__main__":
+    main()

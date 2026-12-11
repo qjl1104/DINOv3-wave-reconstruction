@@ -1,0 +1,80 @@
+{
+  "stereo_train_ref": {
+    "f_hz": 1.4517326593400863,
+    "lambda_m": 0.7943641203618963,
+    "c_m_s": 1.1532043369373242,
+    "dir_u": 0.027578840462757416,
+    "dir_v": -0.9996196314392438,
+    "amp_mm": 30.633970117500358,
+    "train_fit_rmse_mm": 4.681125828916893
+  },
+  "test_gt_wavefield_audit": {
+    "free_fit_f_hz": 1.398559075492495,
+    "free_fit_lambda_m": 0.6459595449098929,
+    "free_fit_amp_mm": 15.4723926130832,
+    "free_fit_rmse_mm": 10.56761881113474,
+    "orig_axis_fwd_R2": 0.30870166589500025,
+    "orig_axis_fwd_RMSE_mm": 12.59524622283005,
+    "orig_axis_standing_R2": 0.3896486004593338,
+    "orig_axis_standing_RMSE_mm": 11.834880554550383,
+    "amp_fwd_mm": 13.590028056152866,
+    "amp_bwd_mm": 6.301768429094116,
+    "reflection_ratio": 0.46370532886729393
+  },
+  "null_control_still_0_4s": {
+    "n_frames": 43,
+    "t_range_s": [
+      0.4,
+      3.76
+    ],
+    "node_temporal_std_med_mm": 2.064208745956421,
+    "total_std_mm": 4.850727081298828,
+    "mean_mm": -19.27874183654785,
+    "rmse_to_zero_mm": 19.87962532043457
+  },
+  "wave_20_36s": {
+    "n_frames": 406,
+    "node_temporal_std_med_mm": 14.930131912231445,
+    "total_std_mm": 14.783843040466309,
+    "snr_wave_over_still": 7.232859535876924,
+    "all_20_36s": {
+      "f_vis_hz": 1.341199268486317,
+      "k_rad_m": 5.802159146855536,
+      "lambda_vis_m": 1.082904682231052,
+      "c_vis_m_s": 1.4523909676486944,
+      "phase_line_r2": 0.9966955067056636,
+      "spatial_mean_rms_mm": 14.677887916564941,
+      "fs_hz": 25.000000000000533
+    },
+    "empty_gap_20_26s": {
+      "f_vis_hz": 1.509104426055078,
+      "k_rad_m": 6.868778441579481,
+      "lambda_vis_m": 0.9147456655676847,
+      "c_vis_m_s": 1.380446732622891,
+      "phase_line_r2": 0.9961786608371139,
+      "spatial_mean_rms_mm": 19.75702667236328,
+      "fs_hz": 25.000000000000533
+    },
+    "test_window_26_36s": {
+      "f_vis_hz": 1.369906286469127,
+      "k_rad_m": 3.9118121551358653,
+      "lambda_vis_m": 1.6062083397666007,
+      "c_vis_m_s": 2.200354902025406,
+      "phase_line_r2": 0.9742575159268237,
+      "spatial_mean_rms_mm": 10.42452621459961,
+      "fs_hz": 25.000000000000533
+    }
+  },
+  "dense_rep_frames": {
+    "fr1": 641,
+    "t1_s": 31.56,
+    "fr1_gt_n": 5,
+    "fr1_gt_rmse_mm": 16.526723070067078,
+    "fr2": 658,
+    "t2_s": 31.9,
+    "fr2_gt_n": 5,
+    "fr2_gt_rmse_mm": 9.795348266463806,
+    "n_valid_nodes": 675
+  },
+  "elapsed_s": 58.5
+}

@@ -1,0 +1,30 @@
+{
+  "version": "v2_reviewer_hardened",
+  "radii": [
+    0,
+    16,
+    24,
+    40,
+    56,
+    72
+  ],
+  "locked_r": 56,
+  "crop_sz": 256,
+  "sustech_halo_px": 10.8,
+  "n_train_14": 3084,
+  "n_train_14_tracks": 80,
+  "n_train_16": 1619,
+  "n_test": 1391,
+  "n_test_tracks": 23,
+  "paired_dino_vs_pixel_r56": {
+    "n_clusters": 23,
+    "delta_R2": 0.19385111182729564,
+    "delta_R2_ci_lo": 0.1103476092628133,
+    "delta_R2_ci_hi": 0.2683632210619094,
+    "p_delta_R2_gt_0": 1.0,
+    "delta_RMSE": 2.0175671138646045,
+    "delta_RMSE_ci_lo": 1.1735789105063137,
+    "delta_RMSE_ci_hi": 2.7284678277951833
+  },
+  "elapsed_s": 785.0
+}

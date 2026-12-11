@@ -1,0 +1,13 @@
+{
+  "version": "v2_fair_2f_oracle_and_fullrate_swallow",
+  "crop_sz": 256,
+  "datasets": [
+    "sustech",
+    "forliu",
+    "sjtu"
+  ],
+  "sjtu_train_stride": 4,
+  "sjtu_test_stride": 3,
+  "full_run_elapsed_s": 2866.0,
+  "last_refresh_s": 107.6
+}

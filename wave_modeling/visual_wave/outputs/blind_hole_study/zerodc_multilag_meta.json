@@ -1,0 +1,25 @@
+{
+  "version": "v2_strict_zero_intercept_and_radius_audit",
+  "radii": [
+    56,
+    72,
+    88
+  ],
+  "lags": [
+    4,
+    8,
+    12,
+    16
+  ],
+  "sustech_halo_px": 10.8,
+  "stereo_ref": {
+    "f_hz": 1.4517326593400863,
+    "lambda_m": 0.7943641203618963,
+    "c_m_s": 1.1532043369373242,
+    "dir_u": 0.027578840462757416,
+    "dir_v": -0.9996196314392438,
+    "amp_mm": 30.633970117500358,
+    "train_fit_rmse_mm": 4.681125828916893
+  },
+  "elapsed_s": 1453.6
+}
