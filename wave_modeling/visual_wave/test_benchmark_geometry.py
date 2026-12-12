@@ -433,6 +433,26 @@ class BlindHoleLeakfreeTest(unittest.TestCase):
         np.testing.assert_array_equal(query.visual, changed[changed.template == "Query"].visual)
         self.assertFalse(changed[changed.template == "Observed"].supported.any())
 
+    def test_training_envelope_excludes_unseen_lag_and_either_camera_rim(self):
+        from .eval_visual_physics_coupling import training_envelope, envelope_stencil
+        frames = np.arange(100, 106)
+        df = pd.DataFrame(dict(seg_id=1, frame=frames, u_L=50., v_L=50., u_R=50., v_R=50.))
+        pack = {"seg_to_lr": {1: (7, 8)}, "track_uv": {
+            s: {(tid, f): (50., 50.) for f in frames} for s, tid in (("L", 7), ("R", 8))}}
+        limits = training_envelope(df, pack, (0, 4))
+        pack["track_uv"]["L"][7, 99] = (900., 500.)
+        pack["track_uv"]["R"][8, 106] = (-50., 500.)
+        pack["track_uv"]["R"][88, 104] = (-500., 500.)
+        again = training_envelope(df, pack, (0, 4))
+        self.assertEqual(limits.keys(), again.keys())
+        for k in limits:
+            np.testing.assert_array_equal(limits[k], again[k])
+        grid = {"L": np.array([[50., 50.], [50., 50.], [250., 50.]]),
+                "R": np.array([[50., 50.], [100., 50.], [250., 50.]])}
+        q = {s: np.array([50., 50.]) for s in grid}
+        keep = envelope_stencil(q, grid, 56, limits, [0, -16])
+        np.testing.assert_equal(keep, [[True, False, True], [False]*3])
+
     def test_dilated_component_intersection_regressions(self):
         import cv2
         from .blind_hole_core import component_footprint, footprint_hits_crop

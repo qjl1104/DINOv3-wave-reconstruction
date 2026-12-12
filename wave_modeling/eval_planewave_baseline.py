@@ -96,9 +96,9 @@ def main():
     pkl = sys.argv[1] if len(sys.argv) > 1 else rrp.PKL
     print(f"[输入] {pkl}")
     d = rrp.prepare_data_split(pkl, seed=0)
-    cs_tr = compute_cross_spectral(d["series_tr"])
+    cs_tr = compute_cross_spectral(d["series_tr"], cluster_ids=d["train_groups"])
     if not cs_tr["ok"]:
-        raise SystemExit("训练片段互谱对不足，无法初始化平面波拟合")
+        raise SystemExit(f"无法初始化平面波拟合: {cs_tr.get('reason', cs_tr['status'])}")
     k0, n0, f0 = cs_tr["k"], cs_tr["n"], cs_tr["euler"]["f_E"]
     for order in (1, 2):
         res = fit_planewave(d["dedup_tr"], d["dedup_te"], k0, n0, f0, order=order)

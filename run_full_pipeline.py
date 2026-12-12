@@ -85,38 +85,160 @@ def residuals_match():
     return True
 
 
+def _finite_array(value, shape):
+    import numpy as np
+    arr = np.asarray(value)
+    if arr.shape != shape or arr.dtype.kind not in "fiu" or not np.isfinite(arr).all():
+        raise ValueError(f"Expected a finite numeric array of shape {shape}")
+    return arr.astype(float, copy=False)
+
+
+def _geometry(saved):
+    import numpy as np
+    from wave_modeling.run_real_pinn import elevation_sign
+
+    center = _finite_array(saved["plane_centroid"], (3,))
+    vt = _finite_array(saved["pca_vt"], (3, 3))
+    rot = _finite_array(saved["rot"], (2, 2))
+    if (str(saved["eta_positive"]) != "toward_camera"
+            or not np.allclose(vt @ vt.T, np.eye(3), atol=1e-6)
+            or not np.allclose(rot @ rot.T, np.eye(2), atol=1e-6)
+            or np.linalg.det(rot) < 0):
+        raise ValueError("Invalid coordinate basis")
+    return vt, rot, elevation_sign(center, vt[2])
+
+
+def _replay_holdout(ck, net, trajectories):
+    """Reconstruct geometry independently of the checkpoint and rescore on CPU."""
+    import numpy as np
+    import torch
+    from wave_modeling.run_real_pinn import SPLIT, compute_bounds, prepare_data_split
+
+    data = prepare_data_split(trajectories, **SPLIT, verbose=False, split_mode="segment")
+    if data["split_info"] != ck["split_info"]:
+        raise ValueError("Inconsistent holdout identity")
+    if (not np.allclose(ck["plane_centroid"], data["c0"], atol=1e-5, rtol=0)
+            or not np.allclose(ck["pca_vt"], data["vt"], atol=1e-6, rtol=0)):
+        raise ValueError("Checkpoint plane differs from the training PCA")
+    train, test = data["dedup_tr"], data["dedup_te"]
+    for pts in (train, test):
+        pts[:, :2] = pts[:, :2] @ ck["rot"].T
+    bounds = compute_bounds(train)
+    if any(not np.allclose(ck["bounds"][k], bounds[k], atol=1e-4, rtol=0) for k in bounds):
+        raise ValueError("Checkpoint bounds differ from the projected training coordinates")
+    net.eval()
+    with torch.inference_mode():
+        xyt = torch.tensor(test[:, [0, 1, 3]], dtype=torch.float32)
+        eta = torch.tensor(test[:, 2:3], dtype=torch.float32)
+        pred = torch.cat([net.predict(batch) for batch in xyt.split(4096)])
+        mse = (pred - eta).square().mean()
+        scores = [float(mse.sqrt()), float(1 - mse / eta.var(unbiased=False))]
+    # Training may use CUDA. Allow small differences in float32 kernels.
+    if not np.allclose(scores, [ck["rmse_test"], ck["r2_test"]], rtol=1e-5, atol=1e-5):
+        raise ValueError(f"Holdout scores disagree with replay: RMSE={scores[0]}, R²={scores[1]}")
+
+
 def checkpoint_matches(checkpoint, trajectories):
     import pickle
+    from zipfile import BadZipFile
+    import numpy as np
     import torch
+    from wave_modeling.pinn_v2 import PINNWaveV2
+    from particle_processing.archive_pairs import sidecar_path
     from wave_modeling.run_real_pinn import checkpoint_basis, validate_production_config
 
     try:
         ck = torch.load(checkpoint, map_location="cpu", weights_only=False)
-        checkpoint_basis(ck, trajectories)
         validate_production_config(ck)
-    except (OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError, EOFError, pickle.UnpicklingError) as exc:
-        print(f"[阶段 5/6] 重新训练 PINN：{exc}")
+        if (ck["split_mode"] != "segment" or ck["debias_mode"] != "median"
+                or ck["holdout_target"] != "segment_median" or ck["split_info"]["mode"] != "segment"):
+            raise ValueError("Incompatible split or debiasing")
+        vt, _, sign = _geometry(ck)
+        if not isinstance(ck["rot"], np.ndarray):
+            raise ValueError("Expected a NumPy rotation matrix")
+        if sign != 1 or not np.allclose(vt[2], _finite_array(ck["plane_normal"], (3,))):
+            raise ValueError("Inconsistent plane normal")
+        checkpoint_basis(ck, trajectories)
+        _finite_array([ck["rmse_test"], ck["r2_test"]], (2,))
+        bounds = ck["bounds"]
+        _finite_array([bounds[k] for k in "xyt"], (3, 2))
+        with torch.random.fork_rng(devices=[]):
+            net = PINNWaveV2(bounds, **ck["arch"])
+        state = ck["model"]
+        for key, ref in net.state_dict().items():
+            tensor = state[key]
+            if (tensor.shape != ref.shape or tensor.dtype != ref.dtype or not tensor.isfinite().all()
+                    or (key in ("lo", "hi") and not torch.equal(tensor, ref))):
+                raise ValueError(f"Invalid model tensor {key}")
+        net.load_state_dict(state, strict=True)
+        if not (net.hi > net.lo).all() or net.eta_scale <= 0:
+            raise ValueError("Invalid normalization")
+        if sidecar_path(trajectories, "_ids").exists():
+            _replay_holdout(ck, net, trajectories)
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError,
+            RuntimeError, EOFError, ImportError, BadZipFile, pickle.UnpicklingError) as exc:
+        print(f"[阶段 5/6] 重新训练 PINN：{str(exc)[:250]}")
         return False
     return True
 
 
 def field_matches(field_path, checkpoint, trajectories):
+    import zlib
     from zipfile import BadZipFile
 
     import numpy as np
     from wave_modeling.final_visualize import WAVE_FILTER, EDGE_S
-    from wave_modeling.run_real_pinn import file_sha256
+    from wave_modeling.run_real_pinn import FPS, file_sha256
+    from wave_modeling.field_support import SUPPORT_MM, payload_digest
 
     try:
-        with np.load(field_path, allow_pickle=False) as saved:
-            t = saved["t"]
-            valid = (t >= t[0] + EDGE_S) & (t <= t[-1] - EDGE_S)
-            return (str(saved["eta_wave_filter"]) == WAVE_FILTER
-                    and np.array_equal(saved["eta_wave_valid_t"], valid)
-                    and 0.6 <= float(saved["eta_wave_carrier_hz"]) <= 1.0
-                    and str(saved["checkpoint_sha256"]) == file_sha256(checkpoint)
-                    and str(saved["trajectory_sha256"]) == file_sha256(trajectories))
-    except (OSError, KeyError, TypeError, IndexError, ValueError, EOFError, BadZipFile):
+        with np.load(field_path, allow_pickle=False) as archive:
+            if "content_sha256" not in archive or len(set(archive.files)) != len(archive.files):
+                return False
+            saved = dict(archive)
+            if (str(saved["content_sha256"]) != payload_digest(saved)
+                    or str(saved["checkpoint_sha256"]) != file_sha256(checkpoint)
+                    or str(saved["trajectory_sha256"]) != file_sha256(trajectories)):
+                return False
+            vt, rot, sign = _geometry(saved)
+            for key, expected in (("elevation_normal", sign * vt[2]), ("xi_axis", rot[0] @ vt[:2]),
+                                  ("zeta_axis", rot[1] @ vt[:2])):
+                if not np.allclose(_finite_array(saved[key], (3,)), expected):
+                    return False
+            axes = []
+            for key in ("xi", "zeta", "t"):
+                a = saved[key]
+                axis = _finite_array(a, (a.size,))
+                spacing = np.diff(axis)
+                if axis.size < 2 or not (spacing > 0).all() or not np.allclose(spacing, spacing[0]):
+                    return False
+                axes.append(axis)
+            shape = tuple(map(len, axes))
+            for key in ("eta", "eta_wave"):
+                _finite_array(saved[key], shape)
+            t = axes[-1]
+            valid = np.minimum(t - t[0], t[-1] - t) >= EDGE_S
+            mask = saved["eta_wave_valid_t"]
+            coverage = saved["coverage"]
+            support = saved["coverage_train_t"]
+            dist = saved["coverage_train_distance_mm"]
+            missing = np.isinf(dist)
+            return (str(saved["split_mode"]) == "segment" and str(saved["debias_mode"]) == "median"
+                    and float(saved["coverage_train_radius_mm"]) == SUPPORT_MM
+                    and np.array_equal(saved["coverage_train_frame"], np.rint(t * FPS).astype(int))
+                    and coverage.dtype == bool and coverage.shape == shape[:2]
+                    and support.dtype == bool and support.shape == shape and support.any()
+                    and dist.shape == shape and dist.dtype.kind == "f" and (dist >= 0).all()
+                    and np.array_equal(missing.any(axis=(0, 1)), missing.all(axis=(0, 1)))
+                    and np.array_equal(support, dist < SUPPORT_MM)
+                    and float(saved["model_to_up_sign"]) == sign
+                    and str(saved["eta_wave_filter"]) == WAVE_FILTER
+                    and float(saved["eta_wave_edge_s"]) == EDGE_S
+                    and np.array_equal(saved["eta_wave_band_hz"], [0.6, 1.0])
+                    and float(saved["eta_wave_transition_hz"]) == 0.1
+                    and mask.dtype == bool and np.array_equal(mask, valid)
+                    and 0.6 <= float(saved["eta_wave_carrier_hz"]) <= 1.0)
+    except (OSError, KeyError, TypeError, IndexError, ValueError, EOFError, BadZipFile, zlib.error):
         return False
 
 
@@ -214,18 +336,24 @@ def main():
         [PY, "wave_modeling/eval_planewave_baseline.py", TRAJ_3D])
 
     # [5] PINN（默认 learn_c=True 自主反演相速）
-    pinn_inputs = [TRAJ_3D, TRAJ_IDS, wm("pinn_v2"), wm("run_real_pinn"), wm("diag_hovmoller_xcorr")]
+    pinn_inputs = [TRAJ_3D, TRAJ_IDS, wm("pinn_v2"), wm("run_real_pinn"),
+                   wm("diag_hovmoller_xcorr"), wm("eval_c_block_bootstrap")]
     if stale([PINN_PT], pinn_inputs) or not checkpoint_matches(PINN_PT, TRAJ_3D):
         run("5/6 方向先验 PINN（learn_c=True）",
             [PY, "wave_modeling/run_real_pinn.py", TRAJ_3D])
+        if not checkpoint_matches(PINN_PT, TRAJ_3D):
+            sys.exit("新 PINN 未通过完整性检查")
     else:
         print("[阶段 5/6] PINN 已缓存且未过期，跳过")
 
     # [6] 最终可视化
-    field_inputs = [PINN_PT, TRAJ_3D, wm("final_visualize"), wm("diag_hovmoller_xcorr")]
+    field_inputs = [PINN_PT, TRAJ_3D, TRAJ_IDS, wm("final_visualize"), wm("field_support"),
+                    wm("diag_hovmoller_xcorr")]
     if stale([FINAL_PNG, FINAL_NPZ], field_inputs) or not field_matches(FINAL_NPZ, PINN_PT, TRAJ_3D):
         run("6/6 最终可视化",
             [PY, "wave_modeling/final_visualize.py", TRAJ_3D])
+        if not field_matches(FINAL_NPZ, PINN_PT, TRAJ_3D):
+            sys.exit("新波场未通过完整性检查")
     else:
         print("[阶段 6/6] 最终可视化已缓存且未过期，跳过")
 

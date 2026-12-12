@@ -1,6 +1,6 @@
 # wave_modeling/run_real_pinn.py
 """
-真实数据端到端实验：data/trajectories/trajectories_3d_v2_dino.pkl →
+真实数据端到端实验：生产 3D 轨迹 →
 PCA 主平面坐标 → PINN v2 训练 → 留出片段评估。
 
 输入格式（rematch_dino_v2.py 的输出）：list[np.ndarray]，每条 (N,4)：
@@ -26,7 +26,8 @@ c 默认可学习（learn_c=True，初值 1500 mm/s；--c 可改为固定值）�
   测试片段用自身中位数不构成泄漏）；
 - 跨片段去重在 train/test 内部分别进行（跨侧均值合并同样混合两侧信息）。
 
-用法：.venv_fs/Scripts/python.exe wave_modeling/run_real_pinn.py
+独立复核可指定 --split-mode cluster，用双侧源 ID 的连通分量划分。
+--debias-mode harmonic 仅改变短训练段常量，主评分仍用逐段去中位数的相同标签。
 """
 
 import argparse
@@ -56,9 +57,11 @@ DEFAULT_C_INIT = 1500.0
 SPLIT = dict(min_len=20, test_frac=0.2, seed=0)
 
 
-def training_config(*, rotated=True, learn_c=True, c_init=DEFAULT_C_INIT):
+def training_config(*, rotated=True, learn_c=True, c_init=DEFAULT_C_INIT,
+                    split_mode="segment", debias_mode="median"):
     return dict(
-        version=1, fps=FPS, split=dict(SPLIT), model_seed=0, rotated=rotated,
+        version=2, fps=FPS, split=dict(SPLIT), model_seed=0, rotated=rotated,
+        split_mode=split_mode, debias_mode=debias_mode,
         learn_c=learn_c, c_init=c_init,
         arch=dict(hidden_layers=3, hidden_units=64, num_freqs=128,
                   sigmas=(0.5, 0.3 if rotated else 0.5, 8.0), learn_B=True),
@@ -67,13 +70,14 @@ def training_config(*, rotated=True, learn_c=True, c_init=DEFAULT_C_INIT):
     )
 
 
-def validate_target(pkl, output, tag, fixed_c, initial_c):
+def validate_target(pkl, output, tag, fixed_c, initial_c, split_mode="segment", debias_mode="median"):
     if tag and not re.fullmatch(r"[A-Za-z0-9_-]+", tag.strip("_")):
         raise ValueError("Use a nonempty filename tag containing letters, digits, '-' or '_'.")
     for speed in (fixed_c, initial_c):
         if speed is not None and (not np.isfinite(speed) or speed <= 0):
             raise ValueError("Wave speed must be finite and positive")
-    experiment = fixed_c is not None or initial_c != DEFAULT_C_INIT or Path(pkl).resolve() != Path(PKL).resolve()
+    experiment = (fixed_c is not None or initial_c != DEFAULT_C_INIT or Path(pkl).resolve() != Path(PKL).resolve()
+                  or split_mode != "segment" or debias_mode != "median")
     if experiment and not tag and Path(output).resolve() == Path(OUT).resolve():
         raise ValueError("For a non-production run specify --tag or an independent --output-dir.")
 
@@ -81,7 +85,9 @@ def validate_target(pkl, output, tag, fixed_c, initial_c):
 def validate_production_config(ck):
     expected = training_config()
     if (ck.get("training_config") != expected or ck.get("learn_c") is not True
-            or ck.get("arch") != expected["arch"]):
+            or ck.get("arch") != expected["arch"]
+            or ck.get("split_mode", "segment") != "segment"
+            or ck.get("debias_mode", "median") != "median"):
         raise ValueError("Missing or different PINN training configuration")
     speed = float(ck["model"]["log_c"].exp())
     if not np.isfinite(speed) or speed <= 0 or not np.isclose(speed, ck["c_rec"]):
@@ -156,6 +162,37 @@ def _debias(series):
         s[:, 2] -= np.median(s[:, 2])
         out.append(s)
     return out
+
+
+def harmonic_offset(s, frequency):
+    """Fit the intercept at a fixed training frequency, using actual sampling times.
+
+    A very short arc cannot separate an offset from the oscillation reliably.
+    Retain the median in that case. No amplitude or phase is borrowed across tracks.
+    """
+    if not np.isfinite(frequency) or not 0 < frequency < FPS / 2:
+        raise ValueError("Invalid training frequency")
+    phase = 2 * np.pi * frequency * (s[:, 3] - s[0, 3])
+    design = np.column_stack((np.ones(len(s)), np.cos(phase), np.sin(phase)))
+    coef, _, rank, sv = np.linalg.lstsq(design, s[:, 2], rcond=None)
+    if rank < 3 or sv[0] > 20 * sv[-1]:
+        return float(np.median(s[:, 2])), False
+    return float(coef[0]), True
+
+
+def adjust_short_tracks(series, frequency, threshold=63):
+    """Adjust the DC level of short training tracks only, preserving every point."""
+    adjusted, used, fallback = [], 0, 0
+    for track in series:
+        s = track.copy()
+        if len(s) < threshold:
+            offset, ok = harmonic_offset(s, frequency)
+            s[:, 2] -= offset
+            used += int(ok)
+            fallback += int(not ok)
+        adjusted.append(s)
+    return adjusted, dict(frequency_hz=float(frequency), threshold=threshold,
+                          adjusted=used, median_fallback=fallback)
 
 
 def dedup_groups(allpts):
@@ -260,28 +297,72 @@ def split_indices(n, test_frac=0.2, seed=0):
     return np.sort(perm[n_test:]), np.sort(perm[:n_test])
 
 
+def split_by_cluster(groups, test_frac=0.2, seed=0):
+    groups = np.asarray(groups)
+    if groups.ndim != 1:
+        raise ValueError("Expected one source cluster per segment")
+    unique = np.unique(groups)
+    _, test_groups = split_indices(len(unique), test_frac, seed)
+    mask = np.isin(groups, unique[test_groups])
+    return np.flatnonzero(~mask), np.flatnonzero(mask)
+
+
+def split_trajectories(pkl_path, min_len, test_frac, seed, split_mode):
+    from eval_c_block_bootstrap import clusters_from_ids
+    from particle_processing.archive_pairs import load_pair, sidecar_path
+
+    if split_mode not in ("segment", "cluster"):
+        raise ValueError("Unknown holdout mode")
+    sidecar = sidecar_path(pkl_path, "_ids")
+    groups = source = None
+    if split_mode == "cluster" or sidecar.exists():
+        source = file_sha256(sidecar)
+        raw, ids = load_pair(pkl_path, "_ids")
+        idx = [i for i, t in enumerate(raw) if len(t) >= min_len]
+        trajs = [np.asarray(raw[i], dtype=float) for i in idx]
+        # A short excluded segment can connect two longer tracks via opposite cameras.
+        groups = clusters_from_ids(ids, idx)
+    else:
+        trajs = load_trajectories(pkl_path, min_len)
+    if split_mode == "cluster":
+        tr, te = split_by_cluster(groups, test_frac, seed)
+    else:
+        tr, te = split_indices(len(trajs), test_frac, seed)
+    info = dict(mode=split_mode, ids_sha256=source, train_segments=len(tr), test_segments=len(te))
+    if groups is not None:
+        common = np.intersect1d(groups[tr], groups[te])
+        info.update(train_clusters=len(np.unique(groups[tr])), test_clusters=len(np.unique(groups[te])),
+                    shared_clusters=len(common), shared_test_segments=int(np.isin(groups[te], common).sum()))
+        if split_mode == "cluster" and len(common):
+            raise ValueError("Shared train and holdout particle IDs")
+    return trajs, tr, te, groups, info
+
+
 def prepare_data_split(pkl_path=PKL, min_len=20, test_frac=0.2, seed=0,
-                       verbose=True, basis=None):
+                       verbose=True, basis=None, split_mode="segment"):
     """片段级 train/test 划分的数据准备（留出评估专用，防泄漏，见文件头）：
     整条片段分入一侧（固定 seed，按片段数 ~80/20）；PCA 平面与 MAD 阈值
     只在训练片段上拟合再套用到测试片段；去重在两侧内部分别进行。
     返回 dict：series_tr/series_te（未去重逐片段）、dedup_tr/dedup_te、
     tr_idx/te_idx（片段编号）、c0、n。"""
-    trajs = load_trajectories(pkl_path, min_len)
-    tr_idx, te_idx = split_indices(len(trajs), test_frac, seed)
+    trajs, tr_idx, te_idx, groups, info = split_trajectories(
+        pkl_path, min_len, test_frac, seed, split_mode)
     result = prepare_split_tracks([trajs[i] for i in tr_idx], [trajs[i] for i in te_idx], basis)
     if verbose:
         tr, te = result["dedup_tr"], result["dedup_te"]
         print(f"[划分] seed={seed} | train {len(tr_idx)} 段 {len(tr)} 点 / "
               f"test {len(te_idx)} 段 {len(te)} 点")
-    return dict(result, tr_idx=tr_idx, te_idx=te_idx)
+        print("[留出身份] " + json.dumps(info))
+    return dict(result, tr_idx=tr_idx, te_idx=te_idx, split_info=info,
+                train_groups=None if groups is None else groups[tr_idx][result["kept_train"]])
 
 
 def prepare_training_tracks(train, basis=None):
     series_tr, c0, n, vt = pca_plane_coords(train, basis)
     series_tr, eta_med, thr = _mad_filter(series_tr)
+    kept = np.array([bool(len(t)) for t in series_tr])
     series_tr = _debias(series_tr)
-    return {"series_tr": series_tr, "dedup_tr": _dedup(series_tr),
+    return {"series_tr": series_tr, "dedup_tr": _dedup(series_tr), "kept_train": kept,
             "mad_center": eta_med, "mad_threshold": thr, "c0": c0, "n": n, "vt": vt}
 
 
@@ -309,6 +390,20 @@ def _archived_source(ck, model_sources):
     return source
 
 
+def checkpoint_split_mode(ck):
+    """The earliest registered weights used every segment, before holdouts existed."""
+    if "trajectory_sha256" not in ck:
+        with _LEGACY_MANIFEST.open(encoding="utf-8") as stream:
+            manifest = json.load(stream)
+        source = _archived_source(ck, manifest["trajectories_by_model_sha256"])
+        if source == manifest["pre_holdout_trajectory_sha256"]:
+            return "all"
+    mode = ck.get("split_mode", "segment")
+    if mode not in ("cluster", "segment") or mode != ck.get("training_config", {}).get("split_mode", mode):
+        raise ValueError("Unknown or inconsistent checkpoint split mode")
+    return mode
+
+
 def checkpoint_basis(ck, pkl_path):
     """Verify the input pairing and return the model's original, signed XYZ basis."""
     centroid = np.asarray(ck["plane_centroid"], dtype=float)
@@ -324,6 +419,11 @@ def checkpoint_basis(ck, pkl_path):
         full_record_pca = source == manifest["pre_holdout_trajectory_sha256"]
     if file_sha256(pkl_path) != source:
         raise ValueError("Trajectory file differs from the checkpoint input (training and holdout)")
+    info = ck.get("split_info", {})
+    if ck.get("split_mode") == "cluster" or info.get("ids_sha256"):
+        from eval_c_block_bootstrap import sidecar_path
+        if file_sha256(sidecar_path(pkl_path, "_ids")) != info.get("ids_sha256"):
+            raise ValueError("Particle IDs differ from the checkpoint input")
     if saved_vt is not None and "trajectory_sha256" in ck:
         return centroid, saved_vt
     # Check archived geometry, reconstructing the in-plane axes when only a normal was saved.
@@ -347,18 +447,18 @@ def checkpoint_basis(ck, pkl_path):
     return basis
 
 
-def measure_direction(series):
+def measure_direction(series, *, cluster_ids=None, return_frequency=False):
     """复用统一物理引擎 compute_cross_spectral 测传播方向与欧拉相速 c_E
     （重叠窗口内平均位置 + 拉格朗日/欧拉参考系分离）。片段对不足时返回 None。"""
     from diag_hovmoller_xcorr import compute_cross_spectral
-    cs = compute_cross_spectral(series)
+    cs = compute_cross_spectral(series, cluster_ids=cluster_ids)
     if not cs["ok"]:
         return None
     c_e, n2 = cs["c_E"], cs["n"]
     print(f"[方向] 互谱相位法(窗口位置/欧拉): c_E = {c_e:.0f} mm/s (λ={cs['lam']:.0f}mm, "
           f"f_E={cs['euler']['f_E']:.4f}Hz), 方向 ({n2[0]:.3f}, {n2[1]:.3f}), "
           f"{len(cs['pairs']['I'])} 对")
-    return c_e, n2
+    return (c_e, n2, cs["f_L"]) if return_frequency else (c_e, n2)
 
 
 def main():
@@ -374,8 +474,12 @@ def main():
                     help="输出加 _xxx 后缀（field_comparison_xxx.png / pinn_real_xxx.pt），"
                          "不覆盖生产产物")
     ap.add_argument("--output-dir", default=OUT, help="Directory for the checkpoint and figure")
+    ap.add_argument("--split-mode", choices=("segment", "cluster"), default="segment")
+    ap.add_argument("--debias-mode", choices=("median", "harmonic"), default="median",
+                    help="Training only. Holdout labels stay segment-median centered.")
     args = ap.parse_args()
-    validate_target(args.pkl, args.output_dir, args.tag, args.c, args.c_init)
+    validate_target(args.pkl, args.output_dir, args.tag, args.c, args.c_init,
+                    args.split_mode, args.debias_mode)
     os.makedirs(args.output_dir, exist_ok=True)
     pkl = args.pkl
     trajectory_hash = file_sha256(pkl)
@@ -383,13 +487,20 @@ def main():
     tag = ("_" + args.tag.lstrip("_")) if args.tag else ""
     print(f"[输入] {pkl}")
     # 片段级划分 + 仅训练片段拟合预处理（防泄漏，见文件头与 prepare_data_split）
-    d = prepare_data_split(pkl, **SPLIT)
+    d = prepare_data_split(pkl, **SPLIT, split_mode=args.split_mode)
     c0, n, vt = d["c0"], d["n"], d["vt"]
     # 传播方向先验：把 (u,v) 旋转到传播坐标系（x'=ξ 沿传播，y'=ζ 垂直），
     # 波场退化为准一维行波 η(ξ,t)，各向异性 Fourier 特征更好分配。
     # 方向/c 先验只用 train 片段估计（2026-12-08 去泄漏；审计显示对 R² 无影响）。
-    md = measure_direction(d["series_tr"])
-    c_meas, n_dir = (None, None) if md is None else md
+    md = measure_direction(d["series_tr"], cluster_ids=d["train_groups"], return_frequency=True)
+    c_meas, n_dir, f_l = (None, None, None) if md is None else md
+    debias_info = {}
+    if args.debias_mode == "harmonic":
+        if md is None:
+            raise ValueError("Harmonic offset estimation needs an identifiable training wave")
+        adjusted, debias_info = adjust_short_tracks(d["series_tr"], f_l)
+        d["dedup_tr"] = _dedup(adjusted)
+        print("[短段训练] " + json.dumps(debias_info))
     rotated = n_dir is not None
     R = np.eye(2)
     pts_tr, pts_te = d["dedup_tr"], d["dedup_te"]
@@ -426,7 +537,8 @@ def main():
     #   σ_ζ=0.3：ζ 向变化缓慢；
     #   σ_t=8.0：t 跨度 19.98s × 0.79Hz ≈ 15.8 周期 → 2σ≈16；B 可学习。
     # 固定模型初始化种子（确保 Fourier 特征 B 与 MLP 初始权重完全可复现）
-    config = training_config(rotated=rotated, learn_c=learn_c, c_init=c_init)
+    config = training_config(rotated=rotated, learn_c=learn_c, c_init=c_init,
+                             split_mode=args.split_mode, debias_mode=args.debias_mode)
     if not rotated and not tag and Path(args.output_dir).resolve() == Path(OUT).resolve():
         raise ValueError("No identifiable training direction. Use --tag or a separate --output-dir.")
     torch.manual_seed(config["model_seed"])
@@ -440,7 +552,7 @@ def main():
                              for i in range(0, len(xyt_te), 4096)]).cpu()
     mse = torch.mean((pred_te - eta_te) ** 2).item()
     rmse = float(np.sqrt(mse))
-    r2 = 1.0 - mse / eta_te.var().item()
+    r2 = 1.0 - mse / eta_te.var(unbiased=False).item()
     c_rec = model.c.item()
     by_length = length_metrics(d["series_te"], (pred_te - eta_te).numpy())
     print("[留出分层] " + json.dumps(by_length, allow_nan=False))
@@ -502,12 +614,19 @@ def main():
     png = os.path.join(args.output_dir, f"field_comparison{tag}.png")
     if file_sha256(pkl) != trajectory_hash:
         raise RuntimeError("Trajectory source changed during training")
+    if d["split_info"]["ids_sha256"]:
+        from eval_c_block_bootstrap import sidecar_path
+        if file_sha256(sidecar_path(pkl, "_ids")) != d["split_info"]["ids_sha256"]:
+            raise RuntimeError("Particle IDs changed during training")
     fig.savefig(png, dpi=150)
     torch.save({"model": model.state_dict(), "bounds": bounds,
                 "plane_centroid": c0, "plane_normal": n, "pca_vt": vt,
                 "eta_positive": "toward_camera", "trajectory_sha256": trajectory_hash,
                 "learn_c": learn_c, "c_rec": c_rec, "r2_test": r2, "rmse_test": rmse,
                 "arch": config["arch"], "training_config": config, "test_by_length": by_length,
+                "split_mode": args.split_mode, "debias_mode": args.debias_mode,
+                "split_info": d["split_info"], "debias_info": debias_info,
+                "holdout_target": "segment_median", "train_f_l_hz": f_l,
                 # 传播坐标系旋转矩阵（未旋转时为单位阵）：预测前需先把
                 # 原始 (u,v) 右乘 rot.T 变换到 ξ-ζ 坐标
                 "rot": R if rotated else np.eye(2)},

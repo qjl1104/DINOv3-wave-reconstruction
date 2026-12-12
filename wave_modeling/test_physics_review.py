@@ -21,6 +21,40 @@ from run_real_pinn import elevation_sign, pca_plane_coords, prepare_split_tracks
 
 
 class PhysicsReviewTests(unittest.TestCase):
+    def test_sustech_harmonic_rerun_isolated_and_source_bound(self):
+        import fit_sustech_wave_field as field
+
+        with TemporaryDirectory() as tmp:
+            points = Path(tmp, "input.csv")
+            points.write_bytes(b"original")
+            output = Path(tmp, "field").resolve()
+            output.mkdir()
+            old = output / "sustech_pinn.pt"
+            old.write_bytes(b"old")
+
+            def mock_fit(raw, stage, epochs):
+                self.assertEqual(epochs, 0)
+                (stage / "heldout_predictions.csv").write_bytes(raw)
+                return {"points_sha256": hashlib.sha256(raw).hexdigest()}
+
+            with patch.object(field, "fit_field", mock_fit), patch.object(
+                    sys, "argv", ["fit", "--points", str(points), "--epochs", "0"]):
+                published = field.main()
+            self.assertEqual(published.parent, output.resolve())
+            self.assertEqual(old.read_bytes(), b"old")
+            self.assertFalse((published / old.name).exists())
+            info = json.loads((published / "field_results.json").read_text("utf8"))
+            self.assertEqual(info["artifacts_sha256"], {"heldout_predictions.csv": info["points_sha256"]})
+
+            def changed(raw, stage, epochs):
+                points.write_bytes(b"different")
+                return mock_fit(raw, stage, epochs)
+
+            with patch.object(field, "fit_field", changed), self.assertRaisesRegex(ValueError, "Points changed"):
+                field.run_field(points, output, 0)
+            self.assertEqual(set(output.iterdir()), {old, published})
+
+
     def test_inspector_reloads_replaced_files_with_original_mtime(self):
         import inspect_app as app
 
@@ -182,6 +216,60 @@ class PhysicsReviewTests(unittest.TestCase):
 
 
 class SpectralReviewTests(unittest.TestCase):
+    def test_noisy_in_phase_grid_and_propagating_control(self):
+        from diag_hovmoller_xcorr import compute_cross_spectral
+
+        t = np.arange(1000) / 50
+        for seed in range(3):
+            rng = np.random.default_rng(seed)
+            sync, travelling = [], []
+            for x in (0., 500., 1000.):
+                for y in (0., 500., 1000.):
+                    noise = rng.normal(size=len(t))
+                    for rows, lag in [(sync, 0.), (travelling, (.8*x+.6*y)/2500)]:
+                        eta = 40*np.cos(2*np.pi*.79*(t-lag)) + noise
+                        rows.append(np.c_[np.full_like(t, x), np.full_like(t, y), eta, t])
+            null = compute_cross_spectral(sync)
+            self.assertEqual(null["status"], "unidentifiable")
+            self.assertNotIn("c_E", null)
+            self.assertEqual(null["slowness_check"]["n_contributing_groups"], 9)
+            self.assertFalse(null["slowness_check"]["resolved"])
+            wave = compute_cross_spectral(travelling)
+            self.assertTrue(wave["ok"])
+            self.assertAlmostEqual(wave["c_E"], 2500, delta=10)
+            np.testing.assert_allclose(wave["n"], [.8, .6], atol=.01)
+
+    def test_slowness_jackknife_matches_direct_group_deletion(self):
+        from diag_hovmoller_xcorr import fit_arrays, slowness_resolution
+
+        rng = np.random.default_rng(7)
+        groups = np.array([11, 12, 12, 13, 14, 15, 16, 17, 18])
+        i, j = np.triu_indices(8, 1)  # last group does not contribute
+        a = rng.normal(size=(8, 2))
+        x, y = (a[j] - a[i]).T
+        weights = rng.uniform(1., 3., len(i))
+        tau = .2*x - .3*y + rng.normal(0, .01, len(i))
+        c, _, residual = fit_arrays(tau, x, y, weights)
+        p = dict(I=i, J=j, DU=x, DV=y, W=weights)
+        check = slowness_resolution(p, residual, c, groups)
+        deleted = []
+        for group in np.unique(groups[:8]):
+            keep = (groups[i] != group) & (groups[j] != group)
+            speed, direction, _ = fit_arrays(tau[keep], x[keep], y[keep], weights[keep])
+            deleted.append(direction/speed)
+        self.assertEqual(check["n_contributing_groups"], len(deleted))
+        centered = np.asarray(deleted) - np.mean(deleted, axis=0)
+        covariance = centered.T @ centered * (len(deleted)-1)/len(deleted)
+        self.assertAlmostEqual(check["jackknife_major_se_s_mm"],
+                               np.sqrt(np.linalg.eigvalsh(covariance)[-1]), places=12)
+        with self.assertRaisesRegex(ValueError, "four contributing"):
+            slowness_resolution(p, residual, c, groups % 3)
+
+    def test_one_marker_cannot_supply_the_only_transverse_constraint(self):
+        result = self.wave([(0, 0), (500, 0), (1000, 0), (500, 500)])
+        self.assertEqual(result["status"], "unidentifiable")
+        self.assertIn("loses geometry", result["reason"])
+
     @staticmethod
     def wave(coords):
         from diag_hovmoller_xcorr import compute_cross_spectral

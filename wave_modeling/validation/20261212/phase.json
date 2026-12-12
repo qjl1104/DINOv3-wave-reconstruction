@@ -1,0 +1,46 @@
+{
+  "full": {
+    "omitted_frames": null,
+    "n_segments": 936,
+    "n_points": 375148,
+    "slowness_unit": "particle_cluster",
+    "slowness_check": {
+      "n_contributing_groups": 436,
+      "slowness_s_mm": 0.0005052408082584568,
+      "jackknife_major_se_s_mm": 4.128611670567974e-07,
+      "radius_s_mm": 1.014085584713918e-06,
+      "resolved": true
+    },
+    "n_pairs": 89787,
+    "status": "ok",
+    "c_E_mm_s": 1995.6717586945806,
+    "f_E_hz": 0.7898317585573504,
+    "f_L_hz": 0.7833341487614106,
+    "wavelength_mm": 2526.7048799604236,
+    "frequency_estimator": "hilbert",
+    "boot_valid": 400,
+    "boot_requested": 400,
+    "boot_success_rate": 1.0,
+    "ci_available": true,
+    "ci_lo": 1993.3049573271585,
+    "ci_hi": 1998.0649902761152,
+    "loco_valid": 880,
+    "loco_requested": 880,
+    "loco_min": 1995.2780387355338,
+    "loco_max": 1996.0561262560705
+  },
+  "trajectory_sha256": "af1b8d2d1f292347cd4a365b393d3a6222c363c748c72e826c28bd23ff5a6225",
+  "id_sha256": "2a58b747f0779045fc3afcf341f2554c8d1ba67bc030a92ad1ca4cd5e58a316d",
+  "synthetic": "All nine stationary probes in product((0,500,1000), repeat=2), mm. t=arange(1000)/50. Per seed, create default_rng(seed), independently draw rng.normal(size=1000) per probe. Heights 40*cos(2*pi*.79*(t-lag))+noise mm. lag=0 or (.8*x+.6*y)/2500. Same noise in each paired run.",
+  "screen": "Delete each contributing source cluster, removing all incident pairs together. Fixed unwrap and frequency. Compare slowness norm to the largest jackknife SE times sqrt(2 F(2,G-3).ppf(.95)). Resolution screen only. Not a calibrated confidence bound.",
+  "sparse_source": "Reused the ten archived 3D inputs and bound ID sidecars; no new stereo matching. Recomputed phase fits and 400 conditional joint draws per resolved run.",
+  "sync": {
+    "accepted": 2,
+    "trials": 100
+  },
+  "travel": {
+    "accepted": 100,
+    "trials": 100
+  },
+  "sync_false_positive_seeds": [14, 38]
+}

@@ -193,7 +193,7 @@ def eval_neural(pts_tr, pts_te, in_hull, anchored, rotated, lambda_phys, epochs,
 
 def eval_two_harmonic(pts_tr, pts_te, in_hull, anchored, cs, rot, transform=None):
     if not cs["ok"]:
-        return {"status": "insufficient_training_pairs"}
+        return {"status": cs["status"], "reason": cs.get("reason")}
     fitted = fit_planewave(pts_tr, pts_te, cs["k"], rot @ cs["n"], cs["euler"]["f_E"],
                            order=2, test_transform=transform, return_predictions=True)
     return dict(by_support(pts_te[:, 2], fitted["predictions"], in_hull, anchored), status="ok",
@@ -210,8 +210,7 @@ def main():
         ap.error("epochs must be >= 0")
     t0 = time.time()
     trajectory_hash = rrp.file_sha256(args.pkl)
-    raw = rrp.load_trajectories(args.pkl)
-    tr_idx, te_idx = rrp.split_indices(len(raw))
+    raw, tr_idx, te_idx, groups, info = rrp.split_trajectories(args.pkl, **rrp.SPLIT, split_mode="segment")
     test = [raw[i] for i in te_idx]
     reference = rrp.prepare_training_tracks([raw[i] for i in tr_idx])
     cohort = FixedHoldout(test, te_idx, reference)
@@ -230,7 +229,8 @@ def main():
                 selected = np.sort(np.random.default_rng(100 + sd).choice(eligible, n_keep, replace=False))
             d = (reference if np.array_equal(selected, tr_idx)
                  else rrp.prepare_training_tracks([raw[i] for i in selected]))
-            cs = compute_cross_spectral(d["series_tr"])
+            train_groups = None if groups is None else groups[selected][d["kept_train"]]
+            cs = compute_cross_spectral(d["series_tr"], cluster_ids=train_groups)
             rot = np.eye(2)
             if cs["ok"]:
                 nx, ny = cs["n"]
@@ -251,6 +251,8 @@ def main():
                         score_cohort_sha256=cohort.sha256,
                         n_no_anchor=int((~anchored).sum()), in_hull_frac=float(hull.mean()))
             records.append(dict(meta, trajectory_sha256=trajectory_hash, pkl=os.path.abspath(args.pkl),
+                                ids_sha256=info["ids_sha256"], slowness_unit=cs["slowness_unit"],
+                                slowness_check=cs.get("slowness_check"),
                                 train_indices=selected.tolist(), test_indices=te_idx.tolist(),
                                 score_plane_centroid=reference["c0"].tolist(), score_pca_vt=reference["vt"].tolist(),
                                 score_mad_center=reference["mad_center"], score_mad_threshold=reference["mad_threshold"],

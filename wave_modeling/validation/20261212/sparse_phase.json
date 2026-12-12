@@ -1,0 +1,188 @@
+[
+  {
+    "source": "wave_modeling\\real_run\\recheck_20261212\\density_verified\\matched-particles\\trajectories_3d_thinparticle1_s1.pkl",
+    "status": "insufficient_pairs",
+    "unit": "cluster",
+    "reason": null,
+    "check": null,
+    "n_pairs": 3,
+    "speed": null
+  },
+  {
+    "source": "wave_modeling\\real_run\\recheck_20261212\\density_verified\\matched-particles\\trajectories_3d_thinparticle1_s2.pkl",
+    "status": "insufficient_pairs",
+    "unit": "cluster",
+    "reason": null,
+    "check": null,
+    "n_pairs": 1,
+    "speed": null
+  },
+  {
+    "source": "wave_modeling\\real_run\\recheck_20261212\\density_verified\\matched-particles\\trajectories_3d_thinparticle1_s3.pkl",
+    "status": "ok",
+    "unit": "cluster",
+    "reason": null,
+    "check": {
+      "n_contributing_groups": 7,
+      "slowness_s_mm": 0.0005044453021961242,
+      "jackknife_major_se_s_mm": 5.765167662162139e-06,
+      "radius_s_mm": 2.1485244418802975e-05,
+      "resolved": true
+    },
+    "n_pairs": 18,
+    "speed": 1998.6247754443043,
+    "boot_valid": 288,
+    "boot_requested": 400,
+    "boot_success_rate": 0.72,
+    "ci_available": false,
+    "ci_lo": null,
+    "ci_hi": null
+  },
+  {
+    "source": "wave_modeling\\real_run\\recheck_20261212\\density_verified\\matched-particles\\trajectories_3d_thinparticle1_s4.pkl",
+    "status": "ok",
+    "unit": "cluster",
+    "reason": null,
+    "check": {
+      "n_contributing_groups": 4,
+      "slowness_s_mm": 0.0005014313939905257,
+      "jackknife_major_se_s_mm": 2.287348768606544e-05,
+      "radius_s_mm": 0.00045689755868346494,
+      "resolved": true
+    },
+    "n_pairs": 6,
+    "speed": 2006.611825776029,
+    "boot_valid": 54,
+    "boot_requested": 400,
+    "boot_success_rate": 0.135,
+    "ci_available": false,
+    "ci_lo": null,
+    "ci_hi": null
+  },
+  {
+    "source": "wave_modeling\\real_run\\recheck_20261212\\density_verified\\matched-particles\\trajectories_3d_thinparticle1_s5.pkl",
+    "status": "ok",
+    "unit": "cluster",
+    "reason": null,
+    "check": {
+      "n_contributing_groups": 4,
+      "slowness_s_mm": 0.0005091436284411731,
+      "jackknife_major_se_s_mm": 8.49919349125241e-06,
+      "radius_s_mm": 0.00016977125702160887,
+      "resolved": true
+    },
+    "n_pairs": 6,
+    "speed": 1980.6540688083728,
+    "boot_valid": 57,
+    "boot_requested": 400,
+    "boot_success_rate": 0.1425,
+    "ci_available": false,
+    "ci_lo": null,
+    "ci_hi": null
+  },
+  {
+    "source": "wave_modeling\\real_run\\recheck_20261212\\density_verified\\segments\\trajectories_3d_thintraj10_s1.pkl",
+    "status": "ok",
+    "unit": "cluster",
+    "reason": null,
+    "check": {
+      "n_contributing_groups": 10,
+      "slowness_s_mm": 0.0005057115230564729,
+      "jackknife_major_se_s_mm": 3.145356200538629e-06,
+      "radius_s_mm": 9.681786648877436e-06,
+      "resolved": true
+    },
+    "n_pairs": 44,
+    "speed": 1994.0350072895078,
+    "boot_valid": 389,
+    "boot_requested": 400,
+    "boot_success_rate": 0.9725,
+    "ci_available": true,
+    "ci_lo": 1982.0469077297123,
+    "ci_hi": 2003.3225966144744
+  },
+  {
+    "source": "wave_modeling\\real_run\\recheck_20261212\\density_verified\\segments\\trajectories_3d_thintraj10_s2.pkl",
+    "status": "ok",
+    "unit": "cluster",
+    "reason": null,
+    "check": {
+      "n_contributing_groups": 7,
+      "slowness_s_mm": 0.0005090959618278233,
+      "jackknife_major_se_s_mm": 2.0231802624294775e-05,
+      "radius_s_mm": 7.53985399711568e-05,
+      "resolved": true
+    },
+    "n_pairs": 20,
+    "speed": 1980.932586653892,
+    "boot_valid": 291,
+    "boot_requested": 400,
+    "boot_success_rate": 0.7275,
+    "ci_available": false,
+    "ci_lo": null,
+    "ci_hi": null
+  },
+  {
+    "source": "wave_modeling\\real_run\\recheck_20261212\\density_verified\\segments\\trajectories_3d_thintraj10_s3.pkl",
+    "status": "ok",
+    "unit": "cluster",
+    "reason": null,
+    "check": {
+      "n_contributing_groups": 9,
+      "slowness_s_mm": 0.0005086790913369553,
+      "jackknife_major_se_s_mm": 8.067783616593373e-06,
+      "radius_s_mm": 2.5875465836936542e-05,
+      "resolved": true
+    },
+    "n_pairs": 35,
+    "speed": 1982.4346420275742,
+    "boot_valid": 378,
+    "boot_requested": 400,
+    "boot_success_rate": 0.945,
+    "ci_available": false,
+    "ci_lo": null,
+    "ci_hi": null
+  },
+  {
+    "source": "wave_modeling\\real_run\\recheck_20261212\\density_verified\\segments\\trajectories_3d_thintraj10_s4.pkl",
+    "status": "ok",
+    "unit": "cluster",
+    "reason": null,
+    "check": {
+      "n_contributing_groups": 9,
+      "slowness_s_mm": 0.0005095099499994985,
+      "jackknife_major_se_s_mm": 4.633718481514365e-06,
+      "radius_s_mm": 1.4861531985042766e-05,
+      "resolved": true
+    },
+    "n_pairs": 23,
+    "speed": 1978.7553325353663,
+    "boot_valid": 306,
+    "boot_requested": 400,
+    "boot_success_rate": 0.765,
+    "ci_available": false,
+    "ci_lo": null,
+    "ci_hi": null
+  },
+  {
+    "source": "wave_modeling\\real_run\\recheck_20261212\\density_verified\\segments\\trajectories_3d_thintraj10_s5.pkl",
+    "status": "ok",
+    "unit": "cluster",
+    "reason": null,
+    "check": {
+      "n_contributing_groups": 7,
+      "slowness_s_mm": 0.0005062890590635961,
+      "jackknife_major_se_s_mm": 1.253843136365235e-05,
+      "radius_s_mm": 4.672739428629639e-05,
+      "resolved": true
+    },
+    "n_pairs": 16,
+    "speed": 1991.7725813688546,
+    "boot_valid": 229,
+    "boot_requested": 400,
+    "boot_success_rate": 0.5725,
+    "ci_available": false,
+    "ci_lo": null,
+    "ci_hi": null
+  }
+]

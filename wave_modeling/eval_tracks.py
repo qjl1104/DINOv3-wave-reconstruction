@@ -51,7 +51,10 @@ def load_series(pkl_path, min_len=30):
 
 
 def evaluate(pkl_path, label):
-    tracks = load_trajectories(pkl_path, min_len=30)
+    from eval_c_block_bootstrap import load_tracks_with_clusters
+    raw, clusters = load_tracks_with_clusters(pkl_path)
+    retained = [i for i, t in enumerate(raw) if len(t) >= 30]
+    tracks = [np.asarray(raw[i], dtype=float) for i in retained]
     if not tracks:
         print(f"\n=== {label} ===\n[量] 片段 0 条（≥30 帧）| 总点 0")
         return
@@ -64,6 +67,8 @@ def evaluate(pkl_path, label):
     mad = 1.4826 * np.median(np.abs(eta - med))
     thr = 5 * max(mad, 1e-6)
     series = [s[np.abs(s[:, 2] - med) < thr] for s in series]
+    if clusters is not None:
+        clusters = clusters[retained][[len(s) > 0 for s in series]]
     series = [s for s in series if len(s) > 0]   # MAD 可能整段剔空
     if not series:
         print(f"\n=== {label} ===\n[量] 片段 0 条（MAD 后）| 总点 0\n[质] MAD 剔除后无剩余片段，跳过评估")
@@ -121,9 +126,14 @@ def evaluate(pkl_path, label):
               f"拉格朗日 f_L 中位 {np.median(pk_f):.4f} Hz")
 
     # 相位测速（重叠窗口内平均位置 + 欧拉/拉格朗日参考系分离）
-    cs_out = compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP)
+    cs_out = compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP,
+                                    cluster_ids=clusters)
     pairs = cs_out["pairs"]
     f_L = cs_out["f_L"]
+    check = cs_out.get("slowness_check")
+    if check:
+        print(f"[慢度] {cs_out['slowness_unit']} 有效单元 {check['n_contributing_groups']}，"
+              f"模长 {check['slowness_s_mm']:.6g}，逐单元删除筛查半径 {check['radius_s_mm']:.6g} s/mm")
     print(f"[相] 有效片段对 {len(pairs['I'])} 个（窗口内位置，f_L={f_L:.4f}Hz 幅值≥4mm）")
     if cs_out["ok"]:
         c_E, c_L, lam, n2 = cs_out["c_E"], cs_out["c_L"], cs_out["lam"], cs_out["n"]

@@ -33,7 +33,7 @@ FORBIDDEN_EXTENSIONS = {
     ".pkl", ".pt", ".pth", ".npz", ".npy", ".safetensors", ".onnx",
     ".bmp", ".mp4", ".avi", ".zip", ".tar", ".gz", ".rar", ".7z",
 }
-MIN_EXPECTED_TESTS = {"particle_processing": 24, "wave_modeling": 15, "visual_wave": 26, "DINOv3": 7}
+MIN_EXPECTED_TESTS = {"particle_processing": 25, "wave_modeling": 24, "visual_wave": 33, "DINOv3": 7}
 
 # 已知安全的静态检查豁免项：(相对路径, 规则码, 符号片段)
 # run_benchmarks.py:540 因外层循环末尾 `del dino, pix` 触发 ruff F821 保守假阳性（同步调用发生在 del 之前）
@@ -257,9 +257,13 @@ def check_golden_metrics() -> tuple[str, list[str]]:
         sys.path.insert(0, wm_dir)
     from diag_hovmoller_xcorr import F_WAVE, compute_cross_spectral, peak_freq_interp
     from eval_tracks import MIN_SEP, NEAR_SEP, _regrid_uniform
-    from run_real_pinn import FPS, load_trajectories, pca_plane_coords
+    from eval_c_block_bootstrap import clusters_from_ids
+    from particle_processing.archive_pairs import load_pair
+    from run_real_pinn import FPS, pca_plane_coords
 
-    tracks = load_trajectories(str(golden_pkl), min_len=30)
+    raw, ids = load_pair(golden_pkl, "_ids")
+    included = [i for i, t in enumerate(raw) if len(t) >= 30]
+    tracks = [np.asarray(raw[i], dtype=float) for i in included]
     series = pca_plane_coords(tracks)[0]
     allpts = np.vstack(series)
     eta = allpts[:, 2]
@@ -267,6 +271,7 @@ def check_golden_metrics() -> tuple[str, list[str]]:
     mad = 1.4826 * np.median(np.abs(eta - med))
     thr = 5 * max(mad, 1e-6)
     series = [s[np.abs(s[:, 2] - med) < thr] for s in series]
+    groups = clusters_from_ids(ids, [i for i, s in zip(included, series) if len(s)])
     series = [s for s in series if len(s) > 0]
     offsets = np.array([np.median(s[:, 2]) for s in series])
     for s in series:
@@ -290,13 +295,15 @@ def check_golden_metrics() -> tuple[str, list[str]]:
     pk_f_arr = np.array(pk_f)
     peak_rate = float(np.mean(np.abs(pk_f_arr - F_WAVE) < 0.1))
 
-    cs = compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP)
+    cs = compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP, cluster_ids=groups)
     if not cs["ok"]:
         return "相速不可辨识", [f"定稿互谱失败: {cs.get('reason', 'unknown')}"]
     eul = cs["euler"]
 
     checks = [
         ("合格片段数(≥30帧)", len(series), 936, 0),
+        ("参考粒子簇数", len(np.unique(groups)), 880, 0),
+        ("相位拟合有效簇数", cs["slowness_check"]["n_contributing_groups"], 436, 0),
         ("3D总点数", len(allpts), 375148, 0),
         ("有效观测≥100次", sum(len(s) >= 100 for s in series), 419, 0),
         ("补帧跨度≥100帧", len(pk_f_arr), 427, 0),

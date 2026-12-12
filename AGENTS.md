@@ -6,6 +6,8 @@
 
 12 月 12 日的复测输出在 `wave_modeling/real_run/recheck_20261212/`，旧生产目录和定稿快照保持原样。运行生产入口会重新检查图像编号、算法版本、训练配置和新滤波版本，可能从检测开始重算。新实验用独立目录，命令见 README。南科大跟踪和重建须对应同一采集及标定，旧无签名轨迹的显式兼容开关为 `--allow-legacy-tracks`。
 
+第二轮复核的可提交结果见 [validation/20261212](wave_modeling/validation/20261212/README.md)，原始产物在 `wave_modeling/real_run/round2_20261212/`。生产 PINN 仍按片段留出、逐段去中位数。粒子簇独立划分和训练短段的谐波改正分别用 `--split-mode cluster` 和 `--debias-mode harmonic`。四组都按同一逐段去中位数规则评分。相速另需通过逐簇删除后的慢度分辨率检验。
+
 视觉实验按已知粒子簇分折，For Liu 的跨块未知身份单独说明。R56/R88 的 10.8 px 余量不能证明完全遮挡。区分单点、按查询坐标固定的模板、依赖目标轨迹的事后筛查和有标记全网格融合。逐预测记录实际膨胀亮域相交、未知和支持范围，历史特征只能用于诊断。相速须通过加权秩、条件数、近距对与展开检查。重采样有效率低于 95% 或有效数不足 100 时不报区间。
 
 `run_full_pipeline.py` 一键驱动，mtime 自动跳过未过期环节，`--force` 全量重建：
@@ -27,7 +29,7 @@ v3 检测(02c_detection_v3_localmax.py: 白顶帽 + 圆形局部极大值 r=6 + 
 - **重建**使用逐片段去中位数的同期留出测试，806 段训练、201 段 72769 点测试。2500 epoch 的 PINN 从 1500 mm/s 得到 c = **1993.4 mm/s**，RMSE **4.683 mm**，R² **0.97359**。测试集的 181 段与训练无共享参考粒子簇，该子集 RMSE 为 4.373 mm。上述误差不含逐段常值偏移。线性无色散 PDE 拟合的 c 与互谱同源；深水工况不能用浅水公式反演水深。
 - **方法对照**使用固定的评分平面、201 个留出片段和同一组 72,769 个相对高程标签。全量 2000 epoch 的 PINN、7 参数自由双谐波平面波、同构无 PDE 的 MLP、同帧 Delaunay 的 RMSE 分别为 4.69、4.99、5.18、6.79 mm。双谐波的二次振幅和相位均自由拟合，三阶 Stokes 色散另作理论参照。各档只用实际入选的训练段拟合模型坐标和传播方向。50 段 / 20 段训练的三种子平均 RMSE 分别为双谐波 5.01 / 5.08 mm，PINN 5.23 / 7.54 mm，MLP 15.71 / 22.37 mm，Delaunay 21.29 / 27.07 mm。逐种子结果见 `wave_modeling/real_run/review_20261209/fixed_score/recon_baselines_summary.csv`。
 - **DINOv3 底坑修复与探针结论**：已统一补齐 ImageNet 归一化、除零兜底、负 W 保留符号与 PCA 去倾角、`evaluate.py` `GT_HEIGHT=80`；10 帧 3,740 对实测探针显示归一化使全图 AUC `0.836→0.882`、同极线 AUC `0.684→0.721`，但同极线 ±5px 单帧 Top-1 仍仅 `43.2%`，定量坐实同质小圆片单帧语义区分天花板。
-- 12 月 9 日快照的波场中心最小二乘振幅 **39.2 mm**（理论 40）、欧拉主频 0.7896 Hz、波成分 rms 27.8 mm。12 月 12 日新版带通导出分别为 39.7 mm、0.7896 Hz、28.0 mm。用 `coverage` 与 `eta_wave_valid_t` 标记空间和带通时间支持域。
+- 12 月 9 日快照的波场中心最小二乘振幅 **39.2 mm**（理论 40）、欧拉主频 0.7896 Hz、波成分 rms 27.8 mm。新版片段留出导出为 39.7 mm、0.7896 Hz，同帧训练支持且排除滤波边界的波成分标准差为 28.1 mm。显示时用 `coverage_train_t` 和 `eta_wave_valid_t`。旧 `coverage` 是含留出点的跨时刻并集，仅供历史对照。
 - 旧基线备份：`data/trajectories/_baseline_fixed_plane/`、`wave_modeling/real_run/_baseline_fixed_plane/`（以及更早 `_baseline_v3/`、`_baseline_v1/`）。
 - 02c 8 月高清实验已剥离至 `particle_processing/02c_detection_v3_hires_exp.py`，生产 02c 严格维持原尺度零形状先验。
 

@@ -333,13 +333,17 @@ def extract_df_multilag_design(
     return np.hstack(blocks).astype(np.float32)
 
 
-def compute_strict_oof_gain(
+def compute_decoder_oof_gain(
     X_tr: np.ndarray,
     y_tr: np.ndarray,
     seg_tr: np.ndarray,
     decoder_kind: str,
 ) -> dict:
-    """Nested 5-fold track-grouped OOF prediction strictly on 14.1-20 s training data."""
+    """Nested 5-fold decoder predictions on 14.1–20 s training clusters.
+
+    The locked model supplies the geometry, background and feature matrix.
+    Only the ridge fit and penalty selection are cross-fitted here.
+    """
     folds = make_group_folds(seg_tr, n_splits=5)
     oof_pred = np.zeros(len(y_tr), dtype=np.float64)
     fold_alphas = []
@@ -605,7 +609,7 @@ def build_or_load_cache(ds: SUSTech1123Adapter, raw2d_pack: dict, output_dir: Pa
     prov56 = PaddedFrameProvider(ds, bgs_56)
     t_r1 = time.time()
     X_tr_56 = extract_df_multilag_design(ds, prov56, runner, ds.df_tr14, r_blind=56, include_f0=True, lags=(4,))
-    oof56 = compute_strict_oof_gain(X_tr_56, y_tr, clus_tr, decoder_kind="group_cv")
+    oof56 = compute_decoder_oof_gain(X_tr_56, y_tr, clus_tr, decoder_kind="group_cv")
     del X_tr_56
     gc.collect()
     print(f"  [R56 Cluster OOF 增益] OOF RMSE={oof56['oof_RMSE']:.2f} mm, R2={oof56['oof_R2']:+.3f}, "
@@ -688,7 +692,7 @@ def build_or_load_cache(ds: SUSTech1123Adapter, raw2d_pack: dict, output_dir: Pa
     X_tr_88 = extract_df_multilag_design(
         ds, prov88, runner, ds.df_tr14, r_blind=88, include_f0=False, lags=lags88
     )
-    oof88 = compute_strict_oof_gain(X_tr_88, y_tr, clus_tr, decoder_kind="strict_zero")
+    oof88 = compute_decoder_oof_gain(X_tr_88, y_tr, clus_tr, decoder_kind="strict_zero")
     del X_tr_88
     gc.collect()
     print(f"  [R88 Cluster OOF 增益] OOF RMSE={oof88['oof_RMSE']:.2f} mm, R2={oof88['oof_R2']:+.3f}, "
@@ -796,8 +800,52 @@ def query_geometry_stencil(query_uv, grid_uv, radius, margin=SUSTECH_HALO_PX):
     return keep
 
 
+def training_envelope(df_train, pack, offsets):
+    """Bound imaged displacement from a plane query for each signed frame lag.
+
+    Use both extrema of training tracks only, expanded by the maximum compact
+    component extent (10 px) and the mask dilation on either axis. Test motion
+    may exceed the training envelope. Observed intersections are audited separately.
+    """
+    reach = int(np.ceil(50 * GAUSS_SIGMA_T_S * np.sqrt(-2 * np.log(1e-6))))
+    lo, hi = int(df_train.frame.min()), int(df_train.frame.max())
+    pad = 10 + SUSTECH_1123_MASK.dilate_px // 2
+    boxes = {}
+    for j, side in enumerate(("L", "R")):
+        tracks = pack["track_uv"][side]
+        samples = [(pack["seg_to_lr"][r.seg_id][j], int(r.frame), getattr(r, "u_"+side), getattr(r, "v_"+side))
+                   for r in df_train.itertuples(index=False)]
+        by_lag = {}
+        for lag in range(-reach-max(offsets), reach+1):
+            xy = [(pt[0]-u, pt[1]-v) for tid, fr, u, v in samples if lo <= fr+lag <= hi
+                  and (pt := tracks.get((tid, fr+lag))) is not None]
+            if xy:
+                by_lag[lag] = np.array([np.min(xy, axis=0)-pad, np.max(xy, axis=0)+pad])
+        for shift in range(-reach, reach+1):
+            if all(shift-off in by_lag for off in offsets):
+                lags = np.array([by_lag[shift-off] for off in offsets])
+                boxes[side, shift] = np.array([lags[:, 0].min(0), lags[:, 1].max(0)])
+    return boxes
+
+
+def envelope_stencil(query, grid, radius, boxes, shifts):
+    """Every possible pixel in each box must be in the disk or outside the crop."""
+    keep = np.ones((len(shifts), len(grid["L"])), bool)
+    for side in ("L", "R"):
+        if not len(shifts):
+            break
+        limits = np.array([boxes.get((side, s), np.full((2, 2), np.nan)) for s in shifts])
+        relative = query[side] - grid[side]
+        lo = relative[None] + limits[:, 0, None, :]
+        hi = relative[None] + limits[:, 1, None, :]
+        outside = ((hi < -HALF) | (lo >= HALF)).any(axis=2)
+        within = np.sum(np.maximum(lo**2, hi**2), axis=2) <= radius**2
+        keep &= outside | within
+    return keep
+
+
 def audit_grid_stencils(df, w0, h0, pack, xy_grid, uv_l, uv_r, wave_frs, wave_t,
-                        visual, mask_only, radius, offsets, wrong_time=None):
+                        visual, mask_only, radius, offsets, wrong_time=None, *, boxes=None):
     """Compute paired controls. Every nonzero-weight node is audited at every lag.
 
     Unknown denotes at least one missing track or ambiguous component. A known
@@ -839,7 +887,12 @@ def audit_grid_stencils(df, w0, h0, pack, xy_grid, uv_l, uv_r, wave_frs, wave_t,
                             exposed[j] |= cached_hits[key]
             unknown = (missing | ambiguous)[:, None] & ~exposed
             clean = ~(unknown | exposed)
-            for template, allowed in (("Full", True), ("Query", fixed), ("Observed", clean)):
+            templates = [("Full", True), ("Query", fixed), ("Observed", clean)]
+            if boxes is not None:
+                base = row.frame if timing == "sync" else wrong_time[row.frame]
+                guarded = envelope_stencil(query, grid, radius, boxes, wave_frs[active]-base)
+                templates.append(("Guarded", guarded))
+            for template, allowed in templates:
                 w = weights * allowed
                 total = w.sum()
                 supported = total > 1e-8
@@ -866,8 +919,9 @@ def report_stencils(ds, pack, xy_grid, uv_l, uv_r, wave_frs, wave_t, visual, mas
     groups = map_sustech_clusters(df, pack)
     attach_sustech_footprints(ds, pack, df, offsets, frames=np.union1d(wave_frs, df.frame))
     single = audit_sustech_raw2d_multiframe(df, ds.w0, ds.h0, pack, radius, offsets)
+    boxes = training_envelope(ds.df_tr14, pack, offsets)
     detail = audit_grid_stencils(df, ds.w0, ds.h0, pack, xy_grid, uv_l, uv_r, wave_frs,
-                                 wave_t, visual, mask_only, radius, offsets, ds.test_wt_perm)
+                                 wave_t, visual, mask_only, radius, offsets, ds.test_wt_perm, boxes=boxes)
     detail["provenance"] = provenance
     n_variants = len(detail) // len(df)
     detail["b0_footprint"] = np.repeat(np.select(
@@ -876,12 +930,25 @@ def report_stencils(ds, pack, xy_grid, uv_l, uv_r, wave_frs, wave_t, visual, mas
     detail["b0"] = np.repeat(pred_b0, n_variants)
     detail["eta_mm"] = np.repeat(y, n_variants)
     detail["cluster"] = np.repeat(groups, n_variants)
+    # Audit the entire fixed prediction after inference. Do not remove selected
+    # nodes using the target and renormalize the remaining weights for this score.
+    guarded = detail[(detail.template == "Guarded") & (detail.timing == "sync")].copy()
+    guarded["status"] = np.select(
+        [~guarded.supported, guarded.overlap_weight > 0, guarded.unknown_weight > 0],
+        ["unsupported", "overlap", "unknown"], default="checked")
+    accepted = guarded.status == "checked"
+    for channel in ("visual", "mask_only"):
+        guarded[channel] = guarded[channel].where(accepted)
+    guarded["b0"] = guarded.b0.where(accepted & (guarded.b0_footprint == "pass"))
+    guarded.to_csv(out / f"r{radius}_guarded_checked.csv", index=False)
     detail.to_csv(out / f"r{radius}_stencil_predictions.csv", index=False)
     rows = []
     comparisons = {}
     by = {(tpl, timing): g.reset_index(drop=True)
           for (tpl, timing), g in detail.groupby(["template", "timing"])}
-    for template in ("Full", "Query", "Observed"):
+    templates = ("Full", "Query", "Guarded", "Observed")
+    common = np.logical_and.reduce([by[name, "sync"].supported.to_numpy() for name in templates])
+    for template in templates:
         sync = by[template, "sync"]
         wt = by[template, "wrong_time"]
         valid = sync.supported.to_numpy()
@@ -890,8 +957,9 @@ def report_stencils(ds, pack, xy_grid, uv_l, uv_r, wave_frs, wave_t, visual, mas
                    "unknown_only": valid & (sync.overlap_weight.to_numpy() == 0) & (sync.unknown_weight.to_numpy() > 0),
                    "all_checked": valid & (sync.overlap_weight.to_numpy() == 0) & (sync.unknown_weight.to_numpy() == 0),
                    "both_times": valid & wt.supported.to_numpy(),
-                   "common_templates": valid & by["Observed", "sync"].supported.to_numpy()
-                                       & by["Query", "sync"].supported.to_numpy(),
+                   "common_templates": common,
+                   "checked_with_b0": valid & (sync.overlap_weight.to_numpy() == 0)
+                                      & (sync.unknown_weight.to_numpy() == 0) & single["mask_footprint_pass"],
                    "unsupported": ~valid}
         for subset, sel in subsets.items():
             row = dict(template=template, subset=subset, n=int(sel.sum()), provenance=provenance,
@@ -912,16 +980,19 @@ def report_stencils(ds, pack, xy_grid, uv_l, uv_r, wave_frs, wave_t, visual, mas
                         row[key+"_rmse"] = float(np.sqrt(np.mean((pred-y[sel])**2)))
                         if sel.sum() >= 3:
                             row[key+"_r2"] = compute_metrics(pred, y[sel])["R2"]
-            if subset == "supported" and row["n_clusters"] >= 2:
+            if subset in ("supported", "checked_with_b0") and row["n_clusters"] >= 2:
                 a = sync.visual.to_numpy()[sel] * gain*slope
                 for label, b in (("b0", pred_b0), ("mask", sync.mask_only.to_numpy()*gain*slope)):
-                    comparisons[template+"_vs_"+label] = paired_cluster_bootstrap(y[sel], a, b[sel], groups[sel])
+                    suffix = "" if subset == "supported" else "_checked"
+                    comparisons[template+"_vs_"+label+suffix] = paired_cluster_bootstrap(y[sel], a, b[sel], groups[sel])
     pd.DataFrame(rows).to_csv(out / f"r{radius}_stencil_summary.csv", index=False)
     summary = dict(provenance=provenance, paired_vp_slope=comparisons,
                    n_b0_footprint={k: single["n_footprint_"+k] for k in ("pass", "breach", "unknown")},
                    b0_metrics=summarize_swallow_subsets(y, pred_b0, single),
                    n_fallback=0, temporal_cutoff=1e-6,
+                   train_boxes_px={f"{side}_{lag}": lim.tolist() for (side, lag), lim in boxes.items()},
                    interpretation="Observed uses target tracks. Query uses plane projections. Full uses all spatial nodes. "
+                                  "Guarded uses a training-only displacement envelope for every contributing time and lag. "
                                   "Compact components only; missing evidence excluded from Observed. Other cues may remain.")
     (out / f"r{radius}_stencil_audit.json").write_text(json.dumps(summary, indent=2), encoding="utf8")
     return by["Query", "sync"], summary
@@ -1678,7 +1749,8 @@ def main():
     pd.DataFrame(all_rows).to_csv(csv_path, index=False)
 
     meta = {
-        "protocol": "v4_query_observed_controls_frozen_train_gain",
+        "protocol": "v4_guarded_and_observed_controls",
+        "gain_scope": "Grouped, nested decoder CV on locked outer-training projections and background.",
         "cache_signature": json.loads(str(cache["cache_signature_json"])),
         "grid": {
             "u_bounds_mm": list(GRID_U_BOUNDS),

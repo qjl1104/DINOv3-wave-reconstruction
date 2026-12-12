@@ -129,7 +129,8 @@ def matched_observations(frame, ids, left, right):
 
 
 def supported_field(field, wave):
-    valid = np.asarray(field["coverage"], dtype=bool)[:, :, None]
+    valid = (np.asarray(field["coverage_train_t"], dtype=bool) if "coverage_train_t" in field
+             else np.asarray(field["coverage"], dtype=bool)[:, :, None])
     if wave:
         t = field["t"]
         edges = (t >= t[0] + 0.5) & (t <= t[-1] - 0.5)
@@ -163,6 +164,10 @@ def load_field():
 def _read_field(field_revision, checkpoint_revision, trajectory_revision):
     with np.load(FIELD_NPZ) as data:
         field = {k: data[k] for k in data.files}
+    if "coverage_train_t" in field or "content_sha256" in field:
+        from wave_modeling.field_support import payload_digest
+        if str(field.get("content_sha256", "")) != payload_digest(field):
+            raise ValueError("场文件内容指纹不符，请重新导出")
     if "eta_positive" in field:
         if str(field["eta_positive"]) != "toward_camera":
             raise ValueError("场文件的高程方向未知，请用 final_visualize.py 重新导出")
@@ -920,9 +925,18 @@ def tab_pinn():
             st.warning(str(exc))
             return
         xi, zeta, tt = f["xi"], f["zeta"], f["t"]
+        timed = "coverage_train_t" in f
+        if timed:
+            st.caption("按最近采集帧显示。网格到该帧训练点的距离小于 400 mm 才计入支持域。")
+        else:
+            st.warning("旧版波场仅记录跨全时段、含留出点的覆盖并集。请重新导出以显示同帧训练支持域。")
         comp = st.radio("分量", ["波动成分 eta_wave", "全量 eta", "覆盖率 coverage"], horizontal=True)
+        ti = st.slider("时间步", 0, len(tt) - 1, len(tt) // 2) if timed or comp != "覆盖率 coverage" else None
         if comp == "覆盖率 coverage":
-            fig = go.Figure(go.Heatmap(x=zeta, y=xi, z=f["coverage"], colorscale="Viridis"))
+            support = f["coverage_train_t"][:, :, ti] if timed else f["coverage"]
+            if timed:
+                st.caption(f"t = {tt[ti]:.2f} s，当前帧训练支持率 {support.mean():.1%}")
+            fig = go.Figure(go.Heatmap(x=zeta, y=xi, z=support.astype(int), zmin=0, zmax=1, colorscale="Viridis"))
             fig.update_layout(height=450, xaxis_title="ζ mm", yaxis_title="ξ mm")
             st.plotly_chart(fig, width='stretch')
         else:
@@ -931,7 +945,6 @@ def tab_pinn():
             st.caption("支持域外留空。" + ("带通分量首尾边界也留空。" if wave else ""))
             if wave and "eta_wave_valid_t" not in f:
                 st.caption("旧版导出没有有效时窗记录，显示时保守排除首尾各 0.5 秒。")
-            ti = st.slider("时间步", 0, arr.shape[2] - 1, arr.shape[2] // 2)
             fig = go.Figure(go.Heatmap(x=zeta, y=xi, z=arr[:, :, ti], colorscale="RdBu_r",
                                        zmid=0, colorbar=dict(title="η mm")))
             t_lab = float(tt[ti]) if ti < len(tt) else ti
@@ -1000,7 +1013,7 @@ def tab_reference():
         "造波理论值": ["40.0", "0.79", "2.51157", "2.5017"],
         "浪高仪 50s(严)": ["40.09988", "0.78994", "2.51119", "-"],
         "严志勇双目 2959 帧": ["40.45338 ± 0.53", "0.782175", "2.46206 ± 0.03", "-"],
-        "本项目目标": ["≈40（当前 PINN 中心 39.2）", "0.79（实测欧拉 0.7898）", "-", "≈2.53（三阶 Stokes）"],
+        "本项目目标": ["≈40（12 月 9 日定稿中心 39.2）", "0.79（实测欧拉 0.7898）", "-", "≈2.53（三阶 Stokes）"],
     })
     st.caption("来源：yan2021_reference_values.json。误差基准（严 vs 浪高仪）：波幅 0.88% / 波数 1.96% / 频率 0.98%。")
 

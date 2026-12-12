@@ -28,7 +28,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from run_real_pinn import FPS, C_THEORY, OUT, PKL, checkpoint_basis, elevation_sign, prepare_data  # noqa: E402
+from run_real_pinn import FPS, C_THEORY, OUT, PKL, checkpoint_basis, elevation_sign, prepare_training_tracks  # noqa: E402
 
 F_WAVE = 0.79          # 规则波频率 Hz（论文）
 T_WAVE = 1.0 / F_WAVE  # 周期 s
@@ -299,12 +299,19 @@ def stokes_deep_water(f_E, amp_mm, g_mm=9810.0):
     }
 
 
-def compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP):
+def compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP, *, cluster_ids=None):
     """统一物理自洽的互谱波速/波长/欧拉频率核心引擎（2026-12-08 参考系修）：
     1. 重叠窗口内取两片段实测位置均值差 Δx（消除全片段中位位置引入的 U·Δt̄ 偏差）；
     2. 在带通拉格朗日主频 f_L 处取互谱相位差 Δφ，两遍解缠绕拟合波数向量 k、波长 λ 与拉格朗日相速 c_L；
     3. 沿传播方向估平均漂移 U 与欧拉频率 f_E（Hilbert 相位修正 + 多普勒双核），
        导出欧拉相速 c_E = λ·f_E 及欧拉等效时滞 tau_u_E = tau_u_L·(f_L/f_E)。"""
+    # The input labels refer to series before the >=30 observation cut.
+    units = None
+    if cluster_ids is not None:
+        units = np.asarray(cluster_ids)
+        if units.shape != (len(series),) or not np.issubdtype(units.dtype, np.integer) or np.any(units < 0):
+            raise ValueError("Expected one nonnegative cluster ID per input segment")
+        units = units[np.asarray([len(s) >= 30 for s in series], dtype=bool)]
     frags = _frag_series_xy(series)
     pk_bp, pk_a = [], []
     for d in frags:
@@ -363,6 +370,7 @@ def compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP):
         "frags": frags, "pairs": pairs,
         "f_L": f_L, "pk_bp": np.array(pk_bp), "amp_med": amp_med,
         "ok": False, "status": "insufficient_pairs",
+        "slowness_unit": "cluster" if units is not None else "segment",
         "n_near": int((pairs["SEP"] < near_sep).sum()),
         "n_obs_ge100": sum(len(d["fr_raw"]) >= 100 for d in frags),
         "n_span_ge100": len(pk_bp),
@@ -372,15 +380,22 @@ def compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP):
     try:
         c1_L, n1, c_L, n2, res_L, tau_u_L = unwrap_pairs(
             pairs, pairs["TAU_L"], f_L, near_sep)
+        check = slowness_resolution(pairs, res_L, c_L, units)
+        res_dict["slowness_check"] = check
+        if not check["resolved"]:
+            raise ValueError("unresolved phase gradient: jackknife disk includes zero")
     except ValueError as exc:
         res_dict.update(status="unidentifiable", reason=str(exc))
         return res_dict
-    res_dict.update(ok=True, status="ok")
     lam = c_L / f_L
     k_val = 2.0 * np.pi / lam
 
     eul = estimate_euler_freq(frags, k_val, n2, f_L)
     f_E = eul["f_E"]
+    if not np.isfinite(f_E) or f_E <= 0:
+        res_dict.update(status="unidentifiable", reason="invalid Euler frequency")
+        return res_dict
+    res_dict.update(ok=True, status="ok")
     ratio = f_L / f_E
     # 欧拉等效时滞 tau_E = Δφ/(2π f_E) = tau_L * (f_L / f_E) ⇒ fit_cn 得 c_E = λ·f_E
     tau_u_E = tau_u_L * ratio
@@ -441,6 +456,53 @@ def _phase_pair(fr_i, et_i, fr_j, et_j, f0=F_WAVE):
 MAX_GEOMETRY_CONDITION = 30.0
 
 
+def slowness_resolution(pairs, residual, speed, cluster_ids=None):
+    """Delete one contributing trajectory group and all its incident edges.
+
+    Conditional on the chosen wraps and frequency, the WLS slowness change
+    after deleting g is -(X'WX)_{-g}^{-1} (X'Wr)_g. Accumulate the five
+    sufficient statistics once per edge, including within-group edges once.
+    This avoids treating pair lags sharing an endpoint as independent.
+
+    Compare |n/c| to the longest jackknife uncertainty axis times a small-
+    sample reference factor sqrt(2 F_{2,G-3}(.95)). G-3 allows for an
+    unknown common phase and two slopes. This is a conservative resolution
+    screen, not a calibrated confidence region for correlated wave data.
+    """
+    i, j = pairs["I"], pairs["J"]
+    if cluster_ids is not None:
+        i, j = cluster_ids[i], cluster_ids[j]
+    # Only units with a usable edge contribute degrees of freedom.
+    cross = i != j
+    labels, index = np.unique(np.r_[i, j[cross]], return_inverse=True)
+    g = len(labels)
+    if g < 4:
+        raise ValueError("fewer than four contributing trajectory groups")
+    x, y, w = (pairs[k] for k in ("DU", "DV", "W"))
+    def remaining(values):
+        incident = np.bincount(index, weights=np.r_[values, values[cross]])
+        return values.sum() - incident
+
+    xx, xy, yy = remaining(w*x*x), remaining(w*x*y), remaining(w*y*y)
+    trace = xx + yy
+    spread = np.hypot(xx-yy, 2*xy)
+    if np.any(trace-spread <= (trace+spread) / MAX_GEOMETRY_CONDITION**2):
+        raise ValueError("unresolved phase gradient: deleting one group loses geometry")
+    xr, yr = remaining(w*x*residual), remaining(w*y*residual)
+    det = xx*yy - xy*xy
+    deltas = np.column_stack(((yy*xr-xy*yr)/det, (xx*yr-xy*xr)/det))
+    centered = deltas - deltas.mean(axis=0)
+    covariance = (centered.T @ centered) * ((g-1)/g)
+    major_se = np.sqrt(max(0., np.linalg.eigvalsh(covariance)[-1]))
+    df = g - 3
+    # Closed form of 2*F(2,df).ppf(.95).
+    radius = major_se * np.sqrt(df * np.expm1(-2*np.log(.05)/df))
+    slow = 1.0 / speed
+    return dict(n_contributing_groups=g, slowness_s_mm=float(slow),
+                jackknife_major_se_s_mm=float(major_se), radius_s_mm=float(radius),
+                resolved=bool(np.isfinite(radius) and slow > radius))
+
+
 def fit_arrays(tau, du, dv, weights):
     """Weighted slowness fit. A line array measures only projected slowness."""
     X = np.column_stack((du, dv))
@@ -488,12 +550,12 @@ def unwrap_pairs(pairs, tau, frequency, near_sep=NEAR_SEP):
     return c1, n1, c, n, residual, unwrapped
 
 
-def diag_xcorr(series):
+def diag_xcorr(series, *, cluster_ids=None):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    cs_out = compute_cross_spectral(series)
+    cs_out = compute_cross_spectral(series, cluster_ids=cluster_ids)
     frags = cs_out["frags"]
     pairs = cs_out["pairs"]
     f_L = cs_out["f_L"]
@@ -579,12 +641,18 @@ def main():
         ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         basis = checkpoint_basis(ck, PKL)
         sign = elevation_sign(basis[0], basis[1][2])
-    series, allpts, _ = prepare_data(basis=basis)
+    from eval_c_block_bootstrap import load_tracks_with_clusters
+    raw, clusters = load_tracks_with_clusters(PKL)
+    selected = [i for i, track in enumerate(raw) if len(track) >= 20]
+    fitted = prepare_training_tracks([np.asarray(raw[i], dtype=float) for i in selected], basis)
+    series, allpts = fitted["series_tr"], fitted["dedup_tr"]
+    if clusters is not None:
+        clusters = clusters[selected][fitted["kept_train"]]
     allpts[:, 2] *= sign
     for s in series:
         s[:, 2] *= sign
     diag_hovmoller(series, allpts, ck, sign)
-    diag_xcorr(series)
+    diag_xcorr(series, cluster_ids=clusters)
 
 
 if __name__ == "__main__":

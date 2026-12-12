@@ -103,9 +103,9 @@ def main():
 
     t0 = time.time()
     d = rrp.prepare_data_split(rrp.PKL, seed=0)
-    cs_tr = compute_cross_spectral(d["series_tr"])          # 只用 train 片段
+    cs_tr = compute_cross_spectral(d["series_tr"], cluster_ids=d["train_groups"])
     if not cs_tr["ok"]:
-        raise SystemExit("train 片段互谱对不足，无法测向")
+        raise SystemExit(f"训练片段无法测向: {cs_tr.get('reason', cs_tr['status'])}")
     c_xspec = cs_tr["c_E"]
     c_stokes = cs_tr["ref"]["c_stokes"]
     c_lin = cs_tr["ref"]["c_lin"]

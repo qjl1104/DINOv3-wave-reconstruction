@@ -27,17 +27,25 @@ SEED_SEG = 20260730
 SEED_BLK = 20260731
 
 
+def load_tracks_with_clusters(pkl_path):
+    """Keep identity and trajectory order bound, including segments later excluded."""
+    if sidecar_path(pkl_path, "_ids").exists():
+        raw, ids = load_pair(pkl_path, "_ids")
+        return raw, clusters_from_ids(ids, np.arange(len(raw)))
+    import pickle
+    with open(pkl_path, "rb") as f:
+        return pickle.load(f), None
+
+
 def build_pairs_full(pkl_path):
     """统一复用 compute_cross_spectral（窗口内平均位置 + 欧拉参考系）。
     额外返回 cs_out["src_idx"]：每条互谱片段对应的原 3D pkl 索引（与
     load_series→MAD→_frag_series_xy 的过滤链逐步同源）。"""
-    import pickle
-    with open(pkl_path, "rb") as f:
-        raw = pickle.load(f)
-    return build_pairs_from_tracks(raw)
+    raw, clusters = load_tracks_with_clusters(pkl_path)
+    return build_pairs_from_tracks(raw, cluster_ids=clusters)
 
 
-def build_pairs_from_tracks(raw):
+def build_pairs_from_tracks(raw, *, cluster_ids=None):
     """Re-estimate PCA, MAD, segment offsets, spectra, direction, wavelength and frequencies."""
     src = [i for i, t in enumerate(raw) if len(t) >= 30]
     if not src:
@@ -56,7 +64,8 @@ def build_pairs_from_tracks(raw):
         raise RuntimeError("MAD 剔除后无剩余片段")
     for s in series:
         s[:, 2] -= np.median(s[:, 2])
-    out = compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP)
+    units = np.asarray(cluster_ids)[src] if cluster_ids is not None else None
+    out = compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP, cluster_ids=units)
     out["src_idx"] = np.array([i for i, s in zip(src, series) if len(s) >= 30], dtype=int)
     assert len(out["src_idx"]) == len(out["frags"])
     return out
@@ -305,12 +314,14 @@ def main():
     print(f"[输入] {pkl}")
     if sidecar_path(pkl, "_ids").exists():
         tracks, ids = load_pair(pkl, "_ids")
-        cs_out = build_pairs_from_tracks(tracks)
+        cs_out = build_pairs_from_tracks(tracks, cluster_ids=clusters_from_ids(ids, np.arange(len(tracks))))
     else:
         ids = None
         cs_out = build_pairs_full(pkl)
     frags = cs_out["frags"]
     pairs = cs_out["pairs"]
+    if "slowness_check" in cs_out:
+        print("[slowness]", cs_out["slowness_unit"], json.dumps(cs_out["slowness_check"], allow_nan=False))
     if not cs_out["ok"]:
         print("无法辨识相速", cs_out.get("reason", cs_out["status"]))
         return

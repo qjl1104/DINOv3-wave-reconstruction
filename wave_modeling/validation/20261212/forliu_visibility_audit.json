@@ -1,0 +1,22 @@
+{
+  "source_sha256": {
+    "forliu_blind_sparse_meta.json": "6be31d81c4fc1f15ee25c7944a61d2f1f725eb41a4d9d0f79ddfeda6aa3d1ab7",
+    "forliu_blind_sparse_by_seed.csv": "42c02c751d28c9606c04cc2e9917170e24fd4c5bc5c0579218e33e85dda6cae6",
+    "forliu_blind_sparse_predictions_42_5.npz": "11ab020f0d56936731b0cb912f0d492ea052502574d7aab5d380124375835a2b",
+    "forliu_blind_sparse_predictions_42_10.npz": "f5f04ddea6e41540c4eb76863b0fa27de13bba85c2ca27b8812b1e18d3449a65",
+    "forliu_blind_sparse_predictions_42_25.npz": "49f6cc5a607ccee33715b86558569ab8729108e369decc9c45db6e79f357964c",
+    "forliu_blind_sparse_predictions_42_100.npz": "0974f342e25cdb527634a5ffc02014c3910bc65e5c8ee0f27aa4186f5b8666af",
+    "forliu_blind_sparse_predictions_43_5.npz": "3da4a46539c2ee23579b4c20f2fc35cf5a8a88739bc41fed3f7b355b93ae143d",
+    "forliu_blind_sparse_predictions_43_10.npz": "86ff373de61569f075c8ea724734f19ac5f21544b45001ae4c8df9bba6d6d866",
+    "forliu_blind_sparse_predictions_43_25.npz": "32ea70e22e73e8b59bb0dc653326f1d7c2cf6c331c12409d4552dde200da220e",
+    "forliu_blind_sparse_predictions_43_100.npz": "ef5f77fbefe8854f03f9716ffe91f69c41423c925710efd2c1304b4608091b1d",
+    "forliu_blind_sparse_predictions_44_5.npz": "f82387c2b79cb5d7b9de06aeb076b837eee78189733bd0cb30f8c4f80dbf9891",
+    "forliu_blind_sparse_predictions_44_10.npz": "fb755ca535f8567f5f12b3aca3577121e2681163944ea0b672e5eca9186db1ad",
+    "forliu_blind_sparse_predictions_44_25.npz": "7ed07bbc0ddc68fa72d7582eefbf61d90a971bbc39996663c05e212f97e688a0",
+    "forliu_blind_sparse_predictions_44_100.npz": "dc7c61fac4e371eb15819be873a66a8b75232f54de59983e0a20f8984c2d93cf"
+  },
+  "scope": "Stereo connected masks at actual t then t-4 then t-8. Select the same audit_frames for comparisons.",
+  "status": "Any center or component breach wins. Otherwise unknown if any observation is unresolved.",
+  "metrics": "Anchor-supported points only. WT uses the same actual-time subset. Equal-weight means over valid seeds.",
+  "limitations": "Centers and touching components cannot rule out glare, split masks, or unknown marker identity. Same-window marker-conditioned interpolation, no independent wave-height reference."
+}

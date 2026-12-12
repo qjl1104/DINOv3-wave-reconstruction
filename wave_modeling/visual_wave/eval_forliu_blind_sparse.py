@@ -17,12 +17,14 @@ import cv2
 import numpy as np
 import pandas as pd
 import torch
+from sklearn.ensemble import HistGradientBoostingRegressor
 
 PKG_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = PKG_DIR.parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from wave_modeling.visual_wave.fold_geometry import GeometryRidge, forliu_folds
 from wave_modeling.visual_wave.datasets import (  # noqa: E402
     ForLiuAdapter,
     build_physical_dense_grid,
@@ -40,11 +42,9 @@ from wave_modeling.visual_wave.blind_hole_core import (  # noqa: E402
     K_NN,
     CropDinoRunner,
     GPUPixelStatsExtractor,
-    GroupCVRidgeDecoder,
     build_native_mask,
     extract_crop_offset_oracle_row,
     fit_bg_from_cache,
-    fit_eval_fair_offset_oracles,
     make_hole_and_ring_masks,
 )
 
@@ -53,7 +53,7 @@ R_BLIND = 64
 OFFSETS = (0, 4, 8)
 SEEDS = (42, 43, 44)
 FRACTIONS = (0.05, 0.10, 0.25, 1.0)
-BATCH_SIZE = 256
+BATCH_SIZE = 128
 
 
 def preload_forliu_b1(ds: ForLiuAdapter, frames: Sequence[int]):
@@ -128,6 +128,8 @@ def extract_seed_crops_blind(
     tok_out_t = torch.from_numpy(tok_out_np).to(runner.ext.device)
     pix_gpu = GPUPixelStatsExtractor(px_regions, runner.ext.device)
 
+    evaluated = 0
+    requested = 0
     C = runner.ext.embed_dim
     res_dino: dict[tuple[str, str, str, int], dict[str, np.ndarray]] = {}
     res_pix: dict[tuple[str, str, int], np.ndarray] = {}
@@ -161,27 +163,34 @@ def extract_seed_crops_blind(
                 for off in OFFSETS:
                     frame_jobs.setdefault(bfr - off, []).append((sname, off, ri, float(us[ri]), float(vs[ri])))
 
-        buf_meta_md: list[tuple[str, int, int]] = []
+        buf_meta_md: list[list[tuple[str, int, int]]] = []
         buf_crops_md: list[np.ndarray] = []
-        buf_meta_mk: list[tuple[str, int, int]] = []
+        buf_meta_mk: list[list[tuple[str, int, int]]] = []
         buf_crops_mk: list[np.ndarray] = []
 
         def _flush_mode(mode: str, meta_list: list, crop_list: list):
+            nonlocal evaluated, requested
             if not meta_list:
                 return
+            evaluated += len(meta_list)
+            requested += sum(map(len, meta_list))
             arr = np.stack(crop_list, axis=0)
             if mode == "masked_delta":
                 pf = pix_gpu.forward_crops(arr, batch_size=BATCH_SIZE)
-                for k_idx, (sn, of, ri) in enumerate(meta_list):
-                    res_pix[(side, sn, of)][ri] = pf[k_idx]
+                for stats, jobs in zip(pf, meta_list, strict=True):
+                    for sn, of, ri in jobs:
+                        res_pix[(side, sn, of)][ri] = stats
             feats = runner.forward_crops(arr, tok_in_t, tok_out_t, batch_size=BATCH_SIZE)
-            for k_idx, (sn, of, ri) in enumerate(meta_list):
-                for lay in runner.layers:
-                    res_dino[(mode, side, sn, of)][lay][ri] = feats[lay][k_idx]
+            for k_idx, jobs in enumerate(meta_list):
+                for sn, of, ri in jobs:
+                    for lay in runner.layers:
+                        res_dino[(mode, side, sn, of)][lay][ri] = feats[lay][k_idx]
             meta_list.clear()
             crop_list.clear()
 
-        for fr in sorted(frame_jobs.keys()):
+        for j, fr in enumerate(sorted(frame_jobs.keys())):
+            if j and j % 50 == 0:
+                print(f"  {side} {j}/{len(frame_jobs)} frames, evaluated {evaluated}/{requested} crops", flush=True)
             gray = raw_cache[(side, fr)]
             m_bin = mask_cache[(side, fr)]
             delta = gray.astype(np.float32) - bg
@@ -192,28 +201,33 @@ def extract_seed_crops_blind(
             pad_masked = cv2.copyMakeBorder(masked_u8, HALF, HALF, HALF, HALF, cv2.BORDER_CONSTANT, value=128)
             pad_mask = cv2.copyMakeBorder(mask_u8, HALF, HALF, HALF, HALF, cv2.BORDER_CONSTANT, value=0)
 
+            # Within one side and actual image, rounded centers uniquely
+            # identify the padded crops. Preserve subpixel oracle inputs.
+            by_center = {}
             for sname, off, ri, u_raw, v_raw in frame_jobs[fr]:
                 uc = int(np.clip(round(u_raw), 0, ds.w0 - 1))
                 vc = int(np.clip(round(v_raw), 0, ds.h0 - 1))
+                by_center.setdefault((uc, vc), []).append((sname, off, ri, u_raw, v_raw))
+            for (uc, vc), jobs in by_center.items():
                 c_masked = pad_masked[vc:vc + CROP_SZ, uc:uc + CROP_SZ].copy()
                 c_mask = pad_mask[vc:vc + CROP_SZ, uc:uc + CROP_SZ].copy()
                 c_masked[hole_px] = 128
                 c_mask[hole_px] = 0
-
-                if off in (0, 4):
-                    res_off[(side, sname, off)][ri] = extract_crop_offset_oracle_row(
-                        c_mask, u_raw, v_raw, ds.w0, ds.h0, k_nn=K_NN
-                    )
-                if off == 0:
-                    res_rmf[(side, sname)][ri] = float((c_mask[outside_hole_px] > 0).mean())
-
-                buf_meta_md.append((sname, off, ri))
+                mask_jobs = []
+                for sname, off, ri, u_raw, v_raw in jobs:
+                    if off in (0, 4):
+                        mask_jobs.append((sname, off, ri))
+                        res_off[(side, sname, off)][ri] = extract_crop_offset_oracle_row(
+                            c_mask, u_raw, v_raw, ds.w0, ds.h0, k_nn=K_NN
+                        )
+                    if off == 0:
+                        res_rmf[(side, sname)][ri] = float((c_mask[outside_hole_px] > 0).mean())
+                buf_meta_md.append([job[:3] for job in jobs])
                 buf_crops_md.append(c_masked)
                 if len(buf_meta_md) >= 1024:
                     _flush_mode("masked_delta", buf_meta_md, buf_crops_md)
-
-                if off in (0, 4):
-                    buf_meta_mk.append((sname, off, ri))
+                if mask_jobs:
+                    buf_meta_mk.append(mask_jobs)
                     buf_crops_mk.append(c_mask)
                     if len(buf_meta_mk) >= 1024:
                         _flush_mode("mask_only", buf_meta_mk, buf_crops_mk)
@@ -223,7 +237,8 @@ def extract_seed_crops_blind(
         if runner.ext.device.type == "cuda":
             torch.cuda.empty_cache()
 
-    return {"dino": res_dino, "pixel": res_pix, "offset_oracle": res_off, "ring_mask_frac": res_rmf}
+    print(f"  DINO crops requested={requested}, evaluated={evaluated}", flush=True)
+    return {"crops": dict(requested=requested, evaluated=evaluated), "dino": res_dino, "pixel": res_pix, "offset_oracle": res_off, "ring_mask_frac": res_rmf}
 
 
 def build_feat(pack: dict, kind: str, mode: str, sides: Sequence[str], layers: Sequence[str],
@@ -251,7 +266,7 @@ def render_demo_frame_5pct(
     mask_cache: dict[tuple[str, int], np.ndarray],
     bgs: dict[str, tuple[np.ndarray, float]],
     setting,
-    decoder: GroupCVRidgeDecoder,
+    decoder: GeometryRidge,
     runner: CropDinoRunner,
 ) -> None:
     """Compute one 5%-label-sparse representative frame in strict unified local-plane eta_dyn coords."""
@@ -355,7 +370,7 @@ def main():
     ds = ForLiuAdapter(sparse_only=True)
 
     needed_frs = sorted({fr - off for fr in ds.b1_frs for off in OFFSETS if fr - off >= 0})
-    print(f"[预载] 缓存 {len(needed_frs)} 对 For Liu B1 原片与原生掩膜 (R_blind={R_BLIND} px, v3 含 WT 与 Pixel 融合)...", flush=True)
+    print(f"[预载] 缓存 {len(needed_frs)} 对 For Liu B1 原片与原生掩膜 (R_blind={R_BLIND} px, v4 含 WT 与 Pixel 融合)...", flush=True)
     raw_cache, mask_cache = preload_forliu_b1(ds, needed_frs)
     bgs = {s: fit_bg_from_cache(raw_cache, mask_cache, s, ds.b1_frs) for s in ds.sides}
     print(f"  完成 ({time.time() - t0:.1f}s) | BG d_scale L={bgs['L'][1]:.2f}, R={bgs['R'][1]:.2f}", flush=True)
@@ -366,6 +381,7 @@ def main():
 
     seed_records: list[dict] = []
     swallow_audit = []
+    fold_audit = []
     lookup = ds.raw_track_lookup()
 
     for seed in SEEDS:
@@ -392,7 +408,8 @@ def main():
             swallow_audit.append(record)
             print(f"  {seed} {setting.fraction:g} raw 2D t,t-4,t-8: {record['test_audit']['three_frames']}", flush=True)
 
-        query_splits: dict[str, tuple[pd.DataFrame, dict[int, int] | None]] = {}
+        cv = [forliu_folds(ds, setting, str(i)) for i, setting in enumerate(settings)]
+        query_splits = {f.key: (f.rows, None) for folds in cv for f in folds}
         for i, setting in enumerate(settings):
             query_splits[f"{i}_train"] = (setting.train.reset_index(drop=True), None)
             query_splits[f"{i}_test"] = (setting.test.reset_index(drop=True), None)
@@ -407,21 +424,37 @@ def main():
             df_tr = setting.train.reset_index(drop=True)
             df_te = setting.test.reset_index(drop=True)
             y_tr = df_tr["eta_dyn"].to_numpy(np.float64)
-            f_tr = df_tr["frame"].to_numpy(int)
             y_te = df_te["score_truth"].to_numpy(np.float64)
 
-            # Fair crop-level 2f_causal regularized Offset_oracle baselines
-            tr_groups = df_tr["group_id"].to_numpy(int)
-            Xtr_o = np.hstack([pack["offset_oracle"][(s, f"{i}_train", of)] for s in ds.sides for of in (0, 4)])
-            Xte_o = np.hstack([pack["offset_oracle"][(s, f"{i}_test", of)] for s in ds.sides for of in (0, 4)])
-            Xwt_o = np.hstack([pack["offset_oracle"][(s, f"{i}_test_wt", of)] for s in ds.sides for of in (0, 4)])
-            fair_offs = fit_eval_fair_offset_oracles(Xtr_o, y_tr, f_tr, Xte_o, Xwt_o, tr_groups=tr_groups)
+            models = {}
+            fold_audit.append(dict(seed=seed, fraction=frac, folds=[f.audit() for f in cv[i]],
+                                   models=models, seed_crops=pack["crops"]))
+
+            def oracle(split, linear=True):
+                x = np.hstack([pack["offset_oracle"][(s, split, of)] for s in ds.sides for of in (0, 4)])
+                return np.where(x > 500., 0., x) if linear else x
+
+            ridge = GeometryRidge().fit(oracle(f"{i}_train"), y_tr, cv[i], lambda f: oracle(f.key))
+            models["oracle"] = ridge.info
+            gbdt = HistGradientBoostingRegressor(
+                max_iter=80, learning_rate=.05, max_leaf_nodes=7, l2_regularization=20.,
+                random_state=0, early_stopping=False,
+            ).fit(oracle(f"{i}_train", False), y_tr)
+            eval_keys = (f"{i}_test", f"{i}_test_wt")
+            fair_offs = {
+                "1a_Offset_oracle_2f_Ridge": tuple(ridge.predict(oracle(k)) for k in eval_keys),
+                "1b_Offset_oracle_2f_RegGBDT": tuple(gbdt.predict(oracle(k, False)) for k in eval_keys),
+            }
 
             def _fit_pred(kind, mode, layers, inc_f0, lags):
                 Xtr = build_feat(pack, kind, mode, ds.sides, layers, inc_f0, lags, f"{i}_train")
                 Xte = build_feat(pack, kind, mode, ds.sides, layers, inc_f0, lags, f"{i}_test")
                 Xwt = build_feat(pack, kind, mode, ds.sides, layers, inc_f0, lags, f"{i}_test_wt")
-                dec = GroupCVRidgeDecoder().fit(Xtr, y_tr, tr_groups)
+                dec = GeometryRidge().fit(
+                    Xtr, y_tr, cv[i],
+                    lambda f: build_feat(pack, kind, mode, ds.sides, layers, inc_f0, lags, f.key),
+                )
+                models[str((kind, mode, layers, inc_f0, lags))] = dec.info
                 return dec.predict(Xte), dec.predict(Xwt), dec
 
             p_msk, p_msk_wt, _ = _fit_pred("dino", "mask_only", ("L6", "L12"), True, (4,))
@@ -482,8 +515,12 @@ def main():
                 ("5a_GaussianBlend (Anchor+Pixel)", pred_gb_pix, pred_gb_pix_wt),
                 ("5b_GaussianBlend (Anchor+BlindDINO)", pred_gb_dino, pred_gb_dino_wt),
             ]
+            predictions = dict(frame=df_te.frame.to_numpy(), track_id=df_te.track_id.to_numpy(),
+                               group_id=df_te.group_id.to_numpy(), score_truth=y_te,
+                               supported=supported, in_hull=in_hull)
             for ml, raw_pp, raw_wt in eval_list:
                 pp = setting.score_predictions(raw_pp, df_te)
+                predictions[ml] = pp
                 ma = compute_metrics(pp[supported], y_te[supported])
                 ok = np.isfinite(pp)
                 full = compute_metrics(pp, y_te) if ok.all() else {"RMSE": np.nan, "R2": np.nan}
@@ -491,6 +528,7 @@ def main():
                 mo = compute_metrics(pp[out_hull], y_te[out_hull]) if out_hull.sum() > 10 else {"RMSE": np.nan, "R2": np.nan}
                 if raw_wt is not None:
                     pwt = setting.score_predictions(raw_wt, df_te)
+                    predictions["WT_" + ml] = pwt
                     mwt = compute_metrics(pwt[supported], y_te[supported])
                     mwt_out = compute_metrics(pwt[out_hull], y_te[out_hull]) if out_hull.sum() > 10 else {"RMSE": np.nan, "R2": np.nan}
                 else:
@@ -534,10 +572,13 @@ def main():
                     "OutHull_RMSE": mo["RMSE"], "OutHull_R2": mo["R2"],
                 })
 
+            np.savez_compressed(OUT_DIR / f"forliu_blind_sparse_predictions_{seed}_{round(frac*100)}.npz",
+                                **predictions)
         pd.DataFrame(seed_records).to_csv(OUT_DIR / "forliu_blind_sparse_by_seed.csv", index=False)
         pack.clear()
         gc.collect()
         if runner.ext.device.type == "cuda":
+            print(f"  Peak reserved GPU memory {torch.cuda.max_memory_reserved()/2**20:.0f} MiB", flush=True)
             torch.cuda.empty_cache()
 
     df_seed = pd.DataFrame(seed_records)
@@ -555,7 +596,7 @@ def main():
         "5b_GaussianBlend (Anchor+BlindDINO)",
     ]
     summary_rows = []
-    print(f"\n{'=' * 104}\n[方案 B v3 3-Seed 汇总] For Liu B1 标签抽稀边界测试 (R_blind={R_BLIND} px, 全场未标注粒子仍在场)\n{'=' * 104}", flush=True)
+    print(f"\n{'=' * 104}\n[方案 B v4 3-Seed 汇总] For Liu B1 标签抽稀边界测试 (R_blind={R_BLIND} px, 全场未标注粒子仍在场)\n{'=' * 104}", flush=True)
     for sp in [5.0, 10.0, 25.0, 100.0]:
         print(f"  === Label Sparsity {sp:.0f}% ===", flush=True)
         pix_ref = df_seed[(df_seed["sparsity_pct"] == sp) & (df_seed["method"] == "3_Pixel_Delta (R=64, 2f)")].set_index("seed")
@@ -621,7 +662,11 @@ def main():
     pd.DataFrame(summary_rows).to_csv(OUT_DIR / "forliu_blind_sparse_summary.csv", index=False)
     (OUT_DIR / "forliu_blind_sparse_meta.json").write_text(
         json.dumps({
-            "version": "v3_known_group_split_group_cv",
+            "version": "v4_fold_geometry",
+            "crop_batch_size": BATCH_SIZE,
+            "inner_validation": "5-fold known groups, training-only plane, projected queries and local heights.",
+            "background": "Shared unlabelled B1 images (same-window interpolation).",
+            "fold_audit": fold_audit,
             "r_blind": R_BLIND,
             "seeds": list(SEEDS),
             "fractions": list(FRACTIONS),
@@ -631,7 +676,7 @@ def main():
         }, indent=2),
         encoding="utf-8",
     )
-    print(f"\n[完成] 方案 B v3 总耗时 {time.time() - t0:.1f}s -> {OUT_DIR / 'forliu_blind_sparse_summary.csv'}", flush=True)
+    print(f"\n[完成] 方案 B v4 总耗时 {time.time() - t0:.1f}s -> {OUT_DIR / 'forliu_blind_sparse_summary.csv'}", flush=True)
 
 
 if __name__ == "__main__":

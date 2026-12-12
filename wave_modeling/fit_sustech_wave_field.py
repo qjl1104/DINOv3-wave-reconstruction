@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
+import sys
+from tempfile import TemporaryDirectory
 from pathlib import Path
 
 import numpy as np
@@ -284,7 +287,10 @@ def metric(truth, pred):
 
 def fit_pinn(train, k, f, c, epochs, output):
     import torch
-    from pinn_v2 import PINNWaveV2, train_pinn
+    if __package__:
+        from .pinn_v2 import PINNWaveV2, train_pinn
+    else:
+        from pinn_v2 import PINNWaveV2, train_pinn
 
     direction = k / np.linalg.norm(k)
     rotation = np.array([direction, [-direction[1], direction[0]]])
@@ -602,15 +608,9 @@ def summarize_plot(result, windows, test, output):
     plt.close(fig)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--points", type=Path, default=ROOT / "reliable_points.csv")
-    parser.add_argument("--output", type=Path, default=ROOT / "field")
-    parser.add_argument("--epochs", type=int, default=1200)
-    args = parser.parse_args()
-    args.output.mkdir(exist_ok=True, parents=True)
+def fit_field(raw, output, epochs):
     df = (
-        pd.read_csv(args.points)
+        pd.read_csv(io.BytesIO(raw))
         .sort_values(["segment_id", "frame"])
         .reset_index(drop=True)
     )
@@ -636,7 +636,7 @@ def main():
     train, test = df[is_train].copy(), df[~is_train].copy()
     windows = local_harmonics(train, F_SET, first, last)
     envelope, quiet, stable, ref = intervals(windows)
-    envelope.to_csv(args.output / "training_amplitude_envelope.csv", index=False)
+    envelope.to_csv(output / "training_amplitude_envelope.csv", index=False)
     events = local_harmonics(train, F_SET, *stable, width=100, stride=100)
     k0, coh = spatial_fit(events)
     k, f = mode_refine(train, stable, k0)
@@ -679,8 +679,8 @@ def main():
         default="decay",
     )
     predictions = ["harmonic_mm"]
-    if support and args.epochs > 0:
-        pred = fit_pinn(train, k, f, c, args.epochs, args.output)
+    if support and epochs > 0:
+        pred = fit_pinn(train, k, f, c, epochs, output)
         test["pinn_mm"] = pred(uv, tt)
         predictions.append("pinn_mm")
     scores = {}
@@ -697,8 +697,8 @@ def main():
     result = {
         "frame_range": [first, last],
         "fps": FPS,
-        "time_zero": "first common image frame -120",
-        "points_sha256": hashlib.sha256(args.points.read_bytes()).hexdigest(),
+        "time_zero": f"first input frame {first}",
+        "points_sha256": hashlib.sha256(raw).hexdigest(),
         "quiet_end_frame": quiet,
         "steady_frames": list(stable),
         "steady_rule": "central 150-frame harmonic windows at 0.5 s spacing: longest run >=85% of training window medians' upper quartile; quiet <=15% before it",
@@ -736,21 +736,66 @@ def main():
         "holdout_points": len(test),
         "train_hull_holdout_fraction": float(test.in_train_hull.mean()),
         "holdout_scores": scores,
-        "pinn_epochs": args.epochs if support else 0,
-        "pinn_scope": "Same-time withheld groups. Single-frequency effective wave PDE with fixed measured speed. No test-based per-segment offset. PINN Fourier carrier initialized from training mode. No temporal extrapolation.",
+        "pinn_epochs": epochs if support else 0,
+        "pinn_scope": None if "pinn_mm" not in predictions else "Same-time withheld groups. Single-frequency effective wave PDE with fixed measured speed. No test-based per-segment offset. PINN Fourier carrier initialized from training mode. No temporal extrapolation.",
     }
-    test.to_csv(args.output / "heldout_predictions.csv", index=False)
+    test.to_csv(output / "heldout_predictions.csv", index=False)
     pd.DataFrame(
         splits, columns=["omitted_group", "speed_mm_s", "direction_deg", "coherence"]
-    ).to_csv(args.output / "training_spatial_jackknife.csv", index=False)
-    (args.output / "field_results.json").write_text(
-        json.dumps(result, ensure_ascii=False, indent=2), encoding="utf8"
-    )
+    ).to_csv(output / "training_spatial_jackknife.csv", index=False)
     if "pinn_mm" in predictions and scores["pinn_mm"]["in_hull"].get("r2", -1) > 0.5:
-        save_field(train, first, last, stable, pred, args.output)
-        surface_plot(df, result, args.output)
-    summarize_plot(result, windows, test, args.output)
+        save_field(train, first, last, stable, pred, output)
+        surface_plot(df, result, output)
+    summarize_plot(result, windows, test, output)
     print(json.dumps(scores, indent=2), flush=True)
+    return result
+
+
+def run_field(points, output, epochs):
+    """Publish one input snapshot as an independent set, even for harmonic-only runs."""
+    project = str(Path(__file__).resolve().parents[1])
+    if not __package__ and project not in sys.path:
+        sys.path.insert(0, project)
+    from particle_processing.archive_pairs import writer_lock, file_sha256
+
+    if epochs < 0:
+        raise ValueError("epochs must be nonnegative")
+    raw = points.read_bytes()
+    output = output.resolve()
+    output.parent.mkdir(exist_ok=True, parents=True)
+    with TemporaryDirectory(dir=output.parent, prefix="run_") as tmp:
+        stage = Path(tmp) / "field"
+        stage.mkdir()
+        result = fit_field(raw, stage, epochs)
+        result["points_path"] = str(points.resolve())
+        result["artifacts_sha256"] = {p.name: file_sha256(p) for p in sorted(stage.iterdir())}
+        report = stage / "field_results.json"
+        report.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf8")
+        with writer_lock(output):
+            if file_sha256(points) != result["points_sha256"]:
+                raise ValueError("Points changed during fitting. No output published.")
+            if not output.exists():
+                stage.rename(output)
+            elif any(output.iterdir()):
+                output = output / Path(tmp).name
+                stage.rename(output)
+            else:
+                # Caller pre-created an empty directory. Publish the manifest last.
+                for name in result["artifacts_sha256"]:
+                    (stage / name).rename(output / name)
+                report.rename(output / report.name)
+    print(f"Published field results: {output}", flush=True)
+    return output
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--points", type=Path, default=ROOT / "reliable_points.csv")
+    parser.add_argument("--output", type=Path,
+                        help="Default: field beside --points. Nonempty directories get a fresh run_* subdirectory.")
+    parser.add_argument("--epochs", type=int, default=1200)
+    args = parser.parse_args()
+    return run_field(args.points, args.output or args.points.parent / "field", args.epochs)
 
 
 if __name__ == "__main__":

@@ -7,10 +7,10 @@ from pathlib import Path
 import numpy as np
 
 if __package__:
-    from .eval_c_block_bootstrap import build_pairs_from_tracks
+    from .eval_c_block_bootstrap import build_pairs_from_tracks, load_tracks_with_clusters
     from .run_real_pinn import FPS, PKL, file_sha256, load_trajectories
 else:
-    from eval_c_block_bootstrap import build_pairs_from_tracks
+    from eval_c_block_bootstrap import build_pairs_from_tracks, load_tracks_with_clusters
     from run_real_pinn import FPS, PKL, file_sha256, load_trajectories
 
 
@@ -26,13 +26,22 @@ def omit_interval(tracks, first, last):
 
 def measure(args):
     pkl, interval = args
-    tracks = load_trajectories(pkl, min_len=30)
-    if interval is not None:
-        tracks = omit_interval(tracks, *interval)
+    raw, labels = load_tracks_with_clusters(pkl)
+    tracks, groups = [], []
+    for i, track in enumerate(raw):
+        if len(track) < 30:
+            continue
+        track = np.asarray(track, dtype=float)
+        parts = [track] if interval is None else omit_interval([track], *interval)
+        tracks.extend(parts)
+        # Deleting a time interval must not create extra independent markers.
+        groups.extend([i if labels is None else labels[i]] * len(parts))
     row = dict(omitted_frames=interval, n_segments=len(tracks), n_points=sum(map(len, tracks)))
     if not tracks:
         return dict(row, status="no_segments")
-    result = build_pairs_from_tracks(tracks)
+    result = build_pairs_from_tracks(tracks, cluster_ids=groups)
+    row["slowness_unit"] = "source_segment" if labels is None else "particle_cluster"
+    row["slowness_check"] = result.get("slowness_check")
     row["n_pairs"] = len(result["pairs"]["I"])
     if not result["ok"]:
         return dict(row, status=result["status"], reason=result.get("reason"))

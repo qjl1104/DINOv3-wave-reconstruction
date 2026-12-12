@@ -138,12 +138,24 @@ class StereoRegressionTests(unittest.TestCase):
             model, tracks = Path(tmp, "test.pt"), Path(tmp, "tracks.pkl")
             tracks.write_bytes(b"input")
             config = pinn.training_config()
+            from wave_modeling.pinn_v2 import PINNWaveV2
+            bounds = dict(x=(-2., 2.), y=(-3., 1.), t=(0., 5.))
+            state = PINNWaveV2(bounds, c_init=1993., **config["arch"]).state_dict()
             ck = dict(training_config=config, learn_c=True, arch=config["arch"], c_rec=1993.,
-                      model={"log_c": torch.tensor(np.log(1993.))}, plane_centroid=np.zeros(3),
-                      pca_vt=np.eye(3), trajectory_sha256=pinn.file_sha256(tracks))
+                      split_mode="segment", debias_mode="median", bounds=bounds, model=state,
+                      holdout_target="segment_median", split_info=dict(mode="segment", ids_sha256=None),
+                      rmse_test=4.7, r2_test=.97,
+                      plane_centroid=np.array([0., 0., -1.]), plane_normal=np.eye(3)[2], rot=np.eye(2),
+                      eta_positive="toward_camera", pca_vt=np.eye(3), trajectory_sha256=pinn.file_sha256(tracks))
             torch.save(ck, model)
             self.assertTrue(pipeline.checkpoint_matches(model, tracks))
             for target, key, value in [(ck, "learn_c", False), (config, "c_init", 1800),
+                                       (ck, "model", {"log_c": state["log_c"]}),
+                                       (state, "eta_scale", torch.tensor(float("nan"))),
+                                       (ck, "pca_vt", np.eye(2)), (ck, "rot", np.zeros((2, 2))),
+                                       (ck, "rot", np.eye(2).tolist()), (bounds, "x", (-1., 2.)),
+                                       (ck, "debias_mode", "harmonic"),
+                                       (ck, "split_mode", "cluster"),
                                        (config["train"], "epochs", 1), (config["split"], "seed", 9),
                                        (config["arch"], "num_freqs", 8), (config, "model_seed", 5)]:
                 with patch.dict(target, {key: value}):
@@ -154,6 +166,43 @@ class StereoRegressionTests(unittest.TestCase):
             for tag, c, init in (("", 1500, 1500), ("", None, 1800), ("../run", None, 1500)):
                 with self.assertRaises(ValueError):
                     pinn.validate_target(pinn.PKL, pinn.OUT, tag, c, init)
+
+    def test_checkpoint_replays_geometry_and_heldout_scores(self):
+        import torch
+        from wave_modeling import run_real_pinn as pinn
+        from wave_modeling.pinn_v2 import PINNWaveV2
+
+        with tempfile.TemporaryDirectory() as tmp:
+            model, tracks = Path(tmp, "test.pt"), Path(tmp, "tracks.pkl")
+            t = np.arange(32)
+            traces = [np.column_stack((t, 200*i + t, 150*(i % 3) + .5*t,
+                                       4500. + np.sin(.2*t+i)*10)) for i in range(10)]
+            save_pair(tracks, "_ids", traces, [(i, i) for i in range(10)])
+            data = pinn.prepare_data_split(tracks, **pinn.SPLIT, verbose=False)
+            bounds = pinn.compute_bounds(data["dedup_tr"])
+            config = pinn.training_config()
+            net = PINNWaveV2(bounds, c_init=1993., **config["arch"])
+            test = torch.tensor(data["dedup_te"], dtype=torch.float32)
+            with torch.inference_mode():
+                mse = (net.predict(test[:, [0, 1, 3]]) - test[:, 2:3]).square().mean()
+            ck = dict(training_config=config, learn_c=True, arch=config["arch"], c_rec=1993.,
+                      split_mode="segment", debias_mode="median", bounds=bounds, model=net.state_dict(),
+                      holdout_target="segment_median", split_info=data["split_info"],
+                      rmse_test=float(mse.sqrt()), r2_test=float(1 - mse / test[:, 2].var(unbiased=False)),
+                      plane_centroid=data["c0"], plane_normal=data["n"], rot=np.eye(2),
+                      eta_positive="toward_camera", pca_vt=data["vt"], trajectory_sha256=pinn.file_sha256(tracks))
+            torch.save(ck, model)
+            self.assertTrue(pipeline.checkpoint_matches(model, tracks))
+            corrupt = [
+                dict(plane_centroid=data["c0"] + 500.*data["vt"][0]),
+                dict(rmse_test=float("nan")), dict(r2_test=float("inf")),
+                dict(rmse_test=ck["rmse_test"] + 1), dict(r2_test=ck["r2_test"] - .07),
+                dict(model=dict(ck["model"], eta_scale=torch.tensor(10.))),
+                dict(rot=-np.eye(2)),
+            ]
+            for changed in corrupt:
+                torch.save(dict(ck, **changed), model)
+                self.assertFalse(pipeline.checkpoint_matches(model, tracks), list(changed))
 
     def test_pinn_length_strata_preserve_mixed_deduplicated_cells(self):
         from wave_modeling.run_real_pinn import length_metrics
@@ -401,9 +450,39 @@ class StereoRegressionTests(unittest.TestCase):
             np.savez(field, checkpoint_sha256=file_sha256(model), trajectory_sha256=file_sha256(tracks))
             self.assertFalse(pipeline.field_matches(field, model, tracks))
             from wave_modeling.final_visualize import WAVE_FILTER
-            np.savez(field, checkpoint_sha256=file_sha256(model), trajectory_sha256=file_sha256(tracks),
-                     t=[0, 1, 2], eta_wave_valid_t=[False, True, False], eta_wave_filter=WAVE_FILTER,
-                     eta_wave_carrier_hz=.79)
+            from wave_modeling.field_support import payload_digest
+
+            def signed(values):
+                return dict(values, content_sha256=payload_digest(values))
+
+            metadata = dict(checkpoint_sha256=file_sha256(model), trajectory_sha256=file_sha256(tracks),
+                            t=[0, 1, 2], eta_wave_valid_t=[False, True, False], eta_wave_filter=WAVE_FILTER,
+                            eta_wave_carrier_hz=.79)
+            np.savez(field, **signed(metadata))
+            self.assertFalse(pipeline.field_matches(field, model, tracks))
+            dist = np.broadcast_to([399., 400., np.inf], (2, 2, 3))
+            arrays = dict(metadata, xi=[0, 1], zeta=[1, 2], eta=np.zeros_like(dist), eta_wave=np.zeros_like(dist),
+                          coverage=np.ones((2, 2), bool), coverage_train_t=dist < 400, coverage_train_distance_mm=dist,
+                          coverage_train_frame=[0, 50, 100], coverage_train_radius_mm=400.,
+                          split_mode="segment", debias_mode="median",
+                          plane_centroid=[0, 0, -1], pca_vt=np.eye(3), rot=np.eye(2), eta_positive="toward_camera",
+                          model_to_up_sign=1, elevation_normal=[0, 0, 1], xi_axis=[1, 0, 0], zeta_axis=[0, 1, 0],
+                          eta_wave_edge_s=.5, eta_wave_band_hz=[.6, 1.], eta_wave_transition_hz=.1)
+            for key, value in [("eta", dist), ("eta_wave", np.ones(3)), ("coverage_train_t", dist <= 400),
+                               ("coverage_train_distance_mm", np.full_like(dist, np.nan)), ("t", [0, 0, 1]),
+                               ("coverage", np.zeros_like(dist, bool)), ("xi_axis", [0, 1, 0]),
+                               ("coverage_train_frame", [1, 50, 100]), ("split_mode", "cluster")]:
+                np.savez(field, **signed(dict(arrays, **{key: value})))
+                self.assertFalse(pipeline.field_matches(field, model, tracks), key)
+            np.savez(field, **arrays)
+            self.assertFalse(pipeline.field_matches(field, model, tracks))
+            signed_arrays = signed(arrays)
+            for key in ("eta", "eta_wave", "coverage_train_distance_mm"):
+                swapped = arrays[key].copy()
+                swapped[0, 0, 0] += .25
+                np.savez(field, **dict(signed_arrays, **{key: swapped}))
+                self.assertFalse(pipeline.field_matches(field, model, tracks), key)
+            np.savez(field, **signed_arrays)
             self.assertTrue(pipeline.field_matches(field, model, tracks))
             tracks.write_bytes(b"shifted!")
             self.assertFalse(pipeline.field_matches(field, model, tracks))
