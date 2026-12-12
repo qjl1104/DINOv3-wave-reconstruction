@@ -335,12 +335,100 @@ class SUSTech1123Adapter:
 
 # ==================== 2. For Liu 5000 Irregular Wave Adapter ====================
 
+def _forliu_group_table(folder: Path, tracks: list) -> pd.DataFrame:
+    """Check the group partition against both ordered segments and the stereo ID graph."""
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    meta = pd.read_csv(folder / "matched_segments.csv").set_index("segment").sort_index()
+    ids = pd.read_csv(folder / "track_groups.csv").set_index("track_id").sort_index()
+    expected = pd.RangeIndex(len(tracks))
+    if not meta.index.equals(expected) or not ids.index.equals(expected):
+        raise ValueError(f"ForLiu segment IDs do not cover the trajectory archive: {folder}")
+    meta["group_id"] = ids.group_id
+    for col in ("left_id", "right_id", "group_id"):
+        if not pd.api.types.is_integer_dtype(meta[col]) or (meta[col] < 0).any():
+            raise ValueError(f"Invalid ForLiu {col}: {folder}")
+    shape = [(len(t), t[0, 0], t[-1, 0]) for t in tracks]
+    if not np.array_equal(meta[["observations", "start_frame", "end_frame"]].to_numpy(), shape):
+        raise ValueError(f"ForLiu segment metadata mismatches trajectories: {folder}")
+    left, right = pd.factorize(meta.left_id)[0], pd.factorize(meta.right_id)[0]
+    right += left.max() + 1
+    n = right.max() + 1
+    graph = csr_matrix((np.ones(len(meta)), (left, right)), shape=(n, n))
+    _, components = connected_components(graph, directed=False)
+    if not np.array_equal(pd.factorize(components[left])[0], pd.factorize(meta.group_id)[0]):
+        raise ValueError(f"ForLiu group_id conflicts with stereo identities: {folder}")
+    return meta
+
+
+class _TrackReader(pickle.Unpickler):
+    """Only need .id and .points from the script-local Track class."""
+    def find_class(self, module, name):
+        if (module, name) == ("rematch_rectified", "Track"):
+            from types import SimpleNamespace
+            return SimpleNamespace
+        return super().find_class(module, name)
+
+
+def _forliu_clean_points(folder, meta, col):
+    with (folder / f"clean_{col}.pkl").open("rb") as stream:
+        tracks = _TrackReader(stream).load()
+    # Jump cuts retain a common ID on disjoint frame ranges.
+    points = {}
+    wanted = set(meta[f"{col}_id"])
+    for t in tracks:
+        if t.id in wanted:
+            obs = points.setdefault(t.id, {})
+            if obs.keys() & t.points.keys():
+                raise ValueError(f"Ambiguous {col} observation in {folder}")
+            obs.update(t.points)
+    return points
+
+
+def verify_forliu_stereo(tracks, meta, observations, calib):
+    """Re-triangulate every row. Equal-length segments can have identical frame spans."""
+    keys = [(tid, int(frame)) for tid, track in enumerate(tracks) for frame in track[:, 0]]
+    rays = []
+    for tag, col in (("1", "left"), ("2", "right")):
+        point_map = observations[col]
+        ids = meta[col + "_id"].to_numpy()
+        try:
+            xy = np.asarray([point_map[ids[i]][fr] for i, fr in keys], dtype=np.float64)
+        except KeyError as exc:
+            raise ValueError(f"Missing ForLiu {col} observation for 3D segment") from exc
+        rays.append(cv2.undistortPoints(xy.reshape(-1, 1, 2), calib["K"+tag], calib["D"+tag],
+                                        R=calib["R"+tag]).reshape(-1, 2))
+    baseline = np.linalg.solve(calib["P2"][:, :3], calib["P2"][:, 3])
+    hom = cv2.triangulatePoints(np.c_[np.eye(3), np.zeros(3)], np.c_[np.eye(3), baseline],
+                                rays[0].T, rays[1].T)
+    xyz = (hom[:3] / hom[3]).T @ calib["R1"]
+    stored = np.vstack(tracks)
+    if (not np.array_equal(stored[:, 0], np.asarray(keys)[:, 1])
+            or not np.allclose(xyz, stored[:, 1:4], rtol=0, atol=1e-5)):
+        raise ValueError("ForLiu trajectories do not match raw stereo observations")
+
+
+def load_forliu_identities(folder: Path, tracks: list, *, raw_out=None) -> pd.DataFrame:
+    meta = _forliu_group_table(folder, tracks)
+    if folder.name == "stereo":
+        root, clean = folder.parent, folder.parent / "front" / "first_1536"
+    else:
+        root, clean = folder.parents[2], folder / "working"
+    raw = {col: _forliu_clean_points(clean, meta, col) for col in ("left", "right")}
+    with np.load(root / "calibration" / "forliu_1280x800.npz") as calib:
+        verify_forliu_stereo(tracks, meta, raw, calib)
+    if raw_out is not None:
+        raw_out.update(raw)
+    return meta
+
+
 @dataclass
 class ForLiuSparseSplit:
     seed: int
     fraction: float
     pool_size: int
-    selected_tracks: int
+    selected_groups: int
     center: np.ndarray
     normal: np.ndarray
     e1: np.ndarray
@@ -348,6 +436,21 @@ class ForLiuSparseSplit:
     train: pd.DataFrame
     test: pd.DataFrame
     score_normal: np.ndarray
+
+    @property
+    def selected_tracks(self) -> int:
+        """Legacy name for the number of selected sampling units, now groups."""
+        return self.selected_groups
+
+    def counts(self) -> dict:
+        return {
+            "pool_groups": self.pool_size, "selected_groups": self.selected_groups,
+            "realized_pct": 100 * self.selected_groups / self.pool_size,
+            "n_train_groups": self.train.group_id.nunique(), "n_train_tracks": self.train.track_id.nunique(),
+            "n_train_anchors": len(self.train), "n_train_frames": self.train.frame.nunique(),
+            "n_test_groups": self.test.group_id.nunique(), "n_test_tracks": self.test.track_id.nunique(),
+            "n_test_frames": self.test.frame.nunique(),
+        }
 
     def score_predictions(self, predictions: np.ndarray, rows: pd.DataFrame | None = None) -> np.ndarray:
         """Express local dynamic heights in the seed's fixed scoring frame."""
@@ -386,6 +489,9 @@ class ForLiuAdapter:
         with (fl_data / "stereo" / "tracks_3d.pkl").open("rb") as stream:
             b1_tracks = pickle.load(stream)
         self.b1_tracks_raw = b1_tracks
+        if b1_tracks:
+            self.b1_raw2d = {}
+            self.b1_meta = load_forliu_identities(fl_data / "stereo", b1_tracks, raw_out=self.b1_raw2d)
         self.b1_frs = list(range(10, 1525, 15))
         if sparse_only:
             return  # sparse_splits fits each plane using only its retained B1 anchors
@@ -397,6 +503,7 @@ class ForLiuAdapter:
         core_frs = set(self.b1_frs) | set(self.b2_frs) | set(self.b3_frs)
 
         self.df_b1 = self._load_block_df(1, fl_data / "stereo" / "tracks_3d.pkl", 0, set(self.b1_frs))
+        self.df_b1["group_id"] = self.b1_meta.group_id.to_numpy()[self.df_b1.track_id - 100000]
         self.df_b2 = self._load_block_df(
             2, fl_data / "recognition" / "full_stereo" / "block_101537_103268" / "tracks_3d.pkl", 1536, set(self.b2_frs)
         )
@@ -457,6 +564,26 @@ class ForLiuAdapter:
             raise FileNotFoundError(f"Missing ForLiu image side={side} frame={frame}")
         return img
 
+    def raw_track_lookup(self, blocks=(1,)):
+        """Original camera coordinates. Identities are local to each block."""
+        lookup = {}
+        for bid in blocks:
+            if bid == 1:
+                offset, meta, raw = 0, self.b1_meta, self.b1_raw2d
+            else:
+                name, offset = {2: ("block_101537_103268", 1536), 3: ("block_103269_105000", 3268)}[bid]
+                stereo = self.fl_data / "recognition" / "full_stereo" / name
+                raw = {}
+                with (stereo / "tracks_3d.pkl").open("rb") as stream:
+                    meta = load_forliu_identities(stereo, pickle.load(stream), raw_out=raw)
+            for side, col in (("L", "left"), ("R", "right")):
+                points = raw[col]
+                for tid, tid_2d in meta[f"{col}_id"].items():
+                    for frame, uv in points[tid_2d].items():
+                        key = (bid * 100000 + tid, int(frame) + offset)
+                        lookup.setdefault(key, {})[side] = uv
+        return lookup
+
     def sparse_splits(self, seed: int, fractions=(0.05, 0.10, 0.25, 1.0)) -> list[ForLiuSparseSplit]:
         """B1 same-window experiment with independent geometry per retained track set.
 
@@ -480,7 +607,12 @@ class ForLiuAdapter:
         raw = pd.DataFrame(np.vstack(samples), columns=["track_id", "frame", "x", "y", "z"])
         raw = raw.astype({"track_id": int, "frame": int})
         # Assign IDs before any geometry-dependent visibility filter.
-        tids = np.random.default_rng(seed).permutation(np.sort(raw.track_id.unique()))
+        if hasattr(self, "fl_data") or hasattr(self, "b1_meta"):
+            raw["group_id"] = self.b1_meta.group_id.to_numpy()[raw.track_id - 100000]
+        else:
+            # In-memory synthetic fixtures have no archive and one segment per marker.
+            raw["group_id"] = raw.track_id
+        gids = np.random.default_rng(seed).permutation(np.sort(raw.group_id.unique()))
         def in_view(uv):
             return ((uv[:, 0] >= 20) & (uv[:, 0] < self.w0 - 20)
                     & (uv[:, 1] >= 20) & (uv[:, 1] < self.h0 - 20))
@@ -490,12 +622,12 @@ class ForLiuAdapter:
         # Keep original row indices throughout to align held-out samples between settings.
         mean_xyz = raw.groupby("track_id")[xyz_cols].transform("mean")
         raw[["dx", "dy", "dz"]] = raw[xyz_cols].to_numpy() - mean_xyz.to_numpy()
-        n_test = int(0.25 * len(tids))
-        test = raw[raw.track_id.isin(tids[:n_test])]
-        pool = tids[n_test:]
+        n_test = int(0.25 * len(gids))
+        test = raw[raw.group_id.isin(gids[:n_test])]
+        pool = gids[n_test:]
         def fit_setting(frac):
             count = round(len(pool) * frac)
-            train = raw[raw.track_id.isin(pool[:count])]
+            train = raw[raw.group_id.isin(pool[:count])]
             try:
                 anchors = train.groupby("track_id")[xyz_cols].mean().to_numpy()
                 if len(anchors) < 3 or np.linalg.matrix_rank(anchors - anchors.mean(axis=0)) < 2:
@@ -518,7 +650,7 @@ class ForLiuAdapter:
                 heights = positions @ normal
                 feet = positions + center - np.outer(heights, normal)
                 left, right = self.project_left(feet), self.project_right(feet)
-                out = rows[["track_id", "frame"]].copy()
+                out = rows[["track_id", "group_id", "frame"]].copy()
                 out["eta_raw"] = heights
                 out["eta_dyn"] = offsets @ normal
                 out["u_mm"], out["v_mm"] = positions @ e1, positions @ e2
@@ -539,6 +671,8 @@ class ForLiuAdapter:
         for split in splits:
             split.test = split.test.loc[common].reset_index(drop=True)
             split.train = split.train.reset_index(drop=True)
+            if set(split.train.group_id) & set(split.test.group_id):
+                raise ValueError(f"ForLiu group leakage for seed {seed}")
         return splits
 
 

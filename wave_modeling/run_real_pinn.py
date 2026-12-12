@@ -34,6 +34,7 @@ import hashlib
 import json
 import os
 import pickle
+import re
 from pathlib import Path
 import sys
 
@@ -51,6 +52,40 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 FPS = 50.0          # 采集帧率（刘晔恒论文：50 Hz）
 C_THEORY = 1976.0   # 名义 0.79 Hz 的线性深水相速，mm/s
+DEFAULT_C_INIT = 1500.0
+SPLIT = dict(min_len=20, test_frac=0.2, seed=0)
+
+
+def training_config(*, rotated=True, learn_c=True, c_init=DEFAULT_C_INIT):
+    return dict(
+        version=1, fps=FPS, split=dict(SPLIT), model_seed=0, rotated=rotated,
+        learn_c=learn_c, c_init=c_init,
+        arch=dict(hidden_layers=3, hidden_units=64, num_freqs=128,
+                  sigmas=(0.5, 0.3 if rotated else 0.5, 8.0), learn_B=True),
+        train=dict(epochs=2500, lr=1e-3, lambda_phys=1.0, n_colloc=2048,
+                   mode="shallow", warmup_frac=0.4, seed=0),
+    )
+
+
+def validate_target(pkl, output, tag, fixed_c, initial_c):
+    if tag and not re.fullmatch(r"[A-Za-z0-9_-]+", tag.strip("_")):
+        raise ValueError("Use a nonempty filename tag containing letters, digits, '-' or '_'.")
+    for speed in (fixed_c, initial_c):
+        if speed is not None and (not np.isfinite(speed) or speed <= 0):
+            raise ValueError("Wave speed must be finite and positive")
+    experiment = fixed_c is not None or initial_c != DEFAULT_C_INIT or Path(pkl).resolve() != Path(PKL).resolve()
+    if experiment and not tag and Path(output).resolve() == Path(OUT).resolve():
+        raise ValueError("For a non-production run specify --tag or an independent --output-dir.")
+
+
+def validate_production_config(ck):
+    expected = training_config()
+    if (ck.get("training_config") != expected or ck.get("learn_c") is not True
+            or ck.get("arch") != expected["arch"]):
+        raise ValueError("Missing or different PINN training configuration")
+    speed = float(ck["model"]["log_c"].exp())
+    if not np.isfinite(speed) or speed <= 0 or not np.isclose(speed, ck["c_rec"]):
+        raise ValueError("Invalid or inconsistent checkpoint speed")
 
 
 def load_trajectories(pkl_path, min_len=20):
@@ -139,6 +174,27 @@ def _dedup(series):
     """跨片段重复点去重，按 (帧, u/v 10mm 网格) 分组取均值。"""
     allpts = np.vstack(series)
     return group_means(allpts, dedup_groups(allpts))
+
+
+def length_metrics(series, errors, threshold=63):
+    """Use post-MAD observation counts. Keep mixed dedup cells in their own group."""
+    lengths = np.array([len(t) for t in series])
+    groups = dedup_groups(np.vstack(series))
+    short = np.repeat(lengths < threshold, lengths)
+    n_short = np.bincount(groups, weights=short)
+    n_long = np.bincount(groups, weights=~short)
+    sq = np.square(np.asarray(errors, dtype=float).reshape(-1))
+    if len(sq) != len(n_short) or not np.all(np.isfinite(sq)):
+        raise ValueError("Expected one finite error per held-out cell")
+    total = sq.sum()
+    result = {}
+    for key, mask in (("short", n_long == 0), ("long", n_short == 0),
+                      ("mixed", (n_short > 0) & (n_long > 0))):
+        result[key] = dict(points=int(mask.sum()),
+                           rmse_mm=float(np.sqrt(sq[mask].mean())) if mask.any() else None,
+                           sse_fraction=float(sq[mask].sum() / total) if total else None)
+    return dict(threshold_observations=threshold, short_segments=int((lengths < threshold).sum()),
+                long_segments=int((lengths >= threshold).sum()), **result)
 
 
 def compute_bounds(pts):
@@ -312,13 +368,14 @@ def main():
                     help=f"轨迹 pkl（默认 canonical: {os.path.basename(PKL)}）")
     ap.add_argument("--c", type=float, default=None, metavar="MM_S",
                     help="若指定则固定相速 c（mm/s，不参与训练）；默认 learn_c=True 由 PINN 自主反演")
-    ap.add_argument("--c-init", type=float, default=1500.0, metavar="MM_S",
+    ap.add_argument("--c-init", type=float, default=DEFAULT_C_INIT, metavar="MM_S",
                     help="learn_c=True 时的相速初值（默认 1500 mm/s，不依赖互谱/理论先验）")
     ap.add_argument("--tag", default="",
                     help="输出加 _xxx 后缀（field_comparison_xxx.png / pinn_real_xxx.pt），"
                          "不覆盖生产产物")
     ap.add_argument("--output-dir", default=OUT, help="Directory for the checkpoint and figure")
     args = ap.parse_args()
+    validate_target(args.pkl, args.output_dir, args.tag, args.c, args.c_init)
     os.makedirs(args.output_dir, exist_ok=True)
     pkl = args.pkl
     trajectory_hash = file_sha256(pkl)
@@ -326,7 +383,7 @@ def main():
     tag = ("_" + args.tag.lstrip("_")) if args.tag else ""
     print(f"[输入] {pkl}")
     # 片段级划分 + 仅训练片段拟合预处理（防泄漏，见文件头与 prepare_data_split）
-    d = prepare_data_split(pkl)
+    d = prepare_data_split(pkl, **SPLIT)
     c0, n, vt = d["c0"], d["n"], d["vt"]
     # 传播方向先验：把 (u,v) 旋转到传播坐标系（x'=ξ 沿传播，y'=ζ 垂直），
     # 波场退化为准一维行波 η(ξ,t)，各向异性 Fourier 特征更好分配。
@@ -369,12 +426,12 @@ def main():
     #   σ_ζ=0.3：ζ 向变化缓慢；
     #   σ_t=8.0：t 跨度 19.98s × 0.79Hz ≈ 15.8 周期 → 2σ≈16；B 可学习。
     # 固定模型初始化种子（确保 Fourier 特征 B 与 MLP 初始权重完全可复现）
-    torch.manual_seed(0)
-    sigmas = (0.5, 0.3, 8.0) if rotated else (0.5, 0.5, 8.0)
-    model = PINNWaveV2(bounds, c_init=c_init, learn_c=learn_c, sigmas=sigmas)
-    model = train_pinn(model, xyt, eta_t, bounds, epochs=2500,
-                       lambda_phys=1.0, n_colloc=2048, log_every=500,
-                       device=DEVICE)
+    config = training_config(rotated=rotated, learn_c=learn_c, c_init=c_init)
+    if not rotated and not tag and Path(args.output_dir).resolve() == Path(OUT).resolve():
+        raise ValueError("No identifiable training direction. Use --tag or a separate --output-dir.")
+    torch.manual_seed(config["model_seed"])
+    model = PINNWaveV2(bounds, c_init=c_init, learn_c=learn_c, **config["arch"])
+    model = train_pinn(model, xyt, eta_t, bounds, **config["train"], log_every=500, device=DEVICE)
 
     # 评估：R² = 1 − MSE/Var（相对"预测均值"基线的技能分）
     model.eval()
@@ -385,6 +442,8 @@ def main():
     rmse = float(np.sqrt(mse))
     r2 = 1.0 - mse / eta_te.var().item()
     c_rec = model.c.item()
+    by_length = length_metrics(d["series_te"], (pred_te - eta_te).numpy())
+    print("[留出分层] " + json.dumps(by_length, allow_nan=False))
     print(f"\n[结果] 留出片段 R² = {r2:.4f}, RMSE = {rmse:.2f} mm"
           f"（整段留出 + 预处理仅 train 拟合；同时段时空插值技能）")
     print(f"[结果] PINN c = {c_rec:.1f} mm/s（{c_src}）")
@@ -448,8 +507,7 @@ def main():
                 "plane_centroid": c0, "plane_normal": n, "pca_vt": vt,
                 "eta_positive": "toward_camera", "trajectory_sha256": trajectory_hash,
                 "learn_c": learn_c, "c_rec": c_rec, "r2_test": r2, "rmse_test": rmse,
-                "arch": {"hidden_layers": 3, "hidden_units": 64, "num_freqs": 128,
-                         "sigmas": sigmas, "learn_B": True},
+                "arch": config["arch"], "training_config": config, "test_by_length": by_length,
                 # 传播坐标系旋转矩阵（未旋转时为单位阵）：预测前需先把
                 # 原始 (u,v) 右乘 rot.T 变换到 ξ-ζ 坐标
                 "rot": R if rotated else np.eye(2)},

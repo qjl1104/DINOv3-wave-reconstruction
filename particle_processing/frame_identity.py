@@ -4,8 +4,39 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import warnings
+
+
+def stereo_frames(root):
+    """SJTU uses a zero-based offset from the first common numbered image."""
+    result = {}
+    for side in ("left", "right"):
+        folder = Path(root) / "data" / f"{side}_images"
+        by_id = {}
+        for path in folder.iterdir():
+            if path.suffix.lower() not in {".bmp", ".png", ".jpg", ".jpeg"} or not path.is_file():
+                continue
+            suffix = re.search(r"\d+$", path.stem)
+            if not suffix:
+                raise ValueError(f"Missing numeric frame ID: {path}")
+            number = int(suffix[0])
+            if number in by_id:
+                raise ValueError(f"Duplicate {side} frame {number}: {path} and {by_id[number]}")
+            by_id[number] = str(path)
+        numbers = sorted(by_id)
+        if not numbers:
+            raise ValueError(f"No numbered images in {folder}")
+        for a, b in zip(numbers, numbers[1:]):
+            if b != a + 1:
+                raise ValueError(f"Missing {side} frame {a + 1} before {b}")
+        if side == "left":
+            first = numbers
+        elif numbers != first:
+            raise ValueError(f"Stereo frame IDs disagree: {first[0]}..{first[-1]} vs {numbers[0]}..{numbers[-1]}")
+        result[side] = [by_id[i] for i in numbers]
+    return result
 
 
 if os.name == "nt":

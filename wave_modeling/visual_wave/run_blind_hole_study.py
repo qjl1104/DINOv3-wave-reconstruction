@@ -1,19 +1,8 @@
-"""Route 1 comprehensive blind-hole study on SUSTech 11/23 (leak-free visual wave, audited v2).
+"""SUSTech two-frame crop ablations, physical-cluster CV and paired bootstrap.
 
-Runs on the exploration branch without modifying any production/review files.
-Outputs are stored exclusively in ``wave_modeling/visual_wave/outputs/blind_hole_study/``.
-
-Reviewer-hardened upgrades (v2):
-1. Fair 2f_causal regularized Offset_oracle baselines (Ridge + shallow regularized GBDT)
-   replacing the overfitted 1f deep GBDT.
-2. Full-track swallow audit (both center < R_blind and halo-cleared < R_blind - 10.8 px).
-3. Track-level Cluster Bootstrap 95% CIs (K=23 independent test tracks, B=2000) for every
-   method plus paired DINO-vs-Pixel significance CI.
-4. Strict zero-track-overlap 5-fold GroupCV (grouped by seg_id) decoder comparison to avoid
-   short-window inner-val track leakage and alpha boundary clipping.
-5. Explicit disclosure of extended diagnostics: extreme-amplitude shrinkage (|eta|>=20 mm),
-   within-frame temporal vs spatial residual R2, 128-padded vs interior crop stratification,
-   and Low25%/Hi75% track count & y_std confounding check.
+Report the raw center margin separately from the compact-component screen.
+All ablations share the same two-view, two-frame reference strata.
+Use --output-dir to write models and tables into a separate study directory.
 """
 from __future__ import annotations
 
@@ -51,19 +40,25 @@ from wave_modeling.visual_wave.blind_hole_core import (  # noqa: E402
     GPUPixelStatsExtractor,
     GroupCVPCARidgeDecoder,
     GroupCVRidgeDecoder,
+    audit_sustech_raw2d_multiframe,
+    attach_sustech_footprints,
+    study_output_dir,
+    locked_inputs,
     build_native_mask,
     build_sustech_full_lookup,
     cluster_bootstrap_metrics,
     compute_extended_diagnostics,
     compute_swallow_stats,
-    extract_offset_oracle_row,
+    extract_crop_offset_oracle_row,
     fit_bg_from_cache,
     fit_eval_fair_offset_oracles,
+    load_sustech_raw2d_and_clusters,
     make_hole_and_ring_masks,
+    map_sustech_clusters,
     paired_cluster_bootstrap,
+    summarize_swallow_subsets,
 )
 
-OUT_DIR = PKG_DIR / "outputs" / "blind_hole_study"
 RADII = (0, 16, 24, 40, 56, 72)
 LOCKED_R = 56
 BATCH_SIZE = 256
@@ -164,8 +159,6 @@ def extract_crops_cached(
 
             pad_masked = cv2.copyMakeBorder(masked_u8, HALF, HALF, HALF, HALF, cv2.BORDER_CONSTANT, value=128)
             pad_mask = cv2.copyMakeBorder(mask_u8, HALF, HALF, HALF, HALF, cv2.BORDER_CONSTANT, value=0)
-            n_cc_f, _, _, cc_f = cv2.connectedComponentsWithStats(mask_u8, connectivity=8)
-            cc_pts_f = cc_f[1:] if n_cc_f > 1 else np.zeros((0, 2), dtype=np.float64)
 
             for sname, off, row_i, u_raw, v_raw in frame_jobs[fr]:
                 uc = int(np.clip(round(u_raw), 0, ds.w0 - 1))
@@ -176,8 +169,8 @@ def extract_crops_cached(
                     c_masked[hole_px] = 128
                     c_mask[hole_px] = 0
 
-                res_off[(side, sname, off)][row_i] = extract_offset_oracle_row(
-                    cc_pts_f, uc, vc, r_blind, u_raw, v_raw, ds.w0, ds.h0, k_nn=K_NN
+                res_off[(side, sname, off)][row_i] = extract_crop_offset_oracle_row(
+                    c_mask, u_raw, v_raw, ds.w0, ds.h0, k_nn=K_NN
                 )
                 if off == "0":
                     res_rmf[(side, sname)][row_i] = float((c_mask[outside_hole_px] > 0).mean())
@@ -221,10 +214,12 @@ def assemble(pack: dict, kind: str, mode: str, sides: Sequence[str], layers: Seq
 
 
 def main():
+    OUT_DIR = study_output_dir("locked_model_r56.npz", "sustech_radius_sweep.csv", "sustech_r56_ablations.csv", "study_meta.json")
     t_start = time.time()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     ds = SUSTech1123Adapter()
     full_lookup = build_sustech_full_lookup(ds)
+    raw2d_pack = load_sustech_raw2d_and_clusters(ds)
 
     needed_frs = set()
     for df_s, perm in [
@@ -241,6 +236,8 @@ def main():
     print(f"[预载] 缓存 {len(needed_frs)} 对 SUSTech 原片与原生掩膜至内存...", flush=True)
     t0 = time.time()
     raw_cache, mask_cache = preload_sustech_frames(ds, sorted(needed_frs), SUSTECH_1123_MASK)
+    attach_sustech_footprints(ds, raw2d_pack, pd.concat([ds.df_tr14, ds.df_primary]),
+                              (0,), frames=needed_frs, raw_cache=raw_cache)
     print(f"  完成 ({time.time() - t0:.1f}s)", flush=True)
 
     bgs_14 = {s: fit_bg_from_cache(raw_cache, mask_cache, s, ds.df_tr14["frame"].unique()) for s in ds.sides}
@@ -257,6 +254,16 @@ def main():
     seg_tr14 = ds.df_tr14["seg_id"].to_numpy(int)
     seg_tr16 = ds.df_tr16["seg_id"].to_numpy(int)
     seg_te = ds.df_primary["seg_id"].to_numpy(int)
+    clus_tr14 = map_sustech_clusters(ds.df_tr14, raw2d_pack)
+    clus_tr16 = map_sustech_clusters(ds.df_tr16, raw2d_pack)
+    clus_te = map_sustech_clusters(ds.df_primary, raw2d_pack)
+    print(
+        f"[轨迹簇并查集] tr14: {len(np.unique(seg_tr14))} 段 -> {len(np.unique(clus_tr14))} 物理簇 | "
+        f"tr16: {len(np.unique(seg_tr16))} 段 -> {len(np.unique(clus_tr16))} 物理簇 | "
+        f"test: {len(np.unique(seg_te))} 段 -> {len(np.unique(clus_te))} 物理簇 "
+        f"(跨集共享簇={len(set(clus_tr14) & set(clus_te))})",
+        flush=True,
+    )
 
     splits_14 = {
         "train": (ds.df_tr14, None),
@@ -268,35 +275,45 @@ def main():
     ablation_rows: list[dict] = []
     locked_pack_14 = None
     locked_p_pix = None
+    locked_raw2d_r56 = None
 
-    print(f"\n{'=' * 88}\n[实验 1] SUSTech_14to20 完整静止盲洞半径消融 (含 2f 公平 Oracle + 轨迹级 95% CI): R={RADII}\n{'=' * 88}", flush=True)
+    print(f"\n{'=' * 88}\n[实验 1] SUSTech_14to20 完整静止盲洞半径消融 (裁片级 2f Oracle + 物理轨迹簇 CV & CI): R={RADII}\n{'=' * 88}", flush=True)
     for r_blind in RADII:
         tr0 = time.time()
         sw_tr = compute_swallow_stats(
             ds.df_tr14, ds.sides, {"L": ds.project_left, "R": ds.project_right},
             ds.c0, ds.e1, ds.e2, ds.n_unit, "eta_mm", float(np.linalg.norm(ds.n_plane)),
             r_blind, "seg_id", ds.dt_frames, halo_px=SUSTECH_HALO_PX, full_lookup=full_lookup,
+            w0=ds.w0, h0=ds.h0,
         )
         sw = compute_swallow_stats(
             ds.df_primary, ds.sides, {"L": ds.project_left, "R": ds.project_right},
             ds.c0, ds.e1, ds.e2, ds.n_unit, "eta_mm", float(np.linalg.norm(ds.n_plane)),
             r_blind, "seg_id", ds.dt_frames, halo_px=SUSTECH_HALO_PX, full_lookup=full_lookup,
+            w0=ds.w0, h0=ds.h0,
+        )
+        raw2d_tr = audit_sustech_raw2d_multiframe(
+            ds.df_tr14, ds.w0, ds.h0, raw2d_pack, r_blind, offsets=(0, ds.dt_frames), halo_px=SUSTECH_HALO_PX
+        )
+        raw2d_te = audit_sustech_raw2d_multiframe(
+            ds.df_primary, ds.w0, ds.h0, raw2d_pack, r_blind, offsets=(0, ds.dt_frames), halo_px=SUSTECH_HALO_PX
         )
         pack = extract_crops_cached(ds, raw_cache, mask_cache, bgs_14, splits_14, r_blind, runner)
         rmf_te = np.mean([pack["ring_mask_frac"][(s, "test")] for s in ds.sides], axis=0)
         q25 = float(np.percentile(rmf_te, 25))
         low_mask = rmf_te <= q25
         hi_mask = ~low_mask
-        lo_nseg = int(pd.Series(seg_te[low_mask]).nunique())
+        lo_nseg = int(pd.Series(clus_te[low_mask]).nunique())
         lo_ystd = float(np.std(y_te[low_mask]))
         hi_ystd = float(np.std(y_te[hi_mask]))
 
         print(
             f"\n--- R_blind={r_blind:2d} px ({time.time() - tr0:.1f}s) | "
-            f"Test t<R:{sw['frac_d0_in_hole']:.1%}(halo:{sw['frac_d0_safe']:.1%}) "
-            f"t-4<R:{sw['frac_dm_in_hole']:.1%}(halo:{sw['frac_dm_safe']:.1%}) | "
-            f"Train t-4 halo:{sw_tr['frac_dm_safe']:.1%} | "
-            f"Low25%({lo_nseg}segs, ystd={lo_ystd:.1f} vs Hi75% {hi_ystd:.1f}) ---",
+            f"Raw2D Test 2-frame: center_margin={raw2d_te['n_verified_safe']}/{raw2d_te['n_total']} "
+            f"({raw2d_te['frac_verified_safe_total']:.1%}), breach={raw2d_te['n_halo_breach']}, "
+            f"unverified={raw2d_te['n_unverified_missing']} | "
+            f"Train center_margin={raw2d_tr['n_verified_safe']}/{raw2d_tr['n_total']} | "
+            f"Low25%({lo_nseg}clusters, ystd={lo_ystd:.1f} vs Hi75% {hi_ystd:.1f}) ---",
             flush=True,
         )
 
@@ -305,25 +322,38 @@ def main():
             mw = compute_metrics(p_wt, y_te)
             ml = compute_metrics(p_te[low_mask], y_te[low_mask])
             mh = compute_metrics(p_te[hi_mask], y_te[hi_mask])
-            ci = cluster_bootstrap_metrics(y_te, p_te, seg_te, n_boot=2000, seed=2026)
+            ci = cluster_bootstrap_metrics(y_te, p_te, clus_te, n_boot=2000, seed=2026)
             diag = compute_extended_diagnostics(ds.df_primary, y_te, p_te, ds.sides, ds.w0, ds.h0)
+            sub_sw = summarize_swallow_subsets(y_te, p_te, raw2d_te)
             print(
-                f"  {method:<36s} RMSE={m['RMSE']:5.2f} R2={m['R2']:+.3f} [{ci['R2_ci_lo']:+.3f},{ci['R2_ci_hi']:+.3f}] "
-                f"r={m['r']:+.3f} WT={mw['R2']:+.2f} | IntR2={diag['interior_R2']:+.3f} SpR2={diag['within_frame_spatial_R2']:+.3f}",
+                f"  {method:<36s} RMSE={m['RMSE']:5.2f} (CenterMargin={sub_sw['verified_safe_RMSE']:5.2f}) "
+                f"R2={m['R2']:+.3f} [{ci['R2_ci_lo']:+.3f},{ci['R2_ci_hi']:+.3f}] "
+                f"WT={mw['R2']:+.2f} | SpR2={diag['within_frame_spatial_R2']:+.3f}",
                 flush=True,
             )
             row = {
                 "r_blind_px": r_blind,
                 "method": method,
+                "audit_scope": "common_stereo_t_t_minus_4",
+                "n_clusters_te": ci["n_clusters"],
                 "RMSE": m["RMSE"], "R2": m["R2"], "r": m["r"], "AmpR": m["AmpR"],
                 "R2_ci_lo": ci["R2_ci_lo"], "R2_ci_hi": ci["R2_ci_hi"],
                 "RMSE_ci_lo": ci["RMSE_ci_lo"], "RMSE_ci_hi": ci["RMSE_ci_hi"],
                 "WT_RMSE": mw["RMSE"], "WT_R2": mw["R2"],
                 "Low25_RMSE": ml["RMSE"], "Low25_R2": ml["R2"], "Low25_n_seg": lo_nseg, "Low25_y_std": lo_ystd,
                 "Hi75_RMSE": mh["RMSE"], "Hi75_R2": mh["R2"], "Hi75_y_std": hi_ystd,
-                "frac_d0_in_hole": sw["frac_d0_in_hole"], "frac_d0_safe": sw["frac_d0_safe"],
-                "frac_dm_in_hole": sw["frac_dm_in_hole"], "frac_dm_safe": sw["frac_dm_safe"],
-                "train_frac_dm_safe": sw_tr["frac_dm_safe"],
+                "reprojection_frac_d0_in_hole": sw["frac_d0_in_hole"], "reprojection_frac_d0_safe": sw["frac_d0_safe"],
+                "reprojection_frac_dm_in_hole": sw["frac_dm_in_hole"], "reprojection_frac_dm_safe": sw["frac_dm_safe"],
+                "reprojection_train_frac_dm_safe": sw_tr["frac_dm_safe"],
+                "raw2d_verified_safe_N": sub_sw["verified_safe_N"],
+                "raw2d_halo_breach_N": sub_sw["halo_breach_N"],
+                "raw2d_unverified_N": sub_sw["unverified_N"],
+                "raw2d_frac_verified_safe_total": raw2d_te["frac_verified_safe_total"],
+                **{k: val for k, val in sub_sw.items() if k.startswith("footprint_")},
+                "verified_safe_RMSE": sub_sw["verified_safe_RMSE"],
+                "verified_safe_R2": sub_sw["verified_safe_R2"],
+                "halo_breach_RMSE": sub_sw["halo_breach_RMSE"],
+                "unverified_RMSE": sub_sw["unverified_RMSE"],
                 "ring_mask_med": float(np.median(rmf_te)),
                 **diag,
             }
@@ -334,11 +364,13 @@ def main():
         mp = np.full_like(y_te, y_tr14.mean())
         _rec_sweep("0_TrainMean", mp, mp)
 
-        # Fair 2f_causal regularized Offset_oracle baselines (Ridge + shallow RegGBDT)
+        # Fair crop-level 2f_causal regularized Offset_oracle baselines (physical-cluster GroupCV Ridge + RegGBDT)
         Xtr_o = np.hstack([pack["offset_oracle"][(s, "train", of)] for s in ds.sides for of in ("0", "m")])
         Xte_o = np.hstack([pack["offset_oracle"][(s, "test", of)] for s in ds.sides for of in ("0", "m")])
         Xwt_o = np.hstack([pack["offset_oracle"][(s, "test_wt", of)] for s in ds.sides for of in ("0", "m")])
-        for o_name, (p_o_te, p_o_wt) in fit_eval_fair_offset_oracles(Xtr_o, y_tr14, fr_tr14, Xte_o, Xwt_o).items():
+        for o_name, (p_o_te, p_o_wt) in fit_eval_fair_offset_oracles(
+            Xtr_o, y_tr14, fr_tr14, Xte_o, Xwt_o, tr_groups=clus_tr14
+        ).items():
             _rec_sweep(o_name, p_o_te, p_o_wt)
 
         for label, kind, mode, layers, temp in [
@@ -353,7 +385,7 @@ def main():
             Xtr = assemble(pack, kind, mode, ds.sides, layers, temp, "train")
             Xte = assemble(pack, kind, mode, ds.sides, layers, temp, "test")
             Xwt = assemble(pack, kind, mode, ds.sides, layers, temp, "test_wt")
-            dec = RidgeDecoder().fit(Xtr, y_tr14, fr_tr14)
+            dec = GroupCVRidgeDecoder().fit(Xtr, y_tr14, clus_tr14)
             p_te_m = dec.predict(Xte)
             _rec_sweep(label, p_te_m, dec.predict(Xwt),
                        extra={"best_alpha": dec.info.get("best_alpha"), "val_rmse": dec.info.get("val_rmse")})
@@ -362,33 +394,42 @@ def main():
 
         if r_blind == LOCKED_R:
             locked_pack_14 = pack
+            locked_raw2d_r56 = raw2d_te
         else:
             del pack
             gc.collect()
         pd.DataFrame(sweep_rows).to_csv(OUT_DIR / "sustech_radius_sweep.csv", index=False)
 
     # =========================================================================
-    # Experiment 2: Reviewer ablations at locked R = 56 px (with CIs & GroupCV)
+    # Experiment 2: Reviewer ablations at locked R = 56 px (physical cluster GroupCV & CIs)
     # =========================================================================
-    print(f"\n{'=' * 88}\n[实验 2] R_blind={LOCKED_R} px 专项消融（单目/双目 + GroupCV 无跨轨泄漏 + 双训练窗 + 解码头）\n{'=' * 88}", flush=True)
+    print(f"\n{'=' * 88}\n[实验 2] R_blind={LOCKED_R} px 专项消融（单目/双目 + 物理轨迹簇 GroupCV + 双训练窗 + 解码头）\n{'=' * 88}", flush=True)
 
     def _rec_abl(group: str, variant: str, y_true: np.ndarray, p_te: np.ndarray, p_wt: np.ndarray,
                  extra: dict | None = None):
         m = compute_metrics(p_te, y_true)
         mw = compute_metrics(p_wt, y_true)
-        ci = cluster_bootstrap_metrics(y_true, p_te, seg_te, n_boot=2000, seed=2026)
+        ci = cluster_bootstrap_metrics(y_true, p_te, clus_te, n_boot=2000, seed=2026)
         diag = compute_extended_diagnostics(ds.df_primary, y_true, p_te, ds.sides, ds.w0, ds.h0)
+        sub_sw = summarize_swallow_subsets(y_true, p_te, locked_raw2d_r56)
         print(
-            f"  [{group:<10s}] {variant:<34s} RMSE={m['RMSE']:5.2f} R2={m['R2']:+.3f} "
-            f"[{ci['R2_ci_lo']:+.3f},{ci['R2_ci_hi']:+.3f}] slope={diag['slope']:.2f} "
-            f"IntR2={diag['interior_R2']:+.3f} WT={mw['R2']:+.2f}",
+            f"  [{group:<10s}] {variant:<38s} RMSE={m['RMSE']:5.2f} (CenterMargin={sub_sw['verified_safe_RMSE']:5.2f}) "
+            f"R2={m['R2']:+.3f} [{ci['R2_ci_lo']:+.3f},{ci['R2_ci_hi']:+.3f}] WT={mw['R2']:+.2f}",
             flush=True,
         )
         row = {
+            "audit_scope": "common_stereo_t_t_minus_4",
             "group": group, "variant": variant, "r_blind_px": LOCKED_R,
+            "n_clusters_te": ci["n_clusters"],
             "RMSE": m["RMSE"], "R2": m["R2"], "r": m["r"], "AmpR": m["AmpR"],
             "R2_ci_lo": ci["R2_ci_lo"], "R2_ci_hi": ci["R2_ci_hi"],
             "RMSE_ci_lo": ci["RMSE_ci_lo"], "RMSE_ci_hi": ci["RMSE_ci_hi"],
+            "verified_safe_N": sub_sw["verified_safe_N"],
+            **{k: val for k, val in sub_sw.items() if k.startswith("footprint_")},
+            "verified_safe_RMSE": sub_sw["verified_safe_RMSE"],
+            "verified_safe_R2": sub_sw["verified_safe_R2"],
+            "unverified_N": sub_sw["unverified_N"],
+            "unverified_RMSE": sub_sw["unverified_RMSE"],
             "WT_RMSE": mw["RMSE"], "WT_R2": mw["R2"],
             **diag,
         }
@@ -403,11 +444,11 @@ def main():
         Xtr = assemble(locked_pack_14, "dino", "masked_delta", v_sides, ("L6",), "2f_causal", "train")
         Xte = assemble(locked_pack_14, "dino", "masked_delta", v_sides, ("L6",), "2f_causal", "test")
         Xwt = assemble(locked_pack_14, "dino", "masked_delta", v_sides, ("L6",), "2f_causal", "test_wt")
-        dec = GroupCVRidgeDecoder().fit(Xtr, y_tr14, seg_tr14)
+        dec = GroupCVRidgeDecoder().fit(Xtr, y_tr14, clus_tr14)
         _rec_abl("View", v_name, y_te, dec.predict(Xte), dec.predict(Xwt),
                  extra={"best_alpha": dec.info.get("best_alpha"), "val_rmse": dec.info.get("val_rmse")})
 
-    # 2b. Decoder & Inner-Val strategy ablation (Chronological vs Strict Track-Grouped 5-fold CV)
+    # 2b. Decoder & Inner-Val strategy ablation (Chronological vs seg_id vs Physical Cluster GroupCV)
     Xtr_main = assemble(locked_pack_14, "dino", "masked_delta", ("L", "R"), ("L6",), "2f_causal", "train")
     Xte_main = assemble(locked_pack_14, "dino", "masked_delta", ("L", "R"), ("L6",), "2f_causal", "test")
     Xwt_main = assemble(locked_pack_14, "dino", "masked_delta", ("L", "R"), ("L6",), "2f_causal", "test_wt")
@@ -418,14 +459,19 @@ def main():
     _rec_abl("Decoder", "D0_Ridge (chrono inner-val)", y_te, p_te_chr, p_wt_chr,
              extra={"best_alpha": dec_d0_chr.info.get("best_alpha"), "val_rmse": dec_d0_chr.info.get("val_rmse")})
 
-    dec_d0_gcv = GroupCVRidgeDecoder().fit(Xtr_main, y_tr14, seg_tr14)
+    dec_d0_seg = GroupCVRidgeDecoder().fit(Xtr_main, y_tr14, seg_tr14)
+    _rec_abl("Decoder", "D0_Ridge (5-fold seg_id GroupCV)", y_te,
+             dec_d0_seg.predict(Xte_main), dec_d0_seg.predict(Xwt_main),
+             extra={"best_alpha": dec_d0_seg.info.get("best_alpha"), "val_rmse": dec_d0_seg.info.get("val_rmse")})
+
+    dec_d0_gcv = GroupCVRidgeDecoder().fit(Xtr_main, y_tr14, clus_tr14)
     p_te_gcv = dec_d0_gcv.predict(Xte_main)
     p_wt_gcv = dec_d0_gcv.predict(Xwt_main)
-    _rec_abl("Decoder", "D0_Ridge (5-fold seg_id GroupCV)", y_te, p_te_gcv, p_wt_gcv,
+    _rec_abl("Decoder", "D0_Ridge (5-fold cluster_id GroupCV)", y_te, p_te_gcv, p_wt_gcv,
              extra={"best_alpha": dec_d0_gcv.info.get("best_alpha"), "val_rmse": dec_d0_gcv.info.get("val_rmse")})
 
-    dec_d1_gcv = GroupCVPCARidgeDecoder(k_grid=(64, 128, 256, 512)).fit(Xtr_main, y_tr14, seg_tr14)
-    _rec_abl("Decoder", f"D1_PCARidge GroupCV (k={dec_d1_gcv.info.get('best_k')})", y_te,
+    dec_d1_gcv = GroupCVPCARidgeDecoder(k_grid=(64, 128, 256, 512)).fit(Xtr_main, y_tr14, clus_tr14)
+    _rec_abl("Decoder", f"D1_PCARidge ClusterCV (k={dec_d1_gcv.info.get('best_k')})", y_te,
              dec_d1_gcv.predict(Xte_main), dec_d1_gcv.predict(Xwt_main),
              extra={"best_alpha": dec_d1_gcv.info.get("best_alpha"), "val_rmse": dec_d1_gcv.info.get("val_rmse")})
 
@@ -434,10 +480,19 @@ def main():
              dec_d2.predict(Xte_main), dec_d2.predict(Xwt_main),
              extra={"val_rmse": dec_d2.info.get("val_rmse")})
 
-    # Paired Cluster Bootstrap: DINO_L6 (GroupCV) vs Pixel_Delta (2f_causal)
-    paired_vs_pix = paired_cluster_bootstrap(y_te, p_te_gcv, locked_p_pix, seg_te, n_boot=2000, seed=2026)
+    # Same-architecture MASK_ONLY L6 (2f_causal) physical-cluster GroupCV decoder for grid coupling control
+    Xtr_mask_l6 = assemble(locked_pack_14, "dino", "mask_only", ("L", "R"), ("L6",), "2f_causal", "train")
+    Xte_mask_l6 = assemble(locked_pack_14, "dino", "mask_only", ("L", "R"), ("L6",), "2f_causal", "test")
+    Xwt_mask_l6 = assemble(locked_pack_14, "dino", "mask_only", ("L", "R"), ("L6",), "2f_causal", "test_wt")
+    dec_mask_l6 = GroupCVRidgeDecoder().fit(Xtr_mask_l6, y_tr14, clus_tr14)
+    p_te_mask_l6 = dec_mask_l6.predict(Xte_mask_l6)
+    _rec_abl("Control", "2_MASK_ONLY L6 (2f_causal, ClusterCV)", y_te, p_te_mask_l6, dec_mask_l6.predict(Xwt_mask_l6),
+             extra={"best_alpha": dec_mask_l6.info.get("best_alpha"), "val_rmse": dec_mask_l6.info.get("val_rmse")})
+
+    # Paired Cluster Bootstrap (physical particle clusters): DINO_L6 (ClusterCV) vs Pixel_Delta (2f_causal)
+    paired_vs_pix = paired_cluster_bootstrap(y_te, p_te_gcv, locked_p_pix, clus_te, n_boot=2000, seed=2026)
     print(
-        f"\n  [配对显著性检验 (K=23 独立轨迹)] DINO_L6(GroupCV) vs Pixel_Delta(2f): "
+        f"\n  [配对显著性检验 (K={paired_vs_pix['n_clusters']} 独立物理轨迹簇)] DINO_L6(ClusterCV) vs Pixel_Delta(2f): "
         f"ΔR2={paired_vs_pix['delta_R2']:+.3f} 95%CI [{paired_vs_pix['delta_R2_ci_lo']:+.3f}, {paired_vs_pix['delta_R2_ci_hi']:+.3f}] "
         f"(P>0={paired_vs_pix['p_delta_R2_gt_0']:.1%}) | "
         f"ΔRMSE={paired_vs_pix['delta_RMSE']:+.2f} mm [{paired_vs_pix['delta_RMSE_ci_lo']:+.2f}, {paired_vs_pix['delta_RMSE_ci_hi']:+.2f}]",
@@ -454,7 +509,9 @@ def main():
     Xtr_o16 = np.hstack([pack_16["offset_oracle"][(s, "train", of)] for s in ds.sides for of in ("0", "m")])
     Xte_o16 = np.hstack([pack_16["offset_oracle"][(s, "test", of)] for s in ds.sides for of in ("0", "m")])
     Xwt_o16 = np.hstack([pack_16["offset_oracle"][(s, "test_wt", of)] for s in ds.sides for of in ("0", "m")])
-    for o_name, (p_o_te, p_o_wt) in fit_eval_fair_offset_oracles(Xtr_o16, y_tr16, fr_tr16, Xte_o16, Xwt_o16).items():
+    for o_name, (p_o_te, p_o_wt) in fit_eval_fair_offset_oracles(
+        Xtr_o16, y_tr16, fr_tr16, Xte_o16, Xwt_o16, tr_groups=clus_tr16
+    ).items():
         _rec_abl("Win16to20", o_name, y_te, p_o_te, p_o_wt)
 
     for label, kind, mode, layers, temp in [
@@ -465,17 +522,20 @@ def main():
         Xtr = assemble(pack_16, kind, mode, ds.sides, layers, temp, "train")
         Xte = assemble(pack_16, kind, mode, ds.sides, layers, temp, "test")
         Xwt = assemble(pack_16, kind, mode, ds.sides, layers, temp, "test_wt")
-        dec = GroupCVRidgeDecoder().fit(Xtr, y_tr16, seg_tr16)
+        dec = GroupCVRidgeDecoder().fit(Xtr, y_tr16, clus_tr16)
         _rec_abl("Win16to20", label, y_te, dec.predict(Xte), dec.predict(Xwt),
                  extra={"best_alpha": dec.info.get("best_alpha"), "val_rmse": dec.info.get("val_rmse")})
 
     _rec_abl("Win14to20", "4_DINO_MaskedDelta L6 (2f_causal)", y_te, p_te_gcv, p_wt_gcv,
              extra={"best_alpha": dec_d0_gcv.info.get("best_alpha"), "val_rmse": dec_d0_gcv.info.get("val_rmse")})
 
-    # Persist locked R=56 GroupCV D0_Ridge model + causal BG14 + test predictions
+    # Persist locked R=56 ClusterCV D0_Ridge model + MASK_ONLY control weights + sample identity keys
     st = dec_d0_gcv._state
+    st_m = dec_mask_l6._state
+    r56_subsets = summarize_swallow_subsets(y_te, p_te_gcv, locked_raw2d_r56)
     np.savez_compressed(
         OUT_DIR / "locked_model_r56.npz",
+        input_digest=locked_inputs(ds, (0, ds.dt_frames)),
         r_blind=np.int32(LOCKED_R),
         crop_sz=np.int32(CROP_SZ),
         dt_frames=np.int32(ds.dt_frames),
@@ -485,6 +545,12 @@ def main():
         active=st["active"].detach().cpu().numpy().astype(np.float32),
         ym=np.float32(st["ym"].detach().cpu().item()),
         alpha=np.float32(st["alpha"]),
+        mask_w=st_m["w"].detach().cpu().numpy().astype(np.float32),
+        mask_mu=st_m["mu"].detach().cpu().numpy().astype(np.float32),
+        mask_sd_safe=st_m["sd_safe"].detach().cpu().numpy().astype(np.float32),
+        mask_active=st_m["active"].detach().cpu().numpy().astype(np.float32),
+        mask_ym=np.float32(st_m["ym"].detach().cpu().item()),
+        mask_alpha=np.float32(st_m["alpha"]),
         bg_L=bgs_14["L"][0].astype(np.float32),
         dscale_L=np.float32(bgs_14["L"][1]),
         bg_R=bgs_14["R"][0].astype(np.float32),
@@ -492,12 +558,18 @@ def main():
         test_frame=ds.df_primary["frame"].to_numpy(np.int32),
         test_t_s=ds.df_primary["t_s"].to_numpy(np.float64),
         test_seg_id=seg_te.astype(np.int32),
+        test_cluster_id=clus_te.astype(np.int32),
         test_u_mm=ds.df_primary["u_mm"].to_numpy(np.float64),
         test_v_mm=ds.df_primary["v_mm"].to_numpy(np.float64),
         test_eta_true=y_te.astype(np.float64),
         test_eta_pred=p_te_gcv.astype(np.float64),
+        test_eta_mask_pred=p_te_mask_l6.astype(np.float64),
         test_eta_wt=p_wt_gcv.astype(np.float64),
         test_eta_pix=locked_p_pix.astype(np.float64),
+        test_footprint_pass=locked_raw2d_r56["mask_footprint_pass"],
+        test_footprint_breach=locked_raw2d_r56["mask_footprint_breach"],
+        test_footprint_unknown=locked_raw2d_r56["mask_footprint_unknown"],
+        test_verified_safe_mask=locked_raw2d_r56["mask_verified_safe"],
         test_ring_mask_frac=np.mean([locked_pack_14["ring_mask_frac"][(s, "test")] for s in ds.sides], axis=0),
     )
 
@@ -505,22 +577,28 @@ def main():
     pd.DataFrame(ablation_rows).to_csv(OUT_DIR / "sustech_r56_ablations.csv", index=False)
     (OUT_DIR / "study_meta.json").write_text(
         json.dumps({
-            "version": "v2_reviewer_hardened",
+            "screening": "verified_safe = center margin only; footprint = observed dilated component, both views",
+            "version": "v4_component_screen_and_raw2d_multiframe_audit",
             "radii": list(RADII),
             "locked_r": LOCKED_R,
             "crop_sz": CROP_SZ,
             "sustech_halo_px": SUSTECH_HALO_PX,
             "n_train_14": len(y_tr14),
-            "n_train_14_tracks": int(pd.Series(seg_tr14).nunique()),
+            "n_train_14_segments": int(pd.Series(seg_tr14).nunique()),
+            "n_train_14_clusters": int(pd.Series(clus_tr14).nunique()),
             "n_train_16": len(y_tr16),
+            "n_train_16_segments": int(pd.Series(seg_tr16).nunique()),
+            "n_train_16_clusters": int(pd.Series(clus_tr16).nunique()),
             "n_test": len(y_te),
-            "n_test_tracks": int(pd.Series(seg_te).nunique()),
+            "n_test_segments": int(pd.Series(seg_te).nunique()),
+            "n_test_clusters": int(pd.Series(clus_te).nunique()),
+            "r56_raw2d_2frame_subsets": r56_subsets,
             "paired_dino_vs_pixel_r56": paired_vs_pix,
             "elapsed_s": round(time.time() - t_start, 1),
         }, indent=2),
         encoding="utf-8",
     )
-    print(f"\n[完成] SUSTech 严谨版 v2 主研究全部完成，总耗时 {time.time() - t_start:.1f}s -> {OUT_DIR}", flush=True)
+    print(f"\n[完成] SUSTech 严谨版 v4 主研究全部完成，总耗时 {time.time() - t_start:.1f}s -> {OUT_DIR}", flush=True)
 
 
 if __name__ == "__main__":

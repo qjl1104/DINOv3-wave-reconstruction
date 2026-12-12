@@ -14,6 +14,7 @@ import argparse
 import ast
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -32,7 +33,7 @@ FORBIDDEN_EXTENSIONS = {
     ".pkl", ".pt", ".pth", ".npz", ".npy", ".safetensors", ".onnx",
     ".bmp", ".mp4", ".avi", ".zip", ".tar", ".gz", ".rar", ".7z",
 }
-MIN_EXPECTED_TESTS = 43
+MIN_EXPECTED_TESTS = {"particle_processing": 24, "wave_modeling": 15, "visual_wave": 26, "DINOv3": 7}
 
 # 已知安全的静态检查豁免项：(相对路径, 规则码, 符号片段)
 # run_benchmarks.py:540 因外层循环末尾 `del dino, pix` 触发 ruff F821 保守假阳性（同步调用发生在 del 之前）
@@ -62,13 +63,29 @@ CORE_RUFF_TARGETS = [
     "particle_processing/thin_density_sweep.py",
     "particle_processing/thin_tracks_density_sweep.py",
     "particle_processing/track_sustech_markers.py",
+    "particle_processing/reconstruct_sustech_tracks.py",
     "particle_processing/test_stereo_regressions.py",
 ]
 
 
 def _git_lines(*args: str) -> list[str]:
-    out = subprocess.check_output(["git", *args], cwd=ROOT, text=True, encoding="utf-8", errors="replace")
-    return [line.strip() for line in out.splitlines() if line.strip()]
+    out = subprocess.check_output(["git", args[0], "-z", *args[1:]], cwd=ROOT)
+    return [os.fsdecode(path) for path in out.split(b"\0") if path]
+
+
+def _index_blob(rel: str) -> bytes:
+    return subprocess.check_output(["git", "cat-file", "blob", f":{rel}"], cwd=ROOT)
+
+
+def _index_sizes(paths):
+    if not paths:
+        return {}
+    names = b"".join(os.fsencode(":" + p) + b"\0" for p in paths)
+    values = subprocess.check_output(["git", "cat-file", "-z", "--batch-check=%(objectsize)"],
+                                     input=names, cwd=ROOT).splitlines()
+    if len(values) != len(paths) or any(not item.isdigit() for item in values):
+        raise RuntimeError("无法读取完整暂存对象列表")
+    return dict(zip(paths, map(int, values)))
 
 
 def check_git_hygiene(staged_only: bool) -> list[str]:
@@ -88,15 +105,16 @@ def check_git_hygiene(staged_only: bool) -> list[str]:
     if "scripts/snapshots_manifest.json" in deleted:
         errors.append("禁止删除定稿快照指纹账本 scripts/snapshots_manifest.json")
 
-    candidates = staged if staged_only else list(dict.fromkeys(staged + _git_lines("diff", "--name-only", "--diff-filter=ACMR")))
-    for rel in candidates:
-        p = ROOT / rel
-        if not p.is_file():
-            continue
-        ext = p.suffix.lower()
+    candidates = _index_sizes(staged)
+    if not staged_only:
+        for rel in _git_lines("diff", "--name-only", "--diff-filter=ACMR"):
+            p = ROOT / rel
+            if p.is_file():
+                candidates[rel] = max(p.stat().st_size, candidates.get(rel, 0))
+    for rel, size in candidates.items():
+        ext = Path(rel).suffix.lower()
         if ext in FORBIDDEN_EXTENSIONS:
             errors.append(f"禁止提交二进制/实验产物文件: {rel} (后缀 {ext})")
-        size = p.stat().st_size
         if size > MAX_STAGED_BYTES:
             errors.append(f"暂存文件超过 2 MB 上限 ({size / (1024 * 1024):.2f} MB): {rel}")
     return errors
@@ -117,17 +135,22 @@ def check_static_errors(staged_only: bool) -> tuple[str, list[str]]:
 
     tracked_py = _git_lines("ls-files", "*.py")
     staged_py = [f for f in _git_lines("diff", "--cached", "--name-only", "--diff-filter=ACMR") if f.endswith(".py")]
-    modified_py = [f for f in _git_lines("diff", "--name-only", "--diff-filter=ACMR") if f.endswith(".py")]
-    ast_targets = list(dict.fromkeys((staged_py if staged_only and staged_py else tracked_py) + staged_py + modified_py))
+    modified_py = [f for f in _git_lines("diff", "--name-only") if f.endswith(".py")]
+    ast_targets = staged_py if staged_only else tracked_py
+    if staged_only and modified_py:
+        print("[提示] 存在未暂存 Python 修改，回归测试和 Ruff 使用工作树，暂存内容另查 AST。")
+        partial = sorted(set(staged_py).intersection(modified_py))
+        if partial:
+            print("[提示] 部分暂存，两个版本不同：" + ", ".join(partial))
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", SyntaxWarning)
         for rel in ast_targets:
             p = ROOT / rel
-            if not p.is_file():
+            if not staged_only and not p.is_file():
                 continue
             try:
-                ast.parse(p.read_bytes(), filename=rel)
+                ast.parse(_index_blob(rel) if staged_only else p.read_bytes(), filename=rel)
             except SyntaxError as exc:
                 errors.append(f"[语法错误] {rel}:{exc.lineno}:{exc.offset}: {exc.msg}")
 
@@ -170,14 +193,23 @@ def check_static_errors(staged_only: bool) -> tuple[str, list[str]]:
     return f"AST ({len(ast_targets)} 文件) + Ruff 致命规则", errors
 
 
+def suite_errors(counts):
+    return [f"[单测缺失: {name}] 实际 {counts.get(name, 0)} < 期望下限 {minimum}"
+            for name, minimum in MIN_EXPECTED_TESTS.items() if counts.get(name, 0) < minimum]
+
+
 def run_regression_tests() -> tuple[int, list[str]]:
     """并行隔离运行 4 个模块的回归测试套件。"""
-    suites = [
-        ("particle_processing", [sys.executable, "-m", "unittest", "discover", "-s", "particle_processing", "-p", "test_*.py"]),
-        ("wave_modeling", [sys.executable, "-m", "unittest", "discover", "-s", "wave_modeling", "-p", "test_*.py"]),
-        ("visual_wave", [sys.executable, "-m", "unittest", "wave_modeling.visual_wave.test_benchmark_geometry"]),
-        ("DINOv3", [sys.executable, "-m", "unittest", "DINOv3.test_track_descriptor_cache", "DINOv3._test_dense_cache"]),
-    ]
+    # Each directory owns only its immediate files. Recursive discovery from
+    # wave_modeling also loads the entire visual_wave suite a second time.
+    suites = []
+    for folder in ("particle_processing", "wave_modeling", "wave_modeling/visual_wave", "DINOv3"):
+        modules = sorted((ROOT / folder).glob("test_*.py"))
+        if folder == "DINOv3":
+            modules.append(ROOT / folder / "_test_dense_cache.py")
+        if modules:
+            names = [".".join(path.relative_to(ROOT).with_suffix("").parts) for path in modules]
+            suites.append((Path(folder).name, [sys.executable, "-m", "unittest", *names]))
     env = dict(
         os.environ,
         PYTHONIOENCODING="utf-8",
@@ -191,21 +223,26 @@ def run_regression_tests() -> tuple[int, list[str]]:
         count = int(m.group(1)) if m else 0
         return name, proc.returncode, count, combined.strip()
 
-    total_count = 0
+    counts = {}
     errors: list[str] = []
-    with ThreadPoolExecutor(max_workers=len(suites)) as pool:
+    with ThreadPoolExecutor(max_workers=max(len(suites), 1)) as pool:
         futures = [pool.submit(_run_one, name, cmd) for name, cmd in suites]
         for fut in as_completed(futures):
             name, code, count, output = fut.result()
-            total_count += count
+            counts[name] = count
             if code != 0:
                 errors.append(f"[单测失败: {name}]\n{output}")
             elif count == 0:
                 errors.append(f"[单测空跑: {name}] 未发现任何可执行测试用例")
 
-    if not errors and total_count < MIN_EXPECTED_TESTS:
-        errors.append(f"回归测试用例总数异常减少：实际 {total_count} < 期望下限 {MIN_EXPECTED_TESTS}")
-    return total_count, errors
+    print("  " + " | ".join(f"{k}={counts.get(k, 0)}" for k in MIN_EXPECTED_TESTS))
+    return sum(counts.values()), errors + suite_errors(counts)
+
+
+def metric_errors(checks):
+    return [f"[金标准漂移] {label}: 实际={actual}, 定稿期望={expected} (±{tol})"
+            for label, actual, expected, tol in checks
+            if not math.isfinite(actual) or abs(actual - expected) > tol]
 
 
 def check_golden_metrics() -> tuple[str, list[str]]:
@@ -254,12 +291,15 @@ def check_golden_metrics() -> tuple[str, list[str]]:
     peak_rate = float(np.mean(np.abs(pk_f_arr - F_WAVE) < 0.1))
 
     cs = compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP)
+    if not cs["ok"]:
+        return "相速不可辨识", [f"定稿互谱失败: {cs.get('reason', 'unknown')}"]
     eul = cs["euler"]
 
     checks = [
         ("合格片段数(≥30帧)", len(series), 936, 0),
         ("3D总点数", len(allpts), 375148, 0),
-        ("长片段数(≥100帧)", len(pk_f_arr), 427, 0),
+        ("有效观测≥100次", sum(len(s) >= 100 for s in series), 419, 0),
+        ("补帧跨度≥100帧", len(pk_f_arr), 427, 0),
         ("主峰命中率", peak_rate, 1.0, 1e-9),
         ("去偏 η std (mm)", float(allpts[:, 2].std()), 28.79, 0.03),
         ("轨迹间偏移 std (mm)", float(offsets.std()), 12.1, 0.1),
@@ -271,10 +311,7 @@ def check_golden_metrics() -> tuple[str, list[str]]:
         ("拉格朗日主频 f_L (Hz)", float(cs["f_L"]), 0.7833, 0.0002),
         ("漂移速度 U (mm/s)", float(eul["U_drift"]), 15.8, 0.15),
     ]
-    errors: list[str] = []
-    for label, actual, expected, tol in checks:
-        if abs(actual - expected) > tol:
-            errors.append(f"[金标准漂移] {label}: 实际={actual}, 定稿期望={expected} (±{tol})")
+    errors = metric_errors(checks)
 
     summary = (
         f"936段/375148点 | c_E={cs['c_E']:.2f} mm/s | f_E={eul['f_E']:.4f} Hz | "

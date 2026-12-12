@@ -20,7 +20,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
-from archive_pairs import save_pair, sidecar_path
+from archive_pairs import save_pair, sidecar_path, writer_lock
 import rematch_rectified as rr  # noqa: E402
 import rematch_dino_common as dc  # noqa: E402
 import __main__  # noqa: E402
@@ -76,6 +76,7 @@ def main():
         desc_l = pos[2] if len(pos) > 2 else os.path.join(ROOT, "DINOv3/desc_v2tracks_left.pkl")
         desc_r = pos[3] if len(pos) > 3 else os.path.join(ROOT, "DINOv3/desc_v2tracks_right.pkl")
         out_pkl = pos[4] if len(pos) > 4 else OUT_PKL
+    hashes = rr.dy_input_hashes(traj_l, traj_r, CALIB)
     with open(traj_l, "rb") as f:
         raw_left = pickle.load(f)
     with open(traj_r, "rb") as f:
@@ -141,7 +142,13 @@ def main():
             int(getattr(raw_right[j], "orig_id", raw_right[j].id)))
            for (i, j, _st), ok in zip(pairs, keep_mask) if ok]
     ids_pkl = sidecar_path(out_pkl, "_ids")
-    save_pair(out_pkl, "_ids", kept, ids)
+    accepted = [pair for pair, ok in zip(pairs, keep_mask) if ok]
+    residuals = rr.point_residuals(kept, accepted, raw_left, raw_right, rr.LAST_DY0_CURVE)
+    if hashes != rr.dy_input_hashes(traj_l, traj_r, CALIB):
+        raise RuntimeError("Stereo inputs changed during matching")
+    with writer_lock(out_pkl):
+        save_pair(out_pkl, "_ids", kept, ids)
+        rr.save_point_residuals(out_pkl, residuals, hashes)
     print(f"[输出] {out_pkl}")
     print(f"[输出] {ids_pkl}（{len(ids)} 条片段 ID，左原始轨迹 {len({a for a, _ in ids})} 条）")
 

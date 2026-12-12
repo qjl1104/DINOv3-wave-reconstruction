@@ -8,10 +8,10 @@ Fixes two major flaws identified in self-review:
 2. Mathematical zero-bias guarantee: standard RidgeDecoder subtracts training feature
    mean ``mu`` and adds intercept ``ym``, so X=0 does NOT strictly yield 0 unless the
    training window happens to average to zero. We introduce ``ZeroInterceptRidgeDecoder``
-   (RMS-only scaling, zero intercept, 5-fold seg_id GroupCV) which guarantees
+   (RMS-only scaling, zero intercept, 5-fold cluster GroupCV) which guarantees
    ``f(t) == f(t - lag) => X == 0 => y_hat === 0.000 mm`` identically.
 
-Outputs saved exclusively to ``outputs/blind_hole_study/zerodc_multilag_*`` and
+Use --output-dir for tables and
 ``locked_model_zerodc.npz``.
 """
 from __future__ import annotations
@@ -49,15 +49,21 @@ from wave_modeling.visual_wave.blind_hole_core import (  # noqa: E402
     GPUPixelStatsExtractor,
     GroupCVRidgeDecoder,
     ZeroInterceptRidgeDecoder,
+    audit_sustech_raw2d_multiframe,
+    attach_sustech_footprints,
+    study_output_dir,
+    locked_inputs,
     build_sustech_full_lookup,
     cluster_bootstrap_metrics,
     compute_extended_diagnostics,
     fit_bg_from_cache,
+    load_sustech_raw2d_and_clusters,
     make_hole_and_ring_masks,
+    map_sustech_clusters,
+    summarize_swallow_subsets,
 )
 from wave_modeling.visual_wave.run_blind_hole_study import preload_sustech_frames  # noqa: E402
 
-OUT_DIR = PKG_DIR / "outputs" / "blind_hole_study"
 RADII_SCHEMEA = (56, 72, 88)
 LAGS = (4, 8, 12, 16)
 OFFSETS = (0, 4, 8, 12, 16)
@@ -249,10 +255,12 @@ def build_design(
 
 
 def main():
+    OUT_DIR = study_output_dir("locked_model_zerodc.npz", "zerodc_multilag_summary.csv", "zerodc_multilag_traces.npz", "zerodc_multilag_meta.json")
     t0 = time.time()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     ds = SUSTech1123Adapter()
     full_lookup = build_sustech_full_lookup(ds)
+    raw2d_pack = load_sustech_raw2d_and_clusters(ds)
 
     stereo_ref = fit_training_plane_wave(ds.df_tr14)
     du, dv = stereo_ref["dir_u"], stereo_ref["dir_v"]
@@ -289,8 +297,10 @@ def main():
 
     print(f"[预载] 缓存 {len(needed_frs)} 对 SUSTech 原片与原生掩膜 (R={RADII_SCHEMEA}, lags={LAGS})...", flush=True)
     raw_cache, mask_cache = preload_sustech_frames(ds, sorted(needed_frs), SUSTECH_1123_MASK)
+    attach_sustech_footprints(ds, raw2d_pack, pd.concat([ds.df_tr14, ds.df_primary]),
+                              (0,), frames=needed_frs, raw_cache=raw_cache)
     bgs = {s: fit_bg_from_cache(raw_cache, mask_cache, s, ds.df_tr14["frame"].unique()) for s in ds.sides}
-    print(f"  完成 ({time.time() - t0:.1f}s) | still={len(still_frs)} frs (0.4-3.8s), wave={len(wave_frs)} frs", flush=True)
+    print(f"  完成 ({time.time() - t0:.1f}s) | still={len(still_frs)} frs ({still_t[0]:.2f}-{still_t[-1]:.2f}s), wave={len(wave_frs)} frs", flush=True)
 
     extractor = StreamingDinoExtractor()
     runner = CropDinoRunner(extractor, layers=("L6",))
@@ -300,6 +310,13 @@ def main():
     fr_tr = ds.df_tr14["frame"].to_numpy(int)
     seg_tr = ds.df_tr14["seg_id"].to_numpy(int)
     seg_te = ds.df_primary["seg_id"].to_numpy(int)
+    clus_tr = map_sustech_clusters(ds.df_tr14, raw2d_pack)
+    clus_te = map_sustech_clusters(ds.df_primary, raw2d_pack)
+    print(
+        f"[轨迹簇并查集] tr14: {len(np.unique(seg_tr))} 段 -> {len(np.unique(clus_tr))} 物理簇 | "
+        f"test: {len(np.unique(seg_te))} 段 -> {len(np.unique(clus_te))} 物理簇",
+        flush=True,
+    )
 
     splits = {
         "train": (ds.df_tr14, None),
@@ -310,6 +327,8 @@ def main():
     rows: list[dict] = []
     saved_traces: dict[str, np.ndarray] = {}
     saved_models: dict[str, dict] = {}
+    saved_mask_models: dict[str, dict] = {}
+    raw2d_subset_meta: dict[str, dict] = {}
 
     for r_blind in RADII_SCHEMEA:
         t_r = time.time()
@@ -323,13 +342,25 @@ def main():
 
         sw_tr = {lg: compute_multilag_swallow(ds.df_tr14, full_lookup, ds.sides, r_blind, lg) for lg in LAGS}
         sw_te = {lg: compute_multilag_swallow(ds.df_primary, full_lookup, ds.sides, r_blind, lg) for lg in LAGS}
-        print(f"\n{'=' * 112}\n[方案 A v2 | R_blind = {r_blind:2d} px ({time.time() - t_r:.1f}s)]", flush=True)
-        for lg in LAGS:
-            print(
-                f"  lag={lg:2d} 吞没审计 | Train <R:{sw_tr[lg]['in_hole']:6.1%} (halo:{sw_tr[lg]['safe']:6.1%}, max={sw_tr[lg]['max']:5.1f}) "
-                f"| Test <R:{sw_te[lg]['in_hole']:6.1%} (halo:{sw_te[lg]['safe']:6.1%}, max={sw_te[lg]['max']:5.1f})",
-                flush=True,
+        raw2d_by_lags_tr: dict[tuple[int, ...], dict] = {}
+        raw2d_by_lags_te: dict[tuple[int, ...], dict] = {}
+        for lg_set in ((4,), (4, 8), (4, 8, 12), (4, 8, 12, 16)):
+            offs_all = (0,) + lg_set
+            raw2d_by_lags_tr[lg_set] = audit_sustech_raw2d_multiframe(
+                ds.df_tr14, ds.w0, ds.h0, raw2d_pack, r_blind, offsets=offs_all, halo_px=SUSTECH_HALO_PX
             )
+            raw2d_by_lags_te[lg_set] = audit_sustech_raw2d_multiframe(
+                ds.df_primary, ds.w0, ds.h0, raw2d_pack, r_blind, offsets=offs_all, halo_px=SUSTECH_HALO_PX
+            )
+
+        r5_te = raw2d_by_lags_te[(4, 8, 12, 16)]
+        print(
+            f"\n{'=' * 112}\n[方案 A v4 | R_blind = {r_blind:2d} px ({time.time() - t_r:.1f}s)] "
+            f"Raw2D 5-frame (0,4,8,12,16) Test: center_margin={r5_te['n_verified_safe']}/{r5_te['n_total']} "
+            f"({r5_te['frac_verified_safe_total']:.1%}), breach={r5_te['n_halo_breach']}, "
+            f"unverified={r5_te['n_unverified_missing']}",
+            flush=True,
+        )
         print("=" * 112, flush=True)
 
         # (label, kind, mode, sides, inc_f0, lags, solver_kind)
@@ -357,9 +388,9 @@ def main():
             Xwv = build_design(pack, kind, mode, sides, inc_f0, lags, "wave_line")
 
             if solver == "strict_zero":
-                dec = ZeroInterceptRidgeDecoder().fit(Xtr, y_tr, seg_tr)
+                dec = ZeroInterceptRidgeDecoder().fit(Xtr, y_tr, clus_tr)
             elif solver == "group_cv":
-                dec = GroupCVRidgeDecoder().fit(Xtr, y_tr, seg_tr)
+                dec = GroupCVRidgeDecoder().fit(Xtr, y_tr, clus_tr)
             else:
                 dec = RidgeDecoder().fit(Xtr, y_tr, fr_tr)
 
@@ -372,7 +403,7 @@ def main():
             m = compute_metrics(p_te, y_te)
             mw = compute_metrics(p_wt, y_te)
             ml = compute_metrics(p_te[low_mask], y_te[low_mask])
-            ci = cluster_bootstrap_metrics(y_te, p_te, seg_te, n_boot=2000, seed=2026)
+            ci = cluster_bootstrap_metrics(y_te, p_te, clus_te, n_boot=2000, seed=2026)
             diag = compute_extended_diagnostics(ds.df_primary, y_te, p_te, ds.sides, ds.w0, ds.h0)
             st_mean = float(H_st.mean())
             st_std = float(np.median(H_st.std(axis=0)))
@@ -381,12 +412,16 @@ def main():
             snr = float(wv_std / max(st_std, 1e-6))
             phys = analyze_hovmoller_physics(H_wv, s_mm / 1000.0, wave_t)
             max_lg = max(lags)
+            lg_key = tuple(int(x) for x in lags)
+            aud_tr = raw2d_by_lags_tr[lg_key]
+            aud_te = raw2d_by_lags_te[lg_key]
+            sub_sw = summarize_swallow_subsets(y_te, p_te, aud_te)
 
             print(
-                f"  R={r_blind:2d} {label:<42s} | Test={m['RMSE']:5.2f} R2={m['R2']:+.3f} "
+                f"  R={r_blind:2d} {label:<42s} | All={m['RMSE']:5.2f} (CenterMargin={sub_sw['verified_safe_RMSE']:5.2f}, "
+                f"{sub_sw['verified_safe_N']}/{sub_sw['all_N']}) R2={m['R2']:+.3f} "
                 f"[{ci['R2_ci_lo']:+.2f},{ci['R2_ci_hi']:+.2f}] WT={mw['R2']:+.2f} "
-                f"| Still mean={st_mean:+5.2f} RMSE0={st_rmse0:4.2f} (X=0:{exact_zero_pred:+.2f}) "
-                f"| sw_te={sw_te[max_lg]['in_hole']:.0%}",
+                f"| Still RMSE0={st_rmse0:4.2f}",
                 flush=True,
             )
 
@@ -397,10 +432,25 @@ def main():
                 "kind": kind, "mode": mode, "sides": "+".join(sides),
                 "include_f0": inc_f0, "lags": ",".join(map(str, lags)),
                 "max_lag": max_lg,
-                "train_maxlag_in_hole": sw_tr[max_lg]["in_hole"],
-                "train_maxlag_safe": sw_tr[max_lg]["safe"],
-                "test_maxlag_in_hole": sw_te[max_lg]["in_hole"],
-                "test_maxlag_safe": sw_te[max_lg]["safe"],
+                "n_clusters_te": ci["n_clusters"],
+                "reprojection_train_maxlag_in_hole": sw_tr[max_lg]["in_hole"],
+                "reprojection_train_maxlag_safe": sw_tr[max_lg]["safe"],
+                "reprojection_test_maxlag_in_hole": sw_te[max_lg]["in_hole"],
+                "reprojection_test_maxlag_safe": sw_te[max_lg]["safe"],
+                "train_raw2d_verified_safe_frac": aud_tr["frac_verified_safe_total"],
+                "raw2d_verified_safe_N": sub_sw["verified_safe_N"],
+                "raw2d_halo_breach_N": sub_sw["halo_breach_N"],
+                "raw2d_unverified_N": sub_sw["unverified_N"],
+                "raw2d_frac_verified_safe_total": aud_te["frac_verified_safe_total"],
+                "raw2d_frac_halo_breach_total": aud_te["frac_halo_breach_total"],
+                "raw2d_frac_unverified_total": aud_te["frac_unverified_total"],
+                **{k: val for k, val in sub_sw.items() if k.startswith("footprint_")},
+                "verified_safe_RMSE": sub_sw["verified_safe_RMSE"],
+                "verified_safe_R2": sub_sw["verified_safe_R2"],
+                "halo_breach_RMSE": sub_sw["halo_breach_RMSE"],
+                "halo_breach_R2": sub_sw["halo_breach_R2"],
+                "unverified_RMSE": sub_sw["unverified_RMSE"],
+                "unverified_R2": sub_sw["unverified_R2"],
                 "RMSE": m["RMSE"], "R2": m["R2"], "r": m["r"], "AmpR": m["AmpR"],
                 "R2_ci_lo": ci["R2_ci_lo"], "R2_ci_hi": ci["R2_ci_hi"],
                 "RMSE_ci_lo": ci["RMSE_ci_lo"], "RMSE_ci_hi": ci["RMSE_ci_hi"],
@@ -419,10 +469,23 @@ def main():
                 saved_traces["H_still_R56_f0"] = H_st.astype(np.float32)
                 saved_traces["H_wave_R56_f0"] = H_wv.astype(np.float32)
                 saved_traces["pred_te_R56_f0"] = p_te.astype(np.float32)
+            if label == "0_MASK_ONLY StrictZeroDC (4,8,12,16)":
+                st_m = dec._state
+                saved_mask_models[f"R{r_blind}"] = {
+                    "w": st_m["w"].detach().cpu().numpy().astype(np.float32),
+                    "rms_safe": st_m["rms_safe"].detach().cpu().numpy().astype(np.float32),
+                    "active": st_m["active"].detach().cpu().numpy().astype(np.float32),
+                    "alpha": float(st_m["alpha"]),
+                    "pred_te": p_te.astype(np.float32),
+                }
             if label == "2_DINO FixedBG StrictZeroDC (4,8,12,16)":
                 saved_traces[f"H_still_R{r_blind}_strict"] = H_st.astype(np.float32)
                 saved_traces[f"H_wave_R{r_blind}_strict"] = H_wv.astype(np.float32)
                 saved_traces[f"pred_te_R{r_blind}_strict"] = p_te.astype(np.float32)
+                saved_traces[f"verified_safe_mask_R{r_blind}_strict"] = aud_te["mask_verified_safe"]
+                for status in ("pass", "breach", "unknown"):
+                    saved_traces[f"footprint_{status}_R{r_blind}_strict"] = aud_te[f"mask_footprint_{status}"]
+                raw2d_subset_meta[f"R{r_blind}_strict_5frame"] = sub_sw
                 st = dec._state
                 saved_models[f"R{r_blind}"] = {
                     "r_blind": r_blind,
@@ -442,12 +505,18 @@ def main():
         if runner.ext.device.type == "cuda":
             torch.cuda.empty_cache()
 
-    # Persist R=88 (near-zero-drift) and R=56 StrictZeroDC models for dense evaluation
+    # Persist R=88 & R=56 StrictZeroDC models + MASK_ONLY control weights + test sample identity keys
     model_payload = {
         "bg_L": bgs["L"][0].astype(np.float32),
         "dscale_L": np.float32(bgs["L"][1]),
         "bg_R": bgs["R"][0].astype(np.float32),
         "dscale_R": np.float32(bgs["R"][1]),
+        "test_frame": ds.df_primary["frame"].to_numpy(np.int32),
+        "test_seg_id": seg_te.astype(np.int32),
+        "test_cluster_id": clus_te.astype(np.int32),
+        "test_u_mm": ds.df_primary["u_mm"].to_numpy(np.float64),
+        "test_v_mm": ds.df_primary["v_mm"].to_numpy(np.float64),
+        "test_eta_true": y_te.astype(np.float64),
     }
     for k_tag, md in saved_models.items():
         model_payload[f"{k_tag}_r_blind"] = np.int32(md["r_blind"])
@@ -456,26 +525,43 @@ def main():
         model_payload[f"{k_tag}_rms_safe"] = md["rms_safe"]
         model_payload[f"{k_tag}_active"] = md["active"]
         model_payload[f"{k_tag}_alpha"] = np.float32(md["alpha"])
+    for k_tag, mmd in saved_mask_models.items():
+        model_payload[f"{k_tag}_mask_w"] = mmd["w"]
+        model_payload[f"{k_tag}_mask_rms_safe"] = mmd["rms_safe"]
+        model_payload[f"{k_tag}_mask_active"] = mmd["active"]
+        model_payload[f"{k_tag}_mask_alpha"] = np.float32(mmd["alpha"])
+        model_payload[f"{k_tag}_mask_pred_te"] = mmd["pred_te"]
+    model_payload["input_digest"] = locked_inputs(ds, (0, *LAGS))
     np.savez_compressed(OUT_DIR / "locked_model_zerodc.npz", **model_payload)
 
     np.savez_compressed(
         OUT_DIR / "zerodc_multilag_traces.npz",
+        input_digest=model_payload["input_digest"],
         s_mm=s_mm, still_t=still_t, wave_t=wave_t,
         y_te=y_te.astype(np.float32), te_t=ds.df_primary["t_s"].to_numpy(np.float32),
+        test_frame=ds.df_primary["frame"].to_numpy(np.int32),
+        test_seg_id=seg_te.astype(np.int32),
+        test_cluster_id=clus_te.astype(np.int32),
+        test_u_mm=ds.df_primary["u_mm"].to_numpy(np.float64),
+        test_v_mm=ds.df_primary["v_mm"].to_numpy(np.float64),
         **saved_traces,
     )
     (OUT_DIR / "zerodc_multilag_meta.json").write_text(
         json.dumps({
-            "version": "v2_strict_zero_intercept_and_radius_audit",
+            "screening": "verified_safe = center margin only; footprint = observed dilated component, both views",
+            "version": "v4_component_screen_and_5frame_raw2d_audit",
             "radii": list(RADII_SCHEMEA),
             "lags": list(LAGS),
             "sustech_halo_px": SUSTECH_HALO_PX,
+            "n_train_clusters": int(len(np.unique(clus_tr))),
+            "n_test_clusters": int(len(np.unique(clus_te))),
+            "raw2d_5frame_subsets": raw2d_subset_meta,
             "stereo_ref": stereo_ref,
             "elapsed_s": round(time.time() - t0, 1),
         }, indent=2),
         encoding="utf-8",
     )
-    print(f"\n[完成] 方案 A v2 总耗时 {time.time() - t0:.1f}s -> {OUT_DIR / 'zerodc_multilag_summary.csv'}", flush=True)
+    print(f"\n[完成] 方案 A v4 总耗时 {time.time() - t0:.1f}s -> {OUT_DIR / 'zerodc_multilag_summary.csv'}", flush=True)
 
 
 if __name__ == "__main__":

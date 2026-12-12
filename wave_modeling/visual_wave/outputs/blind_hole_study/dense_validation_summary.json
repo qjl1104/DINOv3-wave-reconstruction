@@ -46,14 +46,30 @@
       "spatial_mean_rms_mm": 14.677887916564941,
       "fs_hz": 25.000000000000533
     },
-    "empty_gap_20_26s": {
+    "unlabeled_sparse_gap_20_26s": {
       "f_vis_hz": 1.509104426055078,
       "k_rad_m": 6.868778441579481,
       "lambda_vis_m": 0.9147456655676847,
       "c_vis_m_s": 1.380446732622891,
       "phase_line_r2": 0.9961786608371139,
       "spatial_mean_rms_mm": 19.75702667236328,
-      "fs_hz": 25.000000000000533
+      "fs_hz": 25.000000000000533,
+      "n_sampled_frames": 150,
+      "n_frames_with_reliable_stereo_pts": 55,
+      "n_reliable_stereo_pts": 102,
+      "n_zero_track_all25gauges_frames_in_gap": 0,
+      "frac_zero_raw2d_track_cells_in_gap": 0.05946666666666667
+    },
+    "verified_zero_track_subset": {
+      "n_total_wave_cells": 10150,
+      "n_zero_raw2d_track_cells": 225,
+      "frac_zero_raw2d_track_cells": 0.022167487684729065,
+      "n_zero_track_all25gauges_frames": 0,
+      "n_zero_track_and_zero_brightmask_cells": 0,
+      "frac_zero_track_and_zero_brightmask_cells": 0.0,
+      "zero_track_cell_rms_mm": 17.399137496948242,
+      "zero_track_and_brightmask_cell_rms_mm": NaN,
+      "zero_track_demod_f_hz": 1.483
     },
     "test_window_26_36s": {
       "f_vis_hz": 1.369906286469127,
@@ -76,5 +92,5 @@
     "fr2_gt_rmse_mm": 9.795348266463806,
     "n_valid_nodes": 675
   },
-  "elapsed_s": 58.5
+  "elapsed_s": 56.5
 }

@@ -23,9 +23,18 @@
   → 波成分场（欧拉主频 0.7896Hz，最小二乘中心振幅 39.2mm/理论 40，覆盖区 rms 27.8mm）
 ```
 
+### 2026-12-12 修订与复测
+
+上图保留 12 月 9 日定稿的数值。12 月 12 日复测写入本机独立目录 `wave_modeling/real_run/recheck_20261212/`。旧模型仍能用于只读核验。生产缓存新增训练配置和滤波版本约束，旧产物下次运行生产入口时会触发重算。运行生产入口前请按项目约定备份。
+
+- **帧与匹配**　检测、跟踪和调试台按左右图像文件末尾的数字编号排序。混合后缀逐帧处理，重号、缺帧、双侧编号不一致都会报错。跟踪保留距离为零的匹配边。1.5 px 约束的是片段去漂移纵差的中位数。新匹配写出带来源指纹的 `*_dy.npz`。在原有 376,971 点上，逐点超过 1.5、5、10 px 的分别有 2,260、365、39 点。单独剔除再测速，三种结果相对原值的变化均小于 0.21 mm/s。
+- **相速**　全量中 419 段至少有 100 次实际观测，427 段在补帧后跨度达到 100 帧。两遍拟合以近距基线短于半波长为前提。少于 6 对记为 `insufficient_pairs`。近距对不足 3 对、加权矩阵秩不足、条件数超过 30 或周期选择有歧义时记为 `unidentifiable`。条件区间固定原记录、拉格朗日频率、展开周期和投影方向。报告规则要求至少 100 次且至少 95% 重采样有效，该门槛本身不保证覆盖率。全量为 400/400。共享簇 1% 实验中种子 3、4、5 分别为 288、54、57 次有效，共 400 次，均只报点估计及留一簇敏感性。
+- **重建**　独立目录下重训 2,500 轮，72,769 个同期、逐段去中位数的留出点上，直接推理 RMSE 4.683 mm。少于 63 次观测的 112 段共 4,246 点，RMSE 15.199 mm，占平方误差 61.46%。其余 89 段的 RMSE 2.996 mm。全部保留在主评分中。固定相速、改变初值或更换轨迹请指定 `--tag` 或独立 `--output-dir`。原始网格插值 RMSE 4.727 mm。带通导出改为拟合载波并对剩余项做边界渐变，RMSE 5.179 mm。首尾各 0.5 秒共 3,601 点由 10.166 降至 4.812 mm，仍以 `eta_wave_valid_t` 标记边界。新导出中心振幅 39.7 mm。调试台同时按 `coverage` 遮罩空间支持域。以上均为同窗插值检验，不能据此推断未来波况或独立绝对精度。
+- **SUSTech**　跟踪和立体重建共用采集、标定和输出归属检查。新跟踪摘要按有符号帧号绑定两侧原图、标定与 2D 轨迹摘要。重建旧档须显式加 `--allow-legacy-tracks`，仍核对采集、标定路径、帧号和计数，并将无法验证的历史来源记为 `source_verified=false`。不同于 11 月 19 日默认组合的实验需明确给出独立目录。
+
 ### 2026-12-09 复核与复现
 
-生产管线、PINN、工序调试台及 SJTU 视觉实验默认读取 `data/trajectories/trajectories_3d_v3nf_hung_dino.pkl`，生产权重和波场位于 `wave_modeling/real_run/`。复核前的旧生产文件（对应 `7b30b86`，937 个合格片段、PINN 留出 RMSE 4.61 mm）已备份并只读锁定于 `wave_modeling/real_run/_before_pipeline_update/`；默认生产路径现已按最新代码全链重算同步（936 个合格片段、PINN 留出 RMSE 4.68 mm，含完整 SHA-256 配对指纹）。代码更新也会触发重算，普通运行就可能从检测开始。
+生产管线、PINN、工序调试台及 SJTU 视觉实验默认读取 `data/trajectories/trajectories_3d_v3nf_hung_dino.pkl`，生产权重和波场位于 `wave_modeling/real_run/`。复核前的旧生产文件（对应 `7b30b86`，937 个合格片段、PINN 留出 RMSE 4.61 mm）已备份并只读锁定于 `wave_modeling/real_run/_before_pipeline_update/`。默认生产路径上次全链重算使用 12 月 9 日版本，代码更新后普通运行就可能从检测开始。
 
 复核快照位于 `wave_modeling/real_run/review_20261209/`。其中 `trajectories_3d.pkl`、`trajectories_3d_ids.pkl`、`pinn_real.pt` 和 `final_field.npz` 使用同一批重匹配结果，含 936 个合格片段，PINN 留出 RMSE 为 4.683 mm。新导出取朝向水面上方相机的高程为正，记录坐标基底及输入指纹。下方命令显式选择复核轨迹。工序调试台的磁盘行读取当前生产文件。
 
@@ -37,19 +46,28 @@
 
 共享粒子实验先筛出能关联到参考 3D 簇的左右片段。原有左侧 2,886 条中有 1,046 条入池（36.2%），右侧 4,874 条中有 1,120 条入池（23.0%）。其余单边片段在抽稀前就已排除。3/5 的相速成功数只描述这个已匹配粒子池；左右独立抽片段的实验则保留了未配对片段参与竞争的可能。
 
-抽稀 CSV 用 `no_segments` 记录合格片段和点数均为零，用 `insufficient_pairs` 记录已有片段但无法估计相速。两种情况下相速均留空。复用 CSV 前会核对输入、计算代码和 3D 产物的指纹。历史文件只接受已核实的组合。旧模型 `pinn_real_v3nf.pt` 尚缺可核对的源轨迹，部分高清实验的旧水沫元数据也需用原检测配方重新生成。
+抽稀 CSV 中 `no_segments` 表示合格片段和点数均为零。`insufficient_pairs`、`unidentifiable` 也会将相速留空。复用 CSV 前会核对输入、计算代码和 3D 产物的指纹。历史文件只接受已核实的组合。旧模型 `pinn_real_v3nf.pt` 尚缺可核对的源轨迹，部分高清实验的旧水沫元数据也需用原检测配方重新生成。
 
 可用以下 PowerShell 命令复测。两个抽稀实验都只在 SJTU 规则波上估计相速，面积实验使用 SUSTech 原图。
 
 ```powershell
 $py = ".venv_fs/Scripts/python.exe"
-$run = "wave_modeling/real_run/review_20261209"
+$env:PYTHONIOENCODING = "utf-8"
+$ref = "wave_modeling/real_run/review_20261209"
+$run = "wave_modeling/real_run/repeat_$(Get-Date -Format yyyyMMdd_HHmmss)"
 $area = "D:/Research/data/开题指标复核_20261201"
 & $py particle_processing/thin_tracks_density_sweep.py --mode segments --p 0.1 --seeds 1 2 3 4 5 --output-dir "$run/density_verified/segments"
-& $py particle_processing/thin_tracks_density_sweep.py --mode matched-particles --p 0.01 --seeds 1 2 3 4 5 --reference-3d "$run/trajectories_3d.pkl" --output-dir "$run/density_verified/matched-particles"
+& $py particle_processing/thin_tracks_density_sweep.py --mode matched-particles --p 0.01 --seeds 1 2 3 4 5 --reference-3d "$ref/trajectories_3d.pkl" --output-dir "$run/density_verified/matched-particles"
 & $py wave_modeling/eval_marker_coverage.py --raw "D:/Research/data/SUSTech/test-1-1123-20cm" --roi-dir "$area/SUSTech" --frames "$area/SUSTech1123/frames.csv" --output "$run/marker_area.csv"
-& $py wave_modeling/eval_recon_baselines.py --pkl "$run/trajectories_3d.pkl" --epochs 2000 --output-dir "$run/fixed_score"
-& $py -m wave_modeling.visual_wave.run_benchmarks --datasets sjtu-wt --sjtu-pkl "$run/trajectories_3d.pkl" --out-dir "$run/visual_sjtu"
+& $py wave_modeling/eval_recon_baselines.py --pkl "$ref/trajectories_3d.pkl" --epochs 2000 --output-dir "$run/fixed_score"
+& $py -m wave_modeling.visual_wave.run_benchmarks --datasets sjtu-wt --sjtu-pkl "$ref/trajectories_3d.pkl" --out-dir "$run/visual_sjtu"
+& $py wave_modeling/run_real_pinn.py "$ref/trajectories_3d.pkl" --output-dir "$run/pinn"
+& $py wave_modeling/final_visualize.py "$ref/trajectories_3d.pkl" --checkpoint "$run/pinn/pinn_real.pt" --output-dir "$run/pinn"
+& $py particle_processing/track_sustech_markers.py --diameter-mm 20 --output "$run/sustech20"
+& $py particle_processing/reconstruct_sustech_tracks.py --output "$run/sustech20"
+# 复现 11 月 19 日 10 mm 归档时，使用 20 mm 实验冻结的几何布局
+& $py particle_processing/track_sustech_markers.py --diameter-mm 10 --output "$run/sustech10"
+& $py particle_processing/reconstruct_sustech_tracks.py --raw "D:/Research/data/SUSTech/test-1-1119" --tracks "$run/sustech10" --frozen-layout "$run/sustech20/stereo_summary.json" --output "$run/sustech10_frozen"
 ```
 
 > **⚠ 2026-07-29 检测/跟踪体系重构（v1 → v3 全记录）**：起因是发现 v1 检测
@@ -438,8 +456,44 @@ KLT 锁的是图像块内容本身，描述子在重复纹理上的区分度救�
 - 三库测试点距最近掩膜 `≥1` ViT patch（SJTU 约 51 原生 px，SUSTech/ForLiu 32 px）的比例均为 **`0.00%`**（SUSTech 100%、ForLiu 71.7%、SJTU 48.0% 直接落在掩膜内，其余均在 DINO `3×3` 池化感受野内）；
 - `Offset_oracle` 只使用最近三个掩膜连通域质心的像素偏移和查询点坐标。在 SUSTech 同窗比较（训练 14.1–20 s，测试 26–36.2 s，1391 点），其 **R² 为 0.879**，DINO L6 为 0.603。在 SJTU 本次复核的 37,498 个点上，`Offset_oracle` 的 **R² 为 0.696**。在 ForLiu 的 B1 训练、B2+B3 测试上为 0.251。`STATIC_UNION` 遮蔽了 75–89% 的图像面积。
 - 错帧对照在留出帧间做一一指派。SUSTech 以 14.1–20 s 为训练窗时，L6 三帧模型的 R² 从对时的 0.603 降到错帧的 −0.389。SJTU 用本次重匹配轨迹得到 **37,498 个留出点**，两帧因果 Ridge 对时的 RMSE 为 **7.04 mm**（R² 0.941），错开至少 36 帧后为 **38.78 mm**（R² −0.801）。逐项结果和输入指纹见 `real_run/review_20261209/visual_sjtu/sjtu_wrong_time_control.csv`（相对于 `wave_modeling/`）。归档的 Huber MLP 对照使用旧轨迹、旧权重和对应的 37,460 个点，R² 由 0.951 降至 −0.783。
-- ForLiu 每个种子均用其全部 561 条候选训练轨迹确定评分法向，四个密度档共享这套高程标签。5% 档仅用入选的 28 条轨迹拟合模型和采样特征。三个种子合计 5,896 个测试观测，其中 5,786 个在四档均有同帧锚点。在这个共同集合上，5% 档的 GaussianBlend 和 Delaunay 加最近邻外插的 RMSE 分别为 20.65 和 33.91 mm，100% 档分别为 11.92 和 12.83 mm（种子等权）。5% 档 GaussianBlend 在全部 5,896 个观测上的 RMSE 为 20.81 mm，Delaunay 对其中 5,786 个给出估计。逐种子记录见 `wave_modeling/visual_wave/outputs/train_pool_score/forliu_sparse_by_seed.csv`，用 `python -m wave_modeling.visual_wave.run_benchmarks --datasets forliu-sparse` 可复现。
+- ForLiu 历史按片段抽稀的记录保存在 `wave_modeling/visual_wave/outputs/train_pool_score/forliu_sparse_by_seed.csv`。旧版每个种子使用 561 条候选训练轨迹确定评分法向，5% 档选择 28 条训练。三个种子有 5,786 个共同支持观测，5% 档 GaussianBlend、Delaunay 加最近邻外插的种子等权 RMSE 分别为 20.65、33.91 mm，100% 档为 11.92、12.83 mm。已知身份可跨片段，旧结果仅描述该片段划分。新版按身份分组，命令和分母见下文。
 **判决：在获得独立于图像可见标识物的外部真值（如浪高仪/激光阵列）之前，该模块的 `R²` 混有隐式立体偏移信号，不得在论文中宣称为“纯暗水外观回归 η”，亦不得将每帧观测测试图像的视觉模型与测试期零输入的 PINN 时间盲外推作不对等比较。**
+
+### 2026-12-12 视觉实验复核与运行
+
+原有 `visual_wave/outputs/blind_hole_study/`、`blind_hole_probe/` 目录保留历史数字。新实验请使用独立目录。历史网格缺少当时原图及特征权重的完整身份记录，`--audit-legacy-cache` 只做诊断。不能把历史数值作为新版已验证的分数。
+
+- **SUSTech 盲洞**　每次预测逐侧、逐时滞审核所有参与融合的邻格，并记录相交、未知、缺测和回退权重。通过判据限于能明确归属的紧致亮区及其完整膨胀轮廓。10.8 px 固定余量只是几何选择参数。对 1,391 个留出点的历史缓存重评，R56 两帧单点通过 849 个、相交 0 个、未知 542 个，R88 五帧分别为 637、29、725 个。真实图像中仍可能有分离反光等其他线索。
+- **三种网格对照**　`Full` 使用全空间网格。`Query` 只用查询点在参考平面上的投影与预先确定的几何范围。`Observed` 依赖目标实测轨迹，剔除相交和未知节点，只作事后诊断。若失去支持则留空。各模板的视觉、仅掩膜和错时对照分别列出原值、方差补偿、再加斜率增益的结果。应在 `common_templates` 或 `both_times` 共同支持集上比较。历史诊断中，Observed 的 R56、R88 分别保留 1,024、945 个预测。相对各自同点单点对照的误差改善区间均包含零。
+- **稠密频率**　旧数据合窗频率 1.483 Hz 的 206 个有效格点时刻中，204 个来自 20–26 秒过渡窗。26–36.2 秒单独筛选没有达到 15 次观测要求的测点，无法据此给出该测试窗频率。
+- **For Liu**　B1 中 747 段按原始轨迹归并为 650 个已知身份组。种子 42、43、44 各留出 162 组，从 488 组训练池嵌套抽取 24、49、122、488 组。外层测试和内层五折均按组隔离。共同支持数分别为 1,991、1,801、1,703。跨 B1 和 B2/B3 未能关联的身份仍按未知处理。中心在孔内与整片膨胀亮域位于孔内分列，粘连亮区可能包含邻居。
+
+For Liu B1 的 64 px 盲洞按已知组重跑，四个密度档采用各自种子内的共同支持点，三个种子等权。5% 档的 5,495 个点次中，两帧膨胀连通域均在孔内的有 4,282 个，越界 1,111 个，未知 102 个。未标注的标记仍在图中。下表描述有标记场景的同期融合，单位 mm。100% 档几何插值误差最低。
+
+| 训练池保留率 | 实选组数 | Delaunay 加最近邻外插 | 锚点加像素 | 锚点加 DINO | 锚点加错时 DINO |
+|---|---:|---:|---:|---:|---:|
+| 5% | 24 | 37.57 | 24.05 | 23.10 | 43.12 |
+| 10% | 49 | 30.48 | 22.52 | 21.23 | 43.40 |
+| 25% | 122 | 19.38 | 19.90 | 18.11 | 39.24 |
+| 100% | 488 | 14.13 | 16.56 | 14.77 | 29.10 |
+
+以下 PowerShell 命令使用本地原图和特征权重。每次从新目录开始，同一次的锁定模型、连续场和耦合实验使用同一目录。
+
+```powershell
+$env:PYTHONIOENCODING = "utf-8"
+$py = ".venv_fs/Scripts/python.exe"
+$run = "wave_modeling/real_run/visual_$(Get-Date -Format yyyyMMdd_HHmmss)"
+& $py -m wave_modeling.visual_wave.run_benchmarks --datasets forliu-sparse --out-dir "$run/forliu_grouped"
+& $py -m wave_modeling.visual_wave.eval_forliu_blind_sparse --output-dir "$run/forliu_blind"
+& $py -m wave_modeling.visual_wave.render_scheme_ab_figures --scheme B --output-dir "$run/forliu_blind"
+& $py -m wave_modeling.visual_wave.probe_blind_hole --output-dir "$run/probe"
+& $py -m wave_modeling.visual_wave.run_blind_hole_study --output-dir "$run/study"
+& $py -m wave_modeling.visual_wave.eval_zerodc_multilag --output-dir "$run/study"
+& $py -m wave_modeling.visual_wave.render_scheme_ab_figures --scheme A --output-dir "$run/study"
+& $py -m wave_modeling.visual_wave.eval_blind_dense_wavefield --output-dir "$run/study"
+& $py -m wave_modeling.visual_wave.eval_visual_physics_coupling --output-dir "$run/study"
+& $py -m wave_modeling.visual_wave.render_blind_hole_figures --study-dir "$run/study" --probe-dir "$run/probe" --output-dir "$run/figures"
+```
 
 ### DINOv3 的最终落位（消融对照，非当前生产必需模块）
 

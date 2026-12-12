@@ -1,5 +1,5 @@
 {
-  "version": "v2_reviewer_hardened",
+  "version": "v3_physical_cluster_cv_and_raw2d_multiframe_audit",
   "radii": [
     0,
     16,
@@ -12,19 +12,37 @@
   "crop_sz": 256,
   "sustech_halo_px": 10.8,
   "n_train_14": 3084,
-  "n_train_14_tracks": 80,
+  "n_train_14_segments": 80,
+  "n_train_14_clusters": 53,
   "n_train_16": 1619,
+  "n_train_16_segments": 42,
+  "n_train_16_clusters": 28,
   "n_test": 1391,
-  "n_test_tracks": 23,
-  "paired_dino_vs_pixel_r56": {
-    "n_clusters": 23,
-    "delta_R2": 0.19385111182729564,
-    "delta_R2_ci_lo": 0.1103476092628133,
-    "delta_R2_ci_hi": 0.2683632210619094,
-    "p_delta_R2_gt_0": 1.0,
-    "delta_RMSE": 2.0175671138646045,
-    "delta_RMSE_ci_lo": 1.1735789105063137,
-    "delta_RMSE_ci_hi": 2.7284678277951833
+  "n_test_segments": 23,
+  "n_test_clusters": 12,
+  "r56_raw2d_2frame_subsets": {
+    "all_N": 1391,
+    "all_RMSE": 10.015696690837695,
+    "all_R2": 0.5628660725473168,
+    "verified_safe_N": 1337,
+    "verified_safe_RMSE": 10.01352624337851,
+    "verified_safe_R2": 0.5581742557322675,
+    "halo_breach_N": 0,
+    "halo_breach_RMSE": NaN,
+    "halo_breach_R2": NaN,
+    "unverified_N": 54,
+    "unverified_RMSE": 10.069286172888596,
+    "unverified_R2": 0.6528869164785114
   },
-  "elapsed_s": 785.0
+  "paired_dino_vs_pixel_r56": {
+    "n_clusters": 12,
+    "delta_R2": 0.25374024848071997,
+    "delta_R2_ci_lo": 0.09918524948681558,
+    "delta_R2_ci_hi": 0.359392260857583,
+    "p_delta_R2_gt_0": 0.9995,
+    "delta_RMSE": 2.575684922406518,
+    "delta_RMSE_ci_lo": 1.081153355505552,
+    "delta_RMSE_ci_hi": 3.5160291779567054
+  },
+  "elapsed_s": 814.3
 }

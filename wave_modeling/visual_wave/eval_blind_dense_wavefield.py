@@ -1,24 +1,7 @@
-"""Dense full-water-domain inference, still-water null control & Hovmoller physics check.
+"""Dense marked-scene reconstruction, still-water control and virtual gauge diagnostics.
 
-Strictly reuses the persisted R_blind = 56 px DINOv3 L6 (2f_causal) Ridge model
-saved by ``run_blind_hole_study.py`` (``outputs/blind_hole_study/locked_model_r56.npz``).
-Every spatial query point (including completely marker-free still-water / open-water
-grid nodes) is evaluated with the EXACT same 256x256 native local crop + centered
-R_blind=56 px static blind hole + ring-pooled L6 forward pass (zero train/infer domain gap).
-
-Checks performed
-----------------
-A. Still-water zero-marker null control (0.2-3.8 s, pre-wave, 0 markers):
-   Measures temporal std of predicted eta across 25 fixed virtual gauges vs the
-   wave period (20.0-36.2 s) at the exact same 25 spatial nodes.
-B. Sparse-frame dense 2D wavefield reconstruction (two opposite-phase frames in 30.5-34.5 s):
-   Reconstructs 20 mm physical grid over the full camera overlap region and compares
-   against independent held-out stereo markers on those frames.
-C. Continuous 20.0-36.2 s pure-dark-water Hovmoller & spectral/phase-speed check
-   (covering the 20-26 s near-zero-marker gap + 26-36.2 s test window at 25 Hz):
-   Extracts dominant frequency f_vis and propagation phase speed c_vis / wavelength
-   lambda_vis along the training-fitted wave propagation axis and compares against
-   stereo-particle ground truth fitted strictly on 14.1-20 s training trajectories.
+Frequency support is counted independently in the transition and test windows.
+Absence of a tracked center in the annulus cannot exclude untracked bright pixels.
 """
 from __future__ import annotations
 
@@ -47,8 +30,13 @@ from wave_modeling.visual_wave.preprocess import SUSTECH_1123_MASK  # noqa: E402
 from wave_modeling.visual_wave.blind_hole_core import (  # noqa: E402
     CROP_SZ,
     HALF,
+    SUSTECH_HALO_PX,
     CropDinoRunner,
     build_native_mask,
+    check_study_output,
+    load_sustech_raw2d_and_clusters,
+    locked_inputs,
+    sha256_file,
     make_hole_and_ring_masks,
 )
 
@@ -118,7 +106,7 @@ def fit_training_plane_wave(df_tr) -> dict[str, float]:
 
 
 class LockedBlindPredictor:
-    """Exact same-distribution predictor reusing locked_model_r56.npz."""
+    """Predictor reusing locked_model_r56.npz."""
 
     def __init__(self, model_path: Path, extractor: StreamingDinoExtractor) -> None:
         with np.load(model_path) as ck:
@@ -134,15 +122,15 @@ class LockedBlindPredictor:
                 "R": (ck["bg_R"].astype(np.float32), float(ck["dscale_R"])),
             }
         self.hole_px, _, tok_in_np, tok_out_np = make_hole_and_ring_masks(self.r_blind)
+        self.outside_hole_px = ~self.hole_px
         self.tok_in_t = torch.from_numpy(tok_in_np).to(extractor.device)
         self.tok_out_t = torch.from_numpy(tok_out_np).to(extractor.device)
         self.runner = CropDinoRunner(extractor, layers=("L6",))
-        self._frame_pad_cache: dict[tuple[str, int], np.ndarray] = {}
+        self._frame_pad_cache: dict[tuple[str, int], tuple[np.ndarray, np.ndarray]] = {}
 
-    def _get_padded_delta(self, ds: SUSTech1123Adapter, side: str, fr: int) -> np.ndarray:
+    def _get_padded_delta_and_mask(self, ds: SUSTech1123Adapter, side: str, fr: int) -> tuple[np.ndarray, np.ndarray]:
         key = (side, int(fr))
         if key not in self._frame_pad_cache:
-            # Keep bounded cache (~300 MB max)
             if len(self._frame_pad_cache) > 120:
                 self._frame_pad_cache.clear()
             gray = ds.read_raw(side, int(fr))
@@ -151,9 +139,9 @@ class LockedBlindPredictor:
             delta = gray.astype(np.float32) - bg
             delta[m_bin] = 0.0
             u8 = np.clip((delta / d_scale) * 127.5 + 127.5, 0.0, 255.0).astype(np.uint8)
-            self._frame_pad_cache[key] = cv2.copyMakeBorder(
-                u8, HALF, HALF, HALF, HALF, cv2.BORDER_CONSTANT, value=128
-            )
+            pad_u8 = cv2.copyMakeBorder(u8, HALF, HALF, HALF, HALF, cv2.BORDER_CONSTANT, value=128)
+            pad_m = cv2.copyMakeBorder(m_bin.astype(np.uint8), HALF, HALF, HALF, HALF, cv2.BORDER_CONSTANT, value=0)
+            self._frame_pad_cache[key] = (pad_u8, pad_m)
         return self._frame_pad_cache[key]
 
     def predict_frames_at_points(
@@ -161,20 +149,22 @@ class LockedBlindPredictor:
         ds: SUSTech1123Adapter,
         frames: Sequence[int],
         uv_per_side: dict[str, np.ndarray],
-    ) -> np.ndarray:
-        """Predict (T, M) eta_mm for a fixed set of M physical points across T frames."""
+        return_max_rmf: bool = False,
+    ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+        """Predict (T, M) eta_mm for M physical points across T frames (plus optional max outside-hole mask frac)."""
         T = len(frames)
         M = len(uv_per_side["L"])
         C = self.runner.ext.embed_dim
         feats_t = {s: np.empty((T, M, 2 * C), dtype=np.float16) for s in ("L", "R")}
         feats_m = {s: np.empty((T, M, 2 * C), dtype=np.float16) for s in ("L", "R")}
+        max_rmf = np.zeros((T, M), dtype=np.float32)
 
         for side in ("L", "R"):
             us = np.clip(np.round(uv_per_side[side][:, 0]).astype(int), 0, ds.w0 - 1)
             vs = np.clip(np.round(uv_per_side[side][:, 1]).astype(int), 0, ds.h0 - 1)
-            # Deduplicate unique raw frames needed for (t) and (t - dt)
             uniq_frs = sorted({int(fr) for fr in frames} | {int(fr) - self.dt_frames for fr in frames})
             fr_feats: dict[int, np.ndarray] = {}
+            fr_rmf: dict[int, np.ndarray] = {}
             buf_frs: list[int] = []
             buf_crops: list[np.ndarray] = []
 
@@ -189,11 +179,14 @@ class LockedBlindPredictor:
                 buf_crops.clear()
 
             for fr in uniq_frs:
-                pad = self._get_padded_delta(ds, side, fr)
+                pad, pad_m = self._get_padded_delta_and_mask(ds, side, fr)
                 crops = np.empty((M, CROP_SZ, CROP_SZ), dtype=np.uint8)
+                rmf_row = np.empty(M, dtype=np.float32)
                 for j in range(M):
-                    c = pad[vs[j]:vs[j] + CROP_SZ, us[j]:us[j] + CROP_SZ]
-                    crops[j] = c
+                    crops[j] = pad[vs[j]:vs[j] + CROP_SZ, us[j]:us[j] + CROP_SZ]
+                    cm = pad_m[vs[j]:vs[j] + CROP_SZ, us[j]:us[j] + CROP_SZ]
+                    rmf_row[j] = float(cm[self.outside_hole_px].mean())
+                fr_rmf[fr] = rmf_row
                 if self.r_blind > 0:
                     crops[:, self.hole_px] = 128
                 buf_frs.append(fr)
@@ -203,11 +196,13 @@ class LockedBlindPredictor:
             _flush()
 
             for ti, fr in enumerate(frames):
-                feats_t[side][ti] = fr_feats[int(fr)]
-                feats_m[side][ti] = fr_feats[int(fr) - self.dt_frames]
+                fr_i = int(fr)
+                feats_t[side][ti] = fr_feats[fr_i]
+                feats_m[side][ti] = fr_feats[fr_i - self.dt_frames]
+                max_rmf[ti] = np.maximum(max_rmf[ti], np.maximum(fr_rmf[fr_i], fr_rmf[fr_i - self.dt_frames]))
             fr_feats.clear()
+            fr_rmf.clear()
 
-        # Assemble [L_0, R_0, L_0 - L_m, R_0 - R_m] matching run_blind_hole_study.assemble()
         L0 = feats_t["L"].reshape(T * M, -1).astype(np.float32)
         R0 = feats_t["R"].reshape(T * M, -1).astype(np.float32)
         Lm = feats_m["L"].reshape(T * M, -1).astype(np.float32)
@@ -217,6 +212,8 @@ class LockedBlindPredictor:
         X = np.hstack([f0, f0 - fm])
         Xs = ((X - self.mu) / self.sd_safe) * self.active
         pred = (Xs @ self.w + self.ym).reshape(T, M)
+        if return_max_rmf:
+            return pred, max_rmf
         return pred
 
 
@@ -309,11 +306,108 @@ def audit_test_wavefield_reflection(df_te, stereo_ref: dict[str, float]) -> dict
     }
 
 
+def center_margin_screen(ds, raw2d_pack, line_uv, wave_frs, radius, lag):
+    # Audit per-(frame, gauge) raw 2D tracked-particle presence outside blind hole across BOTH views & lags (0, 4)
+    r_safe = max(float(radius) - float(SUSTECH_HALO_PX), 0.0)
+    box_safe = float(HALF) + float(SUSTECH_HALO_PX)
+    T_w, M_w = len(wave_frs), len(line_uv["L"])
+    has_raw2d_outside_hole = np.zeros((T_w, M_w), dtype=bool)
+    for side in ("L", "R"):
+        g_uc = np.clip(np.round(line_uv[side][:, 0]).astype(np.float64), 0, ds.w0 - 1)
+        g_vc = np.clip(np.round(line_uv[side][:, 1]).astype(np.float64), 0, ds.h0 - 1)
+        fpts_map = raw2d_pack["frame_pts"][side]
+        for ti, fr in enumerate(wave_frs):
+            for off in (0, lag):
+                pts = fpts_map.get(int(fr) - off)
+                if pts is None or not len(pts):
+                    continue
+                dx = np.abs(pts[:, 1:2] - g_uc[None, :])
+                dy = np.abs(pts[:, 2:3] - g_vc[None, :])
+                dd = np.hypot(dx, dy)
+                hit_node = np.any((dd >= r_safe) & (dx <= box_safe) & (dy <= box_safe), axis=0)
+                has_raw2d_outside_hole[ti] |= hit_node
+
+    zero_track_cell_mask = ~has_raw2d_outside_hole
+    return zero_track_cell_mask
+
+
+def frequency_support(H, t, candidate, no_bright):
+    """Report candidate and frequency-effective support, separately for each time window."""
+    def counts(mask):
+        used = t[mask.any(axis=1)]
+        return dict(cells=int(mask.sum()), frames=len(used), gauges=int(mask.any(axis=0).sum()),
+                    first_s=float(used.min()) if len(used) else None,
+                    last_s=float(used.max()) if len(used) else None,
+                    span_s=float(np.ptp(used)) if len(used) else None)
+
+    windows = {"all": (t >= 20) & (t <= 36.2), "transition": (t >= 20) & (t < 26),
+               "test": (t >= 26) & (t <= 36.2)}
+    result = {}
+    for name, win in windows.items():
+        mask = candidate & win[:, None]
+        used = mask & (mask.sum(axis=0) >= 15)
+        f = None
+        if used.sum() >= 50:
+            frequencies = np.linspace(.5, 2.5, 2001)
+            spectrum = np.zeros_like(frequencies)
+            for j in np.flatnonzero(used.any(axis=0)):
+                sel = used[:, j]
+                y = H[sel, j]
+                spectrum += abs(np.exp(-2j*np.pi*frequencies[:, None]*t[sel]) @ (y-y.mean())) / len(y)
+            if np.isfinite(spectrum).all() and spectrum.max() > 0:
+                f = float(frequencies[spectrum.argmax()])
+        result[name] = dict(candidate=counts(mask), effective=counts(used),
+                            no_bright=counts(mask & no_bright), peak_hz=f,
+                            min_per_gauge=15, min_effective_cells=50,
+                            pooled_effective_by_window={k: counts(used & sel[:, None]) for k, sel in windows.items()})
+    return result
+
+
+def audit_legacy_dense(ds, out):
+    """Recount support of archived predictions without loading the visual encoder."""
+    path = STUDY_DIR / "dense_wavefield_r56.npz"
+    with np.load(path) as d:
+        xyz = ds.c0 + d["u_line"][:, None]*ds.e1 + d["v_line"][:, None]*ds.e2
+        uv = {"L": ds.project_left(xyz), "R": ds.project_right(xyz)}
+        frs = d["wave_frs"]
+        candidate = center_margin_screen(ds, load_sustech_raw2d_and_clusters(ds), uv, frs, 56, 4)
+        no_bright = candidate.copy()
+        outside = ~make_hole_and_ring_masks(56)[0]
+        for i, j in zip(*np.nonzero(candidate)):
+            for side in uv:
+                u, v = np.round(uv[side][j]).astype(int)
+                for off in (0, 4):
+                    image = ds.read_raw(side, int(frs[i])-off)
+                    mask = build_native_mask(image, SUSTECH_1123_MASK)
+                    crop = np.pad(mask, HALF)[v:v+CROP_SZ, u:u+CROP_SZ]
+                    if crop[outside].any():
+                        no_bright[i, j] = False
+                        break
+                if not no_bright[i, j]:
+                    break
+        result = frequency_support(d["H_wave"], d["wave_t"], candidate, no_bright)
+    meta = dict(provenance="legacy_dense_original_frame_identity_unverified", sha256=sha256_file(path),
+                frequency_support=result)
+    (out / "legacy_dense_support.json").write_text(json.dumps(meta, indent=2), encoding="utf8")
+    print(json.dumps(meta), flush=True)
+
+
 def main():
-    t0 = time.time()
-    if not MODEL_NPZ.exists():
-        raise FileNotFoundError(f"Missing {MODEL_NPZ}; run run_blind_hole_study.py first.")
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--audit-legacy-cache", action="store_true")
+    args = parser.parse_args()
+    STUDY_DIR = args.output_dir
+    check_study_output(STUDY_DIR)
     ds = SUSTech1123Adapter()
+    if args.audit_legacy_cache:
+        return audit_legacy_dense(ds, STUDY_DIR)
+    MODEL_NPZ = STUDY_DIR / "locked_model_r56.npz"
+    with np.load(MODEL_NPZ) as ck:
+        if "input_digest" not in ck or str(ck["input_digest"]) != locked_inputs(ds, (0, 4)):
+            raise ValueError("R56 model unsigned or stale; rebuild in the same output directory.")
+    t0 = time.time()
     extractor = StreamingDinoExtractor()
     pred_engine = LockedBlindPredictor(MODEL_NPZ, extractor)
 
@@ -359,27 +453,66 @@ def main():
           flush=True)
 
     # 4. Check C: Continuous 20.0 - 36.2 s Hovmoller (frames 63..873 step 2 -> 25 Hz, 406 frames)
+    import pandas as pd
+
+    raw2d_pack = load_sustech_raw2d_and_clusters(ds)
+    rel_all = pd.read_csv(ds.base_dir / "size10" / "reliable_points.csv")
     wave_frs = [f for f in range(63, 874, 2) if f in ds.map_l and (f - 4) in ds.map_l
                 and f in ds.map_r and (f - 4) in ds.map_r]
     wave_t = (np.asarray(wave_frs) + 937) / 50.0
     t_c = time.time()
-    H_wave = pred_engine.predict_frames_at_points(ds, wave_frs, line_uv)
+    H_wave, max_rmf_wave = pred_engine.predict_frames_at_points(ds, wave_frs, line_uv, return_max_rmf=True)
     wave_node_std = float(np.median(H_wave.std(axis=0)))
     wave_all_std = float(H_wave.std())
 
     sel_gap = (wave_t >= 20.0) & (wave_t < 26.0)
     sel_te = (wave_t >= 26.0) & (wave_t <= 36.2)
+    gap_frs_set = set(np.asarray(wave_frs)[sel_gap].tolist())
+    rel_gap = rel_all[rel_all["frame"].isin(gap_frs_set)]
+    n_gap_stereo_frames = int(rel_gap["frame"].nunique())
+    n_gap_stereo_pts = int(len(rel_gap))
+
+    T_w, M_w = H_wave.shape
+    zero_track_cell_mask = center_margin_screen(
+        ds, raw2d_pack, line_uv, wave_frs, pred_engine.r_blind, pred_engine.dt_frames)
+    zero_track_and_bright_cell_mask = zero_track_cell_mask & (max_rmf_wave == 0.0)
+    zero_track_all_gauges_frame_mask = np.all(zero_track_cell_mask, axis=1)
+
+    Hc_full = H_wave - H_wave.mean(axis=0, keepdims=True)
+    zt_rms = float(np.sqrt(np.mean(Hc_full[zero_track_cell_mask] ** 2))) if zero_track_cell_mask.any() else None
+    zbm_rms = (float(np.sqrt(np.mean(Hc_full[zero_track_and_bright_cell_mask] ** 2)))
+               if zero_track_and_bright_cell_mask.any() else None)
+    support = frequency_support(H_wave, wave_t, zero_track_cell_mask, zero_track_and_bright_cell_mask)
+    center_margin_subset = {
+        "n_total_wave_cells": int(T_w * M_w),
+        "n_zero_raw2d_track_cells": int(zero_track_cell_mask.sum()),
+        "frac_zero_raw2d_track_cells": float(zero_track_cell_mask.mean()),
+        "n_zero_track_all25gauges_frames": int(zero_track_all_gauges_frame_mask.sum()),
+        "n_zero_track_and_zero_brightmask_cells": int(zero_track_and_bright_cell_mask.sum()),
+        "frac_zero_track_and_zero_brightmask_cells": float(zero_track_and_bright_cell_mask.mean()),
+        "zero_track_cell_rms_mm": zt_rms,
+        "zero_track_and_brightmask_cell_rms_mm": zbm_rms,
+        "frequency_support": support,
+    }
+
     phys_all = analyze_hovmoller_physics(H_wave, s_mm / 1000.0, wave_t)
     phys_gap = analyze_hovmoller_physics(H_wave[sel_gap], s_mm / 1000.0, wave_t[sel_gap])
+    phys_gap["n_sampled_frames"] = int(sel_gap.sum())
+    phys_gap["n_frames_with_reliable_stereo_pts"] = n_gap_stereo_frames
+    phys_gap["n_reliable_stereo_pts"] = n_gap_stereo_pts
+    phys_gap["n_zero_track_all25gauges_frames_in_gap"] = int((zero_track_all_gauges_frame_mask & sel_gap).sum())
+    phys_gap["frac_zero_raw2d_track_cells_in_gap"] = float(zero_track_cell_mask[sel_gap].mean())
     phys_te = analyze_hovmoller_physics(H_wave[sel_te], s_mm / 1000.0, wave_t[sel_te])
-    print(f"[检验 C: 20-36.2s 纯暗水 Hovmoller] {len(wave_frs)} 帧 ({time.time() - t_c:.1f}s)", flush=True)
+
+    print(f"[检验 C: 20-36.2s 虚拟测点 Hovmoller] {len(wave_frs)} 帧 ({time.time() - t_c:.1f}s)", flush=True)
     print(f"  波浪段时序 std 中位={wave_node_std:.2f} mm (vs 静水 {still_node_std:.2f} mm -> 信噪比 {wave_node_std / max(still_node_std, 1e-6):.1f}x)",
           flush=True)
     print(f"  全段 20-36.2s: f={phys_all['f_vis_hz']:.3f} Hz, lambda={phys_all['lambda_vis_m']:.3f} m, "
           f"c={phys_all['c_vis_m_s']:.3f} m/s, phase_R2={phys_all['phase_line_r2']:.3f}", flush=True)
-    print(f"  空窗 20-26.0s: f={phys_gap['f_vis_hz']:.3f} Hz, lambda={phys_gap['lambda_vis_m']:.3f} m, "
-          f"c={phys_gap['c_vis_m_s']:.3f} m/s, phase_R2={phys_gap['phase_line_r2']:.3f}", flush=True)
-    print(f"  测试 26-36.2s: f={phys_te['f_vis_hz']:.3f} Hz, lambda={phys_te['lambda_vis_m']:.3f} m, "
+    print(f"  未标注稀标记过渡窗 20-26.0s ({n_gap_stereo_frames}/{int(sel_gap.sum())} 帧含双目点, 共 {n_gap_stereo_pts} 点): "
+          f"f={phys_gap['f_vis_hz']:.3f} Hz, lambda={phys_gap['lambda_vis_m']:.3f} m, c={phys_gap['c_vis_m_s']:.3f} m/s", flush=True)
+    print("  [二维中心余量筛查，各窗独立频率支持]", json.dumps(support), flush=True)
+    print(f"  测试窗 26-36.2s: f={phys_te['f_vis_hz']:.3f} Hz, lambda={phys_te['lambda_vis_m']:.3f} m, "
           f"c={phys_te['c_vis_m_s']:.3f} m/s, phase_R2={phys_te['phase_line_r2']:.3f}", flush=True)
 
     # 5. Check B: Two opposite-phase sparse frames full 2D dense wavefield (20 mm grid)
@@ -437,6 +570,7 @@ def main():
         s_mm=s_mm, u_line=u_line, v_line=v_line,
         still_frs=np.asarray(still_frs, dtype=np.int32), still_t=still_t, H_still=H_still,
         wave_frs=np.asarray(wave_frs, dtype=np.int32), wave_t=wave_t, H_wave=H_wave,
+        center_margin_screen=zero_track_cell_mask, max_rmf_wave=max_rmf_wave,
         rep_fr1=np.int32(rep_fr1), rep_fr2=np.int32(rep_fr2),
         u_axis_mm=grid_spec.u_axis_mm, v_axis_mm=grid_spec.v_axis_mm,
         field1=field1, field2=field2,
@@ -459,7 +593,8 @@ def main():
             "total_std_mm": wave_all_std,
             "snr_wave_over_still": float(wave_node_std / max(still_node_std, 1e-6)),
             "all_20_36s": phys_all,
-            "empty_gap_20_26s": phys_gap,
+            "unlabeled_sparse_gap_20_26s": phys_gap,
+            "center_margin_subset": center_margin_subset,
             "test_window_26_36s": phys_te,
         },
         "dense_rep_frames": {

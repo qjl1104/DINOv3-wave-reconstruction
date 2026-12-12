@@ -36,6 +36,7 @@ import time
 from pathlib import Path
 
 from particle_processing.archive_pairs import pair_is_current, writer_lock
+from particle_processing.frame_identity import stereo_frames
 from wave_modeling.production_paths import OUT as REAL_RUN, PKL as TRAJ_3D
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -46,6 +47,7 @@ DET_V3 = {s: os.path.join(ROOT, f"data/detections/detections_{s}_v3.pkl") for s 
 TRAJ2D = {s: os.path.join(ROOT, f"data/trajectories/trajectories_2d_{s}_v3nf.pkl") for s in ("left", "right")}
 TRAJ2D_JC = {s: os.path.join(ROOT, f"data/trajectories/trajectories_2d_{s}_v3nf_jumpcut.pkl") for s in ("left", "right")}
 TRAJ_IDS = os.path.splitext(TRAJ_3D)[0] + "_ids.pkl"
+TRAJ_DY = os.path.splitext(TRAJ_3D)[0] + "_dy.npz"
 DET_META = [os.path.splitext(path)[0] + "_meta.pkl" for path in DET_V3.values()]
 CALIB = os.path.join(ROOT, "camera_calibration/params/stereo_calib_params_from_matlab_full.npz")
 PINN_PT = os.path.join(REAL_RUN, "pinn_real.pt")
@@ -70,15 +72,29 @@ def stale(outputs, inputs):
     return min(os.path.getmtime(o) for o in outputs) < newest_mtime(inputs)
 
 
+def residuals_match():
+    from zipfile import BadZipFile
+    from particle_processing.rematch_rectified import dy_input_hashes, load_point_residuals
+
+    try:
+        hashes = dy_input_hashes(TRAJ2D_JC["left"], TRAJ2D_JC["right"], CALIB)
+        load_point_residuals(TRAJ_3D, source_hashes=hashes)
+    except (OSError, ValueError, KeyError, IndexError, TypeError, EOFError, BadZipFile) as exc:
+        print(f"[阶段 3/6] 逐点纵差需重新生成，{exc}")
+        return False
+    return True
+
+
 def checkpoint_matches(checkpoint, trajectories):
     import pickle
     import torch
-    from wave_modeling.run_real_pinn import checkpoint_basis
+    from wave_modeling.run_real_pinn import checkpoint_basis, validate_production_config
 
     try:
         ck = torch.load(checkpoint, map_location="cpu", weights_only=False)
         checkpoint_basis(ck, trajectories)
-    except (OSError, ValueError, KeyError, RuntimeError, EOFError, pickle.UnpicklingError) as exc:
+        validate_production_config(ck)
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError, EOFError, pickle.UnpicklingError) as exc:
         print(f"[阶段 5/6] 重新训练 PINN：{exc}")
         return False
     return True
@@ -88,13 +104,19 @@ def field_matches(field_path, checkpoint, trajectories):
     from zipfile import BadZipFile
 
     import numpy as np
+    from wave_modeling.final_visualize import WAVE_FILTER, EDGE_S
     from wave_modeling.run_real_pinn import file_sha256
 
     try:
         with np.load(field_path, allow_pickle=False) as saved:
-            return (str(saved["checkpoint_sha256"]) == file_sha256(checkpoint)
+            t = saved["t"]
+            valid = (t >= t[0] + EDGE_S) & (t <= t[-1] - EDGE_S)
+            return (str(saved["eta_wave_filter"]) == WAVE_FILTER
+                    and np.array_equal(saved["eta_wave_valid_t"], valid)
+                    and 0.6 <= float(saved["eta_wave_carrier_hz"]) <= 1.0
+                    and str(saved["checkpoint_sha256"]) == file_sha256(checkpoint)
                     and str(saved["trajectory_sha256"]) == file_sha256(trajectories))
-    except (OSError, KeyError, ValueError, EOFError, BadZipFile):
+    except (OSError, KeyError, TypeError, IndexError, ValueError, EOFError, BadZipFile):
         return False
 
 
@@ -111,7 +133,7 @@ def backup_baseline():
     """Publish one complete snapshot before updating the original production paths."""
     destination = Path(BASELINE_BAK)
     sources = [*DET_V3.values(), *DET_META, *TRAJ2D.values(), *TRAJ2D_JC.values(),
-               TRAJ_3D, TRAJ_IDS, PINN_PT, FINAL_PNG, FINAL_NPZ, os.path.join(REAL_RUN, "field_comparison.png")]
+               TRAJ_3D, TRAJ_IDS, TRAJ_DY, PINN_PT, FINAL_PNG, FINAL_NPZ, os.path.join(REAL_RUN, "field_comparison.png")]
     existing = [Path(p) for p in sources if os.path.isfile(p)]
     if destination.is_dir() or not existing:
         return
@@ -140,21 +162,14 @@ def main():
     def wm(name):
         return os.path.join(ROOT, "wave_modeling", name + ".py")
 
-    imgs = {}
-    for s in ("left", "right"):
-        img_dir = os.path.join(ROOT, f"data/{s}_images")
-        if not os.path.isdir(img_dir):
-            sys.exit(f"[错误] 缺少图像目录: {img_dir}")
-        imgs[s] = [os.path.join(img_dir, f) for f in os.listdir(img_dir)
-                   if f.lower().endswith((".bmp", ".png", ".jpg"))]
-        if not imgs[s]:
-            sys.exit(f"[错误] 图像目录为空: {img_dir}")
-        imgs[s].append(img_dir)  # 添加/删除帧会改变目录 mtime
+    imgs = stereo_frames(ROOT)
+    for side in imgs:
+        imgs[side].append(os.path.join(ROOT, f"data/{side}_images"))
 
     backup_baseline()
     # [0] v3 检测
     detection_files = list(DET_V3.values()) + DET_META
-    detection_inputs = sum(imgs.values(), []) + [CALIB, pp("02c_detection_v3_localmax"), pp("detection_output"), pp("archive_pairs")]
+    detection_inputs = sum(imgs.values(), []) + [CALIB, pp("02c_detection_v3_localmax"), pp("detection_output"), pp("archive_pairs"), pp("frame_identity")]
     if stale(detection_files, detection_inputs) or any(
         not pair_is_current(det, "_meta") for det in DET_V3.values()
     ):
@@ -183,7 +198,8 @@ def main():
 
     # [3] 跨相机几何匹配（匈牙利一对一，不依赖 DINO 描述子；DINO 消融对比见 rematch_dino_v2.py 不加 --hung-only）
     match_inputs = list(TRAJ2D_JC.values()) + [CALIB, pp("rematch_dino_v2"), pp("rematch_rectified"), pp("rematch_dino_common"), pp("archive_pairs")]
-    if stale([TRAJ_3D, TRAJ_IDS], match_inputs) or not pair_is_current(TRAJ_3D, "_ids"):
+    if (stale([TRAJ_3D, TRAJ_IDS, TRAJ_DY], match_inputs)
+            or not pair_is_current(TRAJ_3D, "_ids") or not residuals_match()):
         run("3/6 跨相机匹配（零先验自动视差平面 + 极线漂移校正 + 匈牙利 1-to-1）",
             [PY, "rematch_dino_v2.py", TRAJ2D_JC["left"], TRAJ2D_JC["right"],
              TRAJ_3D, "--hung-only"],

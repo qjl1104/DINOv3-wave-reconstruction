@@ -10,14 +10,24 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path
+import tempfile
 import time
 
 import cv2 as cv
 import numpy as np
 from scipy.optimize import linear_sum_assignment
+
+if __package__:
+    from .archive_pairs import writer_lock
+    from .frame_identity import frame_hashes
+else:
+    from archive_pairs import writer_lock
+    from frame_identity import frame_hashes
 
 
 DATA = Path("D:/Research/data/SUSTech/test-1b-1119")
@@ -25,6 +35,10 @@ CALIB = Path(
     "D:/Research/data/SUSTech_calibration_20261119/sustech_20261119_burst_pose_mm.npz"
 )
 OUTPUT = Path("D:/Research/data/SUSTech_20mm_reconstruction_20261119")
+RUNS = {
+    20: (DATA, OUTPUT),
+    10: (DATA.parent / "test-1-1119", OUTPUT.with_name("SUSTech_10mm_reconstruction_20261119")),
+}
 FOLDERS = {"left": "left-1", "right": "right-2"}
 # In the original 1280 x 1024 images the rails run diagonally. Move the
 # centre acceptance limits inward by about one disk from the inner rail.
@@ -67,6 +81,74 @@ def file_index(root, side):
     if len(paths) != len(entries):
         raise ValueError(f"Duplicate frameNO in {sidecars[0]}")
     return paths, metadata["recordInfo"]
+
+
+def default_output(raw, diameter=None):
+    for size, (source, dest) in RUNS.items():
+        if raw.resolve() == source.resolve() and diameter in (None, size):
+            return dest
+    raise ValueError("Supply a separate --output for this acquisition or detector size.")
+
+
+def validate_directory(directory, raw, calib, diameter=None, signatures=None):
+    """Check every existing owner before opening any destination for writing."""
+    for size, (source, dest) in RUNS.items():
+        if directory.resolve() == dest.resolve() and (
+            raw.resolve() != source.resolve() or diameter not in (None, size)
+            or calib.resolve() != CALIB.resolve()
+        ):
+            raise ValueError(f"Reserved {size} mm output directory: {directory}")
+    sizes = set()
+    for name, key, artifacts in [
+        ("stereo_summary.json", "dataset", ("reliable_points.csv", "stereo_pair_audit.csv",
+         "stereo_frame_coverage.csv", "stereo_segment_audit.csv", "stereo_layout_evidence.csv")),
+        *((f"{s}_tracking_summary.json", "data", (f"{s}_tracks.npz",)) for s in FOLDERS),
+    ]:
+        path = directory / name
+        if not path.exists():
+            for artifact in artifacts:
+                if (directory / artifact).exists():
+                    raise ValueError(f"Unidentified output {artifact}, missing {path}")
+            continue
+        entry = json.loads(path.read_text(encoding="utf8"))
+        if (Path(entry[key]).resolve() != raw.resolve()
+                or Path(entry["calibration"]).resolve() != calib.resolve()):
+            raise ValueError(f"Acquisition or calibration mismatch in {path}")
+        if entry.get("calibration_sha256") and entry["calibration_sha256"] != file_digest(calib):
+            raise ValueError(f"Calibration content changed since {path}")
+        if signatures is not None:
+            sources = (entry.get("provenance", {}) if key == "dataset"
+                       else {name.split("_")[0]: entry})
+            for side, source in sources.items():
+                if source.get("input_sha256", signatures[side]) != signatures[side]:
+                    raise ValueError(f"Raw images changed since {path}. Use a new --output.")
+        if entry.get("size_reference_mm") is not None:
+            sizes.add(entry["size_reference_mm"])
+    if diameter is not None:
+        sizes.add(diameter)
+    if len(sizes) > 1:
+        raise ValueError(f"Conflicting marker diameters in {directory}")
+
+
+def file_digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def input_digest(index, frames):
+    paths, meta = index
+    ids = [int(f) for f in frames]
+    hashes = frame_hashes(paths[f] for f in ids)
+    signed = [meta, list(zip(ids, hashes))]
+    return hashlib.sha256(json.dumps(signed, sort_keys=True).encode()).hexdigest()
+
+
+def verify_inputs(raw, calib, calibration_sha256, expected):
+    """Re-read both vendor manifests just before publishing a long-running job."""
+    indexes = {s: file_index(raw, s) for s in FOLDERS}
+    frames = sorted(indexes["left"][0].keys() & indexes["right"][0].keys())
+    if (file_digest(calib) != calibration_sha256
+            or any(input_digest(indexes[s], frames) != expected[s] for s in FOLDERS)):
+        raise ValueError("Calibration or acquisition changed during processing")
 
 
 @dataclass
@@ -440,25 +522,15 @@ def main():
     )
     args = parser.parse_args()
     if args.data is None:
-        args.data = DATA if args.diameter_mm == 20 else DATA.parent / "test-1-1119"
-    if args.output is None:
-        args.output = OUTPUT.with_name(
-            f"SUSTech_{args.diameter_mm}mm_reconstruction_20261119"
-        )
-    if (
-        not args.sample
-        and args.output.resolve() == OUTPUT.resolve()
-        and (args.data.resolve() != DATA.resolve() or args.diameter_mm != 20)
-    ):
-        parser.error(
-            "Use a separate --output for alternate input data or detector size."
-        )
-    cv.setNumThreads(2)
-    args.output.mkdir(parents=True, exist_ok=True)
+        args.data = RUNS[args.diameter_mm][0]
     if not args.sample:
-        (args.output / "tracking_qc").mkdir(exist_ok=True)
+        args.output = args.output or default_output(args.data, args.diameter_mm)
+        validate_directory(args.output, args.data, args.calib, args.diameter_mm)
+    cv.setNumThreads(2)
     indexes = {side: file_index(args.data, side) for side in FOLDERS}
     frames = sorted(set(indexes["left"][0]) & set(indexes["right"][0]))
+    if not frames:
+        raise ValueError("No shared acquisition frames")
     check_frames = (
         CHECK
         if args.diameter_mm == 20
@@ -467,41 +539,52 @@ def main():
     if args.sample:
         frames = [f for f in frames if f in check_frames]
     sides = FOLDERS.keys() if args.side == "both" else [args.side]
+    calib_digest = file_digest(args.calib)
     with np.load(args.calib) as calib:
         if (
             tuple(calib["image_size"]) != (1280, 1024)
             or str(calib["length_unit"]) != "mm"
         ):
             raise ValueError("A metric 1280 x 1024 stereo calibration is required.")
-        for side in sides:
-            summary = process_side(
-                side,
-                frames,
-                indexes[side][0],
-                calib,
-                args.output,
-                not args.sample,
-                args.diameter_mm / 20.0,
-                check_frames,
-            )
-            if not args.sample:
-                for f in frames:
-                    if f in check_frames:
-                        p = args.output / f"{side}_frame_{f:+05d}.jpg"
-                        p.replace(args.output / "tracking_qc" / p.name)
-                summary.update(
-                    calibration=str(args.calib),
-                    data=str(args.data),
-                    input_frame_count=indexes[side][1]["frameCount"],
-                    size_reference_mm=args.diameter_mm,
-                    detector="raw BMP, quarter-size 13px opening, top-hat >=22, raw >=46, half-contrast filled silhouette",
-                    tracker="velocity prediction; 8px immediate gate, up to 4 missed acquisitions with NCC >=0.60 and ambiguity check",
-                    columns=list(COLUMNS) + ["rect_x", "rect_y"],
+        if not args.sample:
+            signatures = {s: input_digest(indexes[s], frames) for s in FOLDERS}
+            validate_directory(args.output, args.data, args.calib, args.diameter_mm, signatures)
+            args.output.mkdir(parents=True, exist_ok=True)
+        stage = tempfile.TemporaryDirectory(dir=args.output) if not args.sample else nullcontext()
+        with stage as tmp:
+            output = Path(tmp) if tmp else None
+            for side in sides:
+                summary = process_side(
+                    side, frames, indexes[side][0], calib, output, not args.sample,
+                    args.diameter_mm / 20.0, check_frames,
                 )
-                dest = args.output / f"{side}_tracking_summary.json"
-                dest.write_text(
-                    json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
-                )
+                if not args.sample:
+                    write_summary(output, args, side, summary, signatures[side],
+                                  calib_digest, indexes[side][1]["frameCount"])
+            if args.sample:
+                return
+            with writer_lock(args.output):
+                verify_inputs(args.data, args.calib, calib_digest, signatures)
+                validate_directory(args.output, args.data, args.calib, args.diameter_mm, signatures)
+                qc = args.output / "tracking_qc"
+                qc.mkdir(exist_ok=True)
+                for path in output.iterdir():
+                    dest = qc if path.suffix == ".jpg" else args.output
+                    path.replace(dest / path.name)
+
+
+def write_summary(output, args, side, summary, signature, calib_digest, count):
+    summary.update(
+        calibration=str(args.calib.resolve()), data=str(args.data.resolve()), side=side,
+        input_sha256=signature, calibration_sha256=calib_digest,
+        tracks_sha256=file_digest(output / f"{side}_tracks.npz"),
+        input_frame_count=count, size_reference_mm=args.diameter_mm,
+        detector="raw BMP, quarter-size 13px opening, top-hat >=22, raw >=46, half-contrast filled silhouette",
+        tracker="velocity prediction; 8px immediate gate, up to 4 missed acquisitions with NCC >=0.60 and ambiguity check",
+        columns=list(COLUMNS) + ["rect_x", "rect_y"],
+    )
+    dest = output / f"{side}_tracking_summary.json"
+    dest.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":

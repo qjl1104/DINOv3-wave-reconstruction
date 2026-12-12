@@ -362,23 +362,20 @@ def compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP):
     res_dict = {
         "frags": frags, "pairs": pairs,
         "f_L": f_L, "pk_bp": np.array(pk_bp), "amp_med": amp_med,
-        "ok": len(I) >= 6,
+        "ok": False, "status": "insufficient_pairs",
+        "n_near": int((pairs["SEP"] < near_sep).sum()),
+        "n_obs_ge100": sum(len(d["fr_raw"]) >= 100 for d in frags),
+        "n_span_ge100": len(pk_bp),
     }
     if len(I) < 6:
         return res_dict
-
-    near = pairs["SEP"] < near_sep
-    src_mask = near if near.sum() >= 3 else np.ones(len(I), dtype=bool)
-    c1_L, n1, _ = fit_cn(list(zip(pairs["TAU_L"][src_mask], pairs["DU"][src_mask],
-                                  pairs["DV"][src_mask], pairs["W"][src_mask])))
-    T_L = 1.0 / f_L
-    tau_u_L = np.empty_like(pairs["TAU_L"])
-    for idx in range(len(I)):
-        pred = (pairs["DU"][idx] * n1[0] + pairs["DV"][idx] * n1[1]) / c1_L
-        tau = pairs["TAU_L"][idx]
-        cands = [tau + kk * T_L for kk in range(-3, 4)]
-        tau_u_L[idx] = min(cands, key=lambda x: abs(x - pred))
-    c_L, n2, res_L = fit_cn(list(zip(tau_u_L, pairs["DU"], pairs["DV"], pairs["W"])))
+    try:
+        c1_L, n1, c_L, n2, res_L, tau_u_L = unwrap_pairs(
+            pairs, pairs["TAU_L"], f_L, near_sep)
+    except ValueError as exc:
+        res_dict.update(status="unidentifiable", reason=str(exc))
+        return res_dict
+    res_dict.update(ok=True, status="ok")
     lam = c_L / f_L
     k_val = 2.0 * np.pi / lam
 
@@ -440,17 +437,55 @@ def _phase_pair(fr_i, et_i, fr_j, et_j, f0=F_WAVE):
     return tau, min(amp_a, amp_b), n
 
 
+# Dimensionless guard on amplification of weak transverse information.
+MAX_GEOMETRY_CONDITION = 30.0
+
+
+def fit_arrays(tau, du, dv, weights):
+    """Weighted slowness fit. A line array measures only projected slowness."""
+    X = np.column_stack((du, dv))
+    if not (np.isfinite(X).all() and np.isfinite(tau).all()
+            and np.isfinite(weights).all() and np.all(weights > 0)):
+        raise ValueError("invalid pair data")
+    sw = np.sqrt(weights)
+    beta, _, rank, singular = np.linalg.lstsq(X * sw[:, None], tau * sw, rcond=None)
+    if rank != 2:
+        raise ValueError("rank-deficient pair geometry")
+    if singular[0] > MAX_GEOMETRY_CONDITION * singular[-1]:
+        raise ValueError("ill-conditioned pair geometry")
+    norm = np.linalg.norm(beta)
+    if not np.isfinite(norm) or norm <= np.finfo(float).eps:
+        raise ValueError("unresolved slowness")
+    return 1.0 / norm, beta / norm, tau - X @ beta
+
+
 def fit_cn(pairs):
-    """pairs: list of (tau[s], du[mm], dv[mm], w)。WLS 解 τ = (Δu,Δv)·n/c，
-    返回 (c[mm/s], n[2], 时滞残差[s])。"""
-    X = np.array([[p[1], p[2]] for p in pairs])
-    y = np.array([p[0] for p in pairs])
-    sw = np.sqrt(np.array([p[3] for p in pairs]))
-    beta, *_ = np.linalg.lstsq(X * sw[:, None], y * sw, rcond=None)
-    res = y - X @ beta
-    c = 1.0 / np.linalg.norm(beta)       # |β| = 1/c [s/mm] → c [mm/s]
-    nvec = beta * c
-    return c, nvec, res
+    """Return speed, unit vector and lag residuals from (tau, du, dv, weight)."""
+    return fit_arrays(*np.asarray(pairs, dtype=float).T)
+
+
+def unwrap_pairs(pairs, tau, frequency, near_sep=NEAR_SEP):
+    """Two passes conditional on the near baselines lying within half a wavelength."""
+    du, dv, w = (pairs[k] for k in ("DU", "DV", "W"))
+    near = pairs["SEP"] < near_sep
+    if len(tau) < 6 or near.sum() < 3:
+        raise ValueError("insufficient near pairs for phase unwrapping")
+    c1, n1, _ = fit_arrays(tau[near], du[near], dv[near], w[near])
+    if c1 <= 2 * near_sep * frequency:
+        raise ValueError("near baselines may alias")
+    cycles = ((du * n1[0] + dv * n1[1]) / c1 - tau) * frequency
+    wraps = np.rint(cycles)
+    if wraps[near].any():
+        raise ValueError("near-pair phase requires a cycle shift")
+    unwrapped = tau + wraps / frequency
+    c, n, residual = fit_arrays(unwrapped, du, dv, w)
+    # Compare the chosen cycle to each adjacent cycle at both fits. Reject
+    # ties, changes of branch and margins within two RMS errors of a tie.
+    margin = 0.5 - max(np.max(abs(cycles - wraps)), np.max(abs(residual)) * frequency)
+    rms = np.sqrt(np.average(residual ** 2, weights=w)) * frequency
+    if c <= 2 * near_sep * frequency or margin <= max(2 * rms, 1e-8):
+        raise ValueError("ambiguous phase cycle")
+    return c1, n1, c, n, residual, unwrapped
 
 
 def diag_xcorr(series):
@@ -465,17 +500,17 @@ def diag_xcorr(series):
     pk_f = cs_out["pk_bp"]
     print(f"[xcorr] 片段 {len(frags)} 条（≥30 帧）")
     if len(pk_f):
-        print(f"[xcorr] ≥100 帧片段 {len(pk_f)} 条 | 拉格朗日主频 f_L 中位 "
+        print(f"[xcorr] 跨度≥100帧 {len(pk_f)} 条，实测≥100帧 {cs_out['n_obs_ge100']} 条 | 拉格朗日主频 f_L 中位 "
               f"{f_L:.4f} Hz（IQR {np.percentile(pk_f, 25):.4f}–"
               f"{np.percentile(pk_f, 75):.4f}）| 振幅中位 {cs_out['amp_med']:.1f} mm")
     else:
-        print(f"[xcorr] 无 ≥100 帧片段，退回论文值 {F_WAVE} Hz")
+        print(f"[xcorr] 无跨度≥100帧片段，退回论文值 {F_WAVE} Hz")
 
     n_pairs = len(pairs["I"])
     print(f"[phase] 有效轨迹对 {n_pairs} 个（窗口内位置，f_L={f_L:.4f}Hz 幅值≥4mm, "
           f"间距≥{MIN_SEP:.0f}mm）")
     if not cs_out["ok"]:
-        print("[xcorr] 有效对太少，无法拟合 c。")
+        print("[xcorr] 无法辨识相速", cs_out.get("reason", cs_out["status"]))
         return
 
     c_E, c_L, lam, n2 = cs_out["c_E"], cs_out["c_L"], cs_out["lam"], cs_out["n"]
@@ -496,13 +531,7 @@ def diag_xcorr(series):
           f"{(c_E - ref['c_stokes']) / ref['c_stokes']:+.2%}）| 拉格朗日 c_L = {c_L:.0f} mm/s")
 
     tau_u_E = cs_out["tau_u_E"]
-    unwrapped = list(zip(tau_u_E, pairs["DU"], pairs["DV"], pairs["W"]))
-    rng = np.random.default_rng(1)
-    cs = np.array([fit_cn([unwrapped[k] for k in
-                           rng.integers(len(unwrapped), size=len(unwrapped))])[0]
-                   for _ in range(200)])
-    print(f"[phase] 对级 bootstrap c_E 95% CI: [{np.percentile(cs, 2.5):.0f}, "
-          f"{np.percentile(cs, 97.5):.0f}] mm/s（统计下界，诚实 CI 见 eval_c_block_bootstrap.py）")
+    print("[phase] 粒子簇重采样见 eval_c_block_bootstrap.py")
 
     # 图：片段分布 / τ-投影距离散点 / 近距对时滞与主峰频率分布
     fig, ax = plt.subplots(1, 3, figsize=(18, 5))

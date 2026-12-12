@@ -18,7 +18,9 @@ MODEL = HERE.parent / "wave_modeling"
 METRIC_FILES = [MODEL / name for name in (
     "eval_tracks.py", "eval_c_block_bootstrap.py", "diag_hovmoller_xcorr.py", "run_real_pinn.py",
 )]
-COMPLETE = {"ok", "insufficient_pairs", "no_segments"}
+COMPLETE = {"ok", "insufficient_pairs", "no_segments", "unidentifiable"}
+BOOT_FIELDS = ["boot_valid", "boot_requested", "boot_success_rate", "ci_available",
+               "loco_valid", "loco_requested", "loco_min", "loco_max"]
 
 
 def digest(*values):
@@ -89,7 +91,8 @@ def parse_eval(stdout):
         ("n_3d_seg", r"\[量\] 片段 (\d+) 条", int),
         ("n_3d_pts", r"总点 (\d+)", int),
         ("eta_std_mm", r"η std = ([\d.]+) mm", float),
-        ("n_ge100", r"≥100帧片段 (\d+) 条", int),
+        ("n_ge100", r"(?:跨度|\[频\] )≥100帧片段 (\d+) 条", int),
+        ("n_obs_ge100", r"实测≥100帧片段 (\d+) 条", int),
         ("peak_rate_pct", r"主峰 0\.79±0\.1Hz 比例 (\d+)%", int),
         ("c_mm_s", r"\[相\] c = (\d+) mm/s", int),
     ):
@@ -106,9 +109,14 @@ def evaluate_trial(row, tracks, tag, label, output_dir, python, run_stage):
     if not ok:
         raise RuntimeError(f"eval_tracks failed: {stdout[-250:]}")
     row.update(parse_eval(stdout))
-    row.setdefault("n_ge100", 0)
+    row.setdefault("n_ge100", 0)  # Historical name for span.
+    row.setdefault("n_obs_ge100", 0)
     if row.get("n_3d_seg") == 0:
         row["status"] = "no_segments"
+        return
+    if "无法唯一辨识相速" in stdout:
+        row["status"] = "unidentifiable"
+        row["note"] = stdout.split("无法唯一辨识相速", 1)[1].splitlines()[0]
         return
     if "有效对不足" in stdout:
         row["status"] = "insufficient_pairs"
@@ -120,9 +128,11 @@ def evaluate_trial(row, tracks, tag, label, output_dir, python, run_stage):
                           tracks, "--output", str(png)], str(MODEL.parent))
     if not ok:
         raise RuntimeError(f"bootstrap failed: {stdout[-250:]}")
-    # The sweeps generate ID sidecars; require the physical-particle joint interval.
-    interval = re.search(r"粒子级联合 bootstrap（含 f_E 方差）\s*\|\s*\d+\s*\|\s*[\d.]+"
-                         r"\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)", stdout)
-    if interval is None:
-        raise ValueError("Missing particle-level joint bootstrap interval")
-    row["ci_lo"], row["ci_hi"] = map(float, interval.groups())
+    # Keep the point estimate even when most bootstrap draws failed.
+    summary = next((line for line in stdout.splitlines() if line.startswith("[particle_joint] ")), None)
+    if summary is None:
+        raise ValueError("Missing particle-level joint bootstrap status")
+    stats = json.loads(summary.split(" ", 1)[1])
+    row.update({key: stats[key] for key in BOOT_FIELDS})
+    for key in ("ci_lo", "ci_hi"):
+        row[key] = stats[key] if stats["ci_available"] else None

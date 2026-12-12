@@ -180,7 +180,7 @@ class WaveDataset(Dataset):
         # Input (x): 保持稀疏，这是模型在实际中看到的
         x = torch.from_numpy(data)
         
-        # Target (y): 进行稠密化处理，这是我们希望模型输出的
+        # 训练伪标签取自输入末帧的稠密化结果，无法验证独立的实测高程。
         target_frame = data[-1, 0] # [H, W]
         dense_target = self.densify(target_frame)
         dense_target = np.expand_dims(dense_target, axis=0) # [1, H, W]
@@ -250,19 +250,19 @@ def train():
                 im1 = plt.imshow(input_sparse, cmap='gray', vmin=0, vmax=1)
                 plt.colorbar(im1, ax=ax1, fraction=0.046, pad=0.04)
                 
-                # 第二张：稠密目标 (Dense GT)
+                # 第二张为训练批的伪标签
                 ax2 = plt.subplot(1, 3, 2)
-                plt.title("Target (Densified GT)")
+                plt.title("Training target (densified input)")
                 im2 = plt.imshow(target_dense, cmap='jet', vmin=0, vmax=1)
                 plt.colorbar(im2, ax=ax2, fraction=0.046, pad=0.04)
                 
                 # 第三张：模型预测 (Reconstructed)
                 ax3 = plt.subplot(1, 3, 3)
-                plt.title("Prediction (Learned)")
+                plt.title("Training batch reconstruction")
                 im3 = plt.imshow(pred, cmap='jet', vmin=0, vmax=1)
                 plt.colorbar(im3, ax=ax3, fraction=0.046, pad=0.04)
                 
-                plt.savefig(os.path.join(CONFIG['save_dir'], f'val_epoch_{epoch+1}.png'))
+                plt.savefig(os.path.join(CONFIG['save_dir'], f'train_preview_epoch_{epoch+1}.png'))
                 plt.close()
 
     # 训练结束后，绘制 Loss 曲线

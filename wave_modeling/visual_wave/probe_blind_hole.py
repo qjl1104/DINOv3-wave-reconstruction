@@ -1,32 +1,13 @@
-"""Zero-L1-leakage blind-hole + local-crop probe for wave_modeling/visual_wave.
+"""Blind-hole local-crop probe. Hole geometry alone cannot certify marker exclusion.
 
-Purpose
--------
-Test how much genuine wave-elevation signal remains in frozen DINOv3 features
-once local self-marker geometric leakage (L1) and long-range global self-attention
-shortcuts (L2) are suppressed:
-
-1. Local native-resolution crop (256x256, 16x16 ViT patches, zero downscaling)
-   centered strictly on the static mean-plane footpoint proj(xyz_p(t)).
-2. Static centered blind hole of radius R_blind filled with neutral constant
-   (128 for delta images, 0 for binary masks), centered strictly on (128, 128)
-   in BOTH frame t and frame t-dt -> zero mutual information between hole border
-   and eta(t), swallowing the target marker's vertical-offset travel and halo.
-3. Paired leakage controls computed on the EXACT same 256x256 blind-holed crops:
-   - 0_TrainMean
-   - 1a_Offset_oracle_2f_Ridge & 1b_Offset_oracle_2f_RegGBDT (fair 2f_causal outside-hole + uv)
-   - 2_MASK_ONLY (blind-holed binary mask through frozen DINOv3 + RidgeDecoder)
-   - 3_Pixel_Delta (outside-hole multi-region brightness/std/Sobel + RidgeDecoder)
-   - 4_DINO_MaskedDelta (blind-holed masked background delta -> DINOv3 + Ridge)
-   - 5_DINO_RawDelta (blind hole only, keeping unmasked ring water reflections)
-   Plus strict Wrong-Time controls, full-rate t & t-dt swallow audits, and ring-mask stratification.
-
-Outputs live exclusively in ``wave_modeling/visual_wave/outputs/blind_hole_probe/``.
+SUSTech uses raw 2D observations and observed component footprints, For Liu
+uses raw tracks and connected native masks, SJTU reports reprojected centers.
 """
 from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import json
 import sys
 import time
@@ -49,22 +30,24 @@ from wave_modeling.visual_wave.blind_hole_core import (  # noqa: E402
     HALF,
     K_NN,
     PATCH,
-    SUSTECH_HALO_PX,
     CropDinoRunner,
     GPUPixelStatsExtractor,
-    build_forliu_full_lookup,
+    GroupCVRidgeDecoder,
+    attach_sustech_footprints,
+    audit_sustech_raw2d_multiframe,
     build_native_mask,
     build_sjtu_full_lookup_and_ids,
-    build_sustech_full_lookup,
     cluster_bootstrap_metrics,
     compute_extended_diagnostics,
     compute_swallow_stats,
-    extract_offset_oracle_row,
+    extract_crop_offset_oracle_row,
     extract_pixel_crop_feats,
     fit_bg_from_cache,
     fit_eval_fair_offset_oracles,
     fit_native_bg,
+    load_sustech_raw2d_and_clusters,
     make_hole_and_ring_masks,
+    map_sustech_clusters,
     paired_cluster_bootstrap,
 )
 from wave_modeling.visual_wave.datasets import (  # noqa: E402
@@ -74,8 +57,8 @@ from wave_modeling.visual_wave.datasets import (  # noqa: E402
     SUSTech1123Adapter,
     make_wrong_time_perm,
 )
-from wave_modeling.visual_wave.decoders import RidgeDecoder, compute_metrics  # noqa: E402
-from wave_modeling.visual_wave.features import StreamingDinoExtractor  # noqa: E402
+from wave_modeling.visual_wave.decoders import compute_metrics  # noqa: E402
+from wave_modeling.visual_wave.features import DEFAULT_DINO_PATH, StreamingDinoExtractor  # noqa: E402
 from wave_modeling.visual_wave.preprocess import (  # noqa: E402
     FORLIU_MASK,
     SJTU_RIGHT_MASK,
@@ -94,7 +77,7 @@ __all__ = [
     "fit_native_bg",
     "make_hole_and_ring_masks",
     "extract_pixel_crop_feats",
-    "extract_offset_oracle_row",
+    "extract_crop_offset_oracle_row",
     "fit_eval_fair_offset_oracles",
     "cluster_bootstrap_metrics",
     "paired_cluster_bootstrap",
@@ -170,18 +153,16 @@ def extract_oracles_and_ring_mask_only(
         for fr in sorted(frame_jobs.keys()):
             mask_u8 = mask_cache[(side, fr)].astype(np.uint8) * 255
             pad_mask = cv2.copyMakeBorder(mask_u8, HALF, HALF, HALF, HALF, cv2.BORDER_CONSTANT, value=0)
-            n_cc_f, _, _, cc_f = cv2.connectedComponentsWithStats(mask_u8, connectivity=8)
-            cc_pts_f = cc_f[1:] if n_cc_f > 1 else np.zeros((0, 2), dtype=np.float64)
             for sname, off, row_i, u_raw, v_raw in frame_jobs[fr]:
                 uc = int(np.clip(round(u_raw), 0, ds.w0 - 1))
                 vc = int(np.clip(round(v_raw), 0, ds.h0 - 1))
-                res_off[(side, sname, off)][row_i] = extract_offset_oracle_row(
-                    cc_pts_f, uc, vc, r_blind, u_raw, v_raw, ds.w0, ds.h0, k_nn=K_NN
+                c_mask = pad_mask[vc:vc + CROP_SZ, uc:uc + CROP_SZ].copy()
+                if r_blind > 0:
+                    c_mask[hole_px] = 0
+                res_off[(side, sname, off)][row_i] = extract_crop_offset_oracle_row(
+                    c_mask, u_raw, v_raw, ds.w0, ds.h0, k_nn=K_NN
                 )
                 if off == "0":
-                    c_mask = pad_mask[vc:vc + CROP_SZ, uc:uc + CROP_SZ].copy()
-                    if r_blind > 0:
-                        c_mask[hole_px] = 0
                     res_rmf[(side, sname)][row_i] = float((c_mask[outside_hole_px] > 0).mean())
     return res_off, res_rmf
 
@@ -273,8 +254,6 @@ def extract_dataset_crops_for_radius(
             pad_raw = cv2.copyMakeBorder(raw_u8, HALF, HALF, HALF, HALF, cv2.BORDER_CONSTANT, value=128)
             pad_masked = cv2.copyMakeBorder(masked_u8, HALF, HALF, HALF, HALF, cv2.BORDER_CONSTANT, value=128)
             pad_mask = cv2.copyMakeBorder(mask_u8, HALF, HALF, HALF, HALF, cv2.BORDER_CONSTANT, value=0)
-            n_cc_f, _, _, cc_f = cv2.connectedComponentsWithStats(mask_u8, connectivity=8)
-            cc_pts_f = cc_f[1:] if n_cc_f > 1 else np.zeros((0, 2), dtype=np.float64)
 
             for sname, off, row_i, u_raw, v_raw in frame_jobs[fr]:
                 uc = int(np.clip(round(u_raw), 0, ds.w0 - 1))
@@ -288,8 +267,8 @@ def extract_dataset_crops_for_radius(
                     c_masked[hole_px] = 128
                     c_mask[hole_px] = 0
 
-                res_off[(side, sname, off)][row_i] = extract_offset_oracle_row(
-                    cc_pts_f, uc, vc, r_blind, u_raw, v_raw, ds.w0, ds.h0, k_nn=K_NN
+                res_off[(side, sname, off)][row_i] = extract_crop_offset_oracle_row(
+                    c_mask, u_raw, v_raw, ds.w0, ds.h0, k_nn=K_NN
                 )
                 if off == "0":
                     res_rmf[(side, sname)][row_i] = float((c_mask[outside_hole_px] > 0).mean())
@@ -338,6 +317,91 @@ def assemble_matrix(
     return np.hstack([f0, f0 - fm])
 
 
+def probe_signature(train, test, groups, perm, raw_cache, cfg, radii, model_dir=DEFAULT_DINO_PATH):
+    """Bind ordered queries, labels, membership, frame content and feature implementation."""
+    digest = hashlib.sha256()
+    for df in (train, test):
+        digest.update(repr(list(zip(df.columns, map(str, df.dtypes)))).encode())
+        digest.update(pd.util.hash_pandas_object(df, index=False).values.tobytes())
+    digest.update(np.asarray(groups, dtype="<i8").tobytes())
+    digest.update(repr((sorted((int(k), int(v)) for k, v in perm.items()), cfg, radii, CROP_SZ)).encode())
+    for key, raw in sorted(raw_cache.items()):
+        digest.update(repr((key, raw.shape, raw.dtype.str)).encode())
+        digest.update(np.ascontiguousarray(raw))
+    for path in (Path(__file__), PKG_DIR / "features.py", PKG_DIR / "preprocess.py",
+                 PKG_DIR / "blind_hole_core.py", PKG_DIR / "decoders.py", PKG_DIR / "datasets.py",
+                 model_dir / "model.safetensors", model_dir / "config.json", model_dir / "preprocessor_config.json"):
+        digest.update(bytes.fromhex(file_digest(path)))
+    return digest.hexdigest()
+
+
+def file_digest(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def validate_probe_cache(directory, meta):
+    for name in ("blind_hole_summary.csv", "blind_hole_stratified.csv"):
+        path = directory / name
+        if not path.is_file() or meta.get("csv_sha256", {}).get(name) != file_digest(path):
+            raise ValueError(f"Unbound or modified {name}. Run a full probe in a fresh directory.")
+
+
+def probe_coverage(ds, df, meta, radius, masks):
+    """Use actual rounded query centers. Missing sides never count as a pass."""
+    from wave_modeling.visual_wave.eval_forliu_blind_sparse import component_extent
+
+    raw_pack = meta.get("raw2d")
+    lookup = meta.get("full_lookup")
+    ids, frames = df[meta["id_col"]].to_numpy(int), df.frame.to_numpy(int)
+    distances = np.full((len(df), 2, len(ds.sides)), np.nan)
+    footprints = distances.copy()
+    for k, side in enumerate(ds.sides):
+        centers = np.clip(np.rint(df[[f"u_{side}", f"v_{side}"]].to_numpy()).astype(int),
+                          0, [ds.w0 - 1, ds.h0 - 1])
+        for i, (tid, frame) in enumerate(zip(ids, frames)):
+            for j, lag in enumerate((0, ds.dt_frames)):
+                fr = int(frame) - lag
+                if raw_pack is not None:
+                    pair = raw_pack["seg_to_lr"].get(tid)
+                    uv = None if pair is None else raw_pack["track_uv"][side].get((pair[k], fr))
+                else:
+                    uv = lookup.get((tid, fr), {}).get(side)
+                if uv is None or not np.isfinite(uv).all():
+                    continue
+                d = float(np.hypot(*(np.asarray(uv) - centers[i])))
+                distances[i, j, k] = d
+                if isinstance(ds, ForLiuAdapter):
+                    footprints[i, j, k] = d if d >= radius else component_extent(
+                        masks[side, fr], centers[i], uv, radius)
+    result = {"coverage_source": meta["coverage_source"],
+              "audit_scope": "common_paired_t_and_t_minus_dt", "audit_views": "+".join(ds.sides)}
+    for j, label in enumerate(("d0", "dm")):
+        dist = distances[:, j].max(axis=1)
+        known = dist[np.isfinite(dist)]
+        result[label + "_n"] = len(known)
+        result[label + "_max_px"] = float(known.max()) if len(known) else np.nan
+        result[label + "_p95_px"] = float(np.percentile(known, 95)) if len(known) else np.nan
+        result[f"frac_{label}_in_hole"] = float((known < radius).mean()) if len(known) else np.nan
+    for name, arr in (("center", distances), ("connected_mask", footprints)):
+        if name == "connected_mask" and not isinstance(ds, ForLiuAdapter):
+            continue
+        breach = (arr >= radius).any(axis=(1, 2))
+        unknown = ~breach & ~np.isfinite(arr).all(axis=(1, 2))
+        result[f"n_{name}_pass"] = int((~breach & ~unknown).sum())
+        result[f"n_{name}_breach"] = int(breach.sum())
+        result[f"n_{name}_unknown"] = int(unknown.sum())
+    if raw_pack is not None:
+        audit = audit_sustech_raw2d_multiframe(df, ds.w0, ds.h0, raw_pack, radius, (0, ds.dt_frames))
+        for key in ("n_footprint_pass", "n_footprint_breach", "n_footprint_unknown",
+                    "n_verified_safe", "n_halo_breach", "n_unverified_missing"):
+            result[key] = audit[key]
+    return result
+
+
 def eval_one_dataset(
     name: str,
     ds,
@@ -352,6 +416,7 @@ def eval_one_dataset(
     swallow_meta: dict,
     summary_rows: list[dict],
     strat_rows: list[dict],
+    signatures: dict,
     existing_sum: pd.DataFrame | None = None,
     existing_strat: pd.DataFrame | None = None,
 ) -> None:
@@ -364,7 +429,13 @@ def eval_one_dataset(
         "test_wt": (df_te, wt_perm),
     }
     need_raw = runner is not None
-    raw_cache, mask_cache = preload_needed_masks_and_raw(ds, cfg, sides, splits, ds.dt_frames, need_raw=need_raw)
+    raw_cache, mask_cache = preload_needed_masks_and_raw(ds, cfg, sides, splits, ds.dt_frames, need_raw=True)
+    signature = probe_signature(df_tr, df_te, swallow_meta["tr_groups"], wt_perm, raw_cache, cfg, radii)
+    if not need_raw and signatures.get(name) != signature:
+        raise ValueError(f"Probe input signature mismatch for {name}. Run the full probe.")
+    signatures[name] = signature
+    if "raw2d" in swallow_meta:
+        attach_sustech_footprints(ds, swallow_meta["raw2d"], df_te, (0, ds.dt_frames), raw_cache=raw_cache)
     bgs = {}
     if need_raw:
         bgs = {s: fit_bg_from_cache(raw_cache, mask_cache, s, df_tr["frame"].unique()) for s in sides}
@@ -377,16 +448,32 @@ def eval_one_dataset(
     y_tr = df_tr[ycol].to_numpy(np.float64)
     y_te = df_te[ycol].to_numpy(np.float64)
     tr_frames = df_tr["frame"].to_numpy(int)
+    tr_groups = np.asarray(swallow_meta["tr_groups"])
+    if len(tr_groups) != len(df_tr) or len(np.unique(tr_groups)) < 5:
+        raise ValueError("The probe requires at least five training groups for grouped CV.")
+
+    # Validate cohort sizes before reusing cached visual rows in --update-oracles-only
+    if runner is None and existing_sum is not None:
+        sub_exist = existing_sum[existing_sum["dataset"] == name]
+        if sub_exist.empty:
+            raise ValueError(f"Dataset '{name}' missing from existing summary CSV during --update-oracles-only.")
+        if "input_sha256" not in sub_exist or not sub_exist.input_sha256.eq(signature).all():
+            raise ValueError(f"Missing or stale signature on cached {name} rows.")
+        ex_ntr = int(sub_exist["N_train"].iloc[0])
+        ex_nte = int(sub_exist["N_test"].iloc[0])
+        if ex_ntr != len(y_tr) or ex_nte != len(y_te):
+            raise ValueError(
+                f"Cohort mismatch for '{name}' in --update-oracles-only: "
+                f"existing (N_train={ex_ntr}, N_test={ex_nte}) vs current ({len(y_tr)}, {len(y_te)}). "
+                "Run full probe without --update-oracles-only when changing sampling stride."
+            )
 
     for r_blind in radii:
         tr0 = time.time()
-        sw = compute_swallow_stats(
-            df_te, sides, swallow_meta["proj_fns"], swallow_meta["c0"], swallow_meta["e1"],
-            swallow_meta["e2"], swallow_meta["n_unit"], swallow_meta["eta_phys_col"], swallow_meta["n_scale"],
-            r_blind, swallow_meta["id_col"], ds.dt_frames,
-            halo_px=swallow_meta.get("halo_px", 0.0),
-            full_lookup=swallow_meta.get("full_lookup"),
-        )
+        sw = probe_coverage(ds, df_te, swallow_meta, r_blind, mask_cache)
+        sw.update(input_sha256=signature, n_train_groups=len(np.unique(tr_groups)),
+                  n_excluded_unbound=swallow_meta.get("n_excluded_unbound", 0),
+                  cross_block_identity=swallow_meta.get("cross_block_identity", "not_applicable"))
         print(f"\n--- {name} | R_blind = {r_blind} px ---", flush=True)
         print(f"  Self-offset audit (test): t max={sw['d0_max_px']:.1f}px (p95={sw['d0_p95_px']:.1f}, "
               f"<R: {sw['frac_d0_in_hole']:.1%}, n={sw['d0_n']}) | t-{ds.dt_frames} max={sw['dm_max_px']:.1f}px "
@@ -431,11 +518,7 @@ def eval_one_dataset(
                 "WT_RMSE": m_wt["RMSE"],
                 "WT_R2": m_wt["R2"],
                 "ring_mask_med": float(np.median(rmf_te)),
-                "d0_max_px": sw["d0_max_px"],
-                "dm_max_px": sw["dm_max_px"],
-                "dm_n": sw["dm_n"],
-                "frac_d0_in_hole": sw["frac_d0_in_hole"],
-                "frac_dm_in_hole": sw["frac_dm_in_hole"],
+                **sw,
             }
             if extra:
                 row.update(extra)
@@ -455,11 +538,13 @@ def eval_one_dataset(
         mean_pred = np.full_like(y_te, y_tr.mean())
         _record("0_TrainMean", mean_pred, mean_pred)
 
-        # 1. Fair 2f_causal Offset_oracle (outside blind hole, inside 256x256 window)
+        # 1. Fair crop-level 2f_causal Offset_oracle (strictly inside blind-holed 256x256 crop)
         Xtr_off = np.hstack([res_off[(s, "train", of)] for s in sides for of in ("0", "m")])
         Xte_off = np.hstack([res_off[(s, "test", of)] for s in sides for of in ("0", "m")])
         Xwt_off = np.hstack([res_off[(s, "test_wt", of)] for s in sides for of in ("0", "m")])
-        for o_name, (p_te_o, p_wt_o) in fit_eval_fair_offset_oracles(Xtr_off, y_tr, tr_frames, Xte_off, Xwt_off).items():
+        for o_name, (p_te_o, p_wt_o) in fit_eval_fair_offset_oracles(
+            Xtr_off, y_tr, tr_frames, Xte_off, Xwt_off, tr_groups=tr_groups
+        ).items():
             _record(f"{o_name} (outside-hole+uv)", p_te_o, p_wt_o)
 
         if runner is not None and pack is not None:
@@ -479,7 +564,7 @@ def eval_one_dataset(
                 X_tr = assemble_matrix(pack, kind, mode, sides, layers, temp, "train")
                 X_te = assemble_matrix(pack, kind, mode, sides, layers, temp, "test")
                 X_wt = assemble_matrix(pack, kind, mode, sides, layers, temp, "test_wt")
-                dec = RidgeDecoder().fit(X_tr, y_tr, tr_frames)
+                dec = GroupCVRidgeDecoder().fit(X_tr, y_tr, tr_groups)
                 _record(label, dec.predict(X_te), dec.predict(X_wt),
                         extra={"best_alpha": dec.info.get("best_alpha"), "val_rmse": dec.info.get("val_rmse")})
             del pack
@@ -492,11 +577,7 @@ def eval_one_dataset(
             ]
             for _, erow in sub_s.iterrows():
                 d_row = erow.to_dict()
-                d_row["d0_max_px"] = sw["d0_max_px"]
-                d_row["dm_max_px"] = sw["dm_max_px"]
-                d_row["dm_n"] = sw["dm_n"]
-                d_row["frac_d0_in_hole"] = sw["frac_d0_in_hole"]
-                d_row["frac_dm_in_hole"] = sw["frac_dm_in_hole"]
+                d_row.update(sw)
                 summary_rows.append(d_row)
             sub_st = existing_strat[
                 (existing_strat["dataset"] == name)
@@ -515,8 +596,57 @@ def eval_one_dataset(
     gc.collect()
 
 
+DATASET_KEY_TO_NAME = {
+    "sustech": "SUSTech_14to20",
+    "forliu": "ForLiu_B1toB23",
+    "sjtu": "SJTU_Temporal80_20",
+}
+CANONICAL_DATASET_ORDER = ("SUSTech_14to20", "ForLiu_B1toB23", "SJTU_Temporal80_20")
+
+
+def merge_probe_tables_preserving_unselected(
+    new_df: pd.DataFrame,
+    prev_df: pd.DataFrame | None,
+    selected_dataset_names: Sequence[str],
+) -> pd.DataFrame:
+    """Merge newly evaluated dataset rows with unselected datasets from ``prev_df`` without data loss."""
+    if prev_df is None or prev_df.empty:
+        return new_df.reset_index(drop=True)
+    sel_set = set(selected_dataset_names)
+    kept_prev = prev_df[~prev_df["dataset"].isin(sel_set)]
+    if kept_prev.empty:
+        return new_df.reset_index(drop=True)
+    combined = pd.concat([kept_prev, new_df], ignore_index=True)
+    order_map = {d: idx for idx, d in enumerate(CANONICAL_DATASET_ORDER)}
+    combined["_ds_ord"] = combined["dataset"].map(lambda x: order_map.get(str(x), 99))
+    combined["_row_ord"] = np.arange(len(combined))
+    combined = combined.sort_values(["_ds_ord", "_row_ord"], kind="mergesort").drop(columns=["_ds_ord", "_row_ord"])
+    return combined.reset_index(drop=True)
+
+
+def validate_oracle_refresh_meta(
+    selected_keys: Sequence[str],
+    prev_meta: dict,
+    sjtu_train_stride: int,
+    sjtu_test_stride: int,
+) -> None:
+    """Ensure --update-oracles-only does not splice new oracle strides onto old visual scores."""
+    if "sjtu" in selected_keys and prev_meta:
+        prev_tr = prev_meta.get("sjtu_train_stride")
+        prev_te = prev_meta.get("sjtu_test_stride")
+        if (prev_tr is not None and int(prev_tr) != int(sjtu_train_stride)) or (
+            prev_te is not None and int(prev_te) != int(sjtu_test_stride)
+        ):
+            raise ValueError(
+                f"SJTU stride mismatch in --update-oracles-only: previous ({prev_tr}, {prev_te}) "
+                f"vs requested ({sjtu_train_stride}, {sjtu_test_stride}). Run full probe instead."
+            )
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Zero-L1-leakage blind-hole + local-crop probe.")
+    global OUT_DIR
+    parser = argparse.ArgumentParser(description="Blind-hole local-crop probe.")
+    parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--datasets", nargs="+", default=["sustech", "forliu", "sjtu"],
                         choices=["sustech", "forliu", "sjtu"])
     parser.add_argument("--sjtu-train-stride", type=int, default=4)
@@ -528,13 +658,26 @@ def main():
     )
     args = parser.parse_args()
 
+    if min(args.sjtu_train_stride, args.sjtu_test_stride) < 1:
+        parser.error("SJTU strides must be positive.")
+    OUT_DIR = args.output_dir
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     sum_csv = OUT_DIR / "blind_hole_summary.csv"
     strat_csv = OUT_DIR / "blind_hole_stratified.csv"
-    existing_sum = pd.read_csv(sum_csv) if (args.update_oracles_only and sum_csv.is_file()) else None
-    existing_strat = pd.read_csv(strat_csv) if (args.update_oracles_only and strat_csv.is_file()) else None
-    if args.update_oracles_only and (existing_sum is None or existing_strat is None):
-        raise FileNotFoundError("Missing existing probe CSVs for --update-oracles-only; run full probe first.")
+    meta_path = OUT_DIR / "probe_meta.json"
+    prev_meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+
+    if sum_csv.exists() or strat_csv.exists() or prev_meta:
+        validate_probe_cache(OUT_DIR, prev_meta)
+    signatures = dict(prev_meta.get("input_signatures", {}))
+    prev_sum_all = pd.read_csv(sum_csv, float_precision="round_trip") if sum_csv.is_file() else None
+    prev_strat_all = pd.read_csv(strat_csv, float_precision="round_trip") if strat_csv.is_file() else None
+    existing_sum = prev_sum_all if args.update_oracles_only else None
+    existing_strat = prev_strat_all if args.update_oracles_only else None
+    if args.update_oracles_only:
+        if existing_sum is None or existing_strat is None:
+            raise FileNotFoundError("Missing existing probe CSVs for --update-oracles-only; run full probe first.")
+        validate_oracle_refresh_meta(args.datasets, prev_meta, args.sjtu_train_stride, args.sjtu_test_stride)
 
     runner = None
     if not args.update_oracles_only:
@@ -547,7 +690,8 @@ def main():
 
     if "sustech" in args.datasets:
         ds = SUSTech1123Adapter()
-        sustech_lookup = build_sustech_full_lookup(ds)
+        sustech_raw2d = load_sustech_raw2d_and_clusters(ds)
+        sustech_tr_clus = map_sustech_clusters(ds.df_tr14, sustech_raw2d)
         eval_one_dataset(
             "SUSTech_14to20",
             ds,
@@ -560,22 +704,21 @@ def main():
             radii=(0, 40, 56),
             runner=runner,
             swallow_meta={
-                "proj_fns": {"L": ds.project_left, "R": ds.project_right},
-                "c0": ds.c0, "e1": ds.e1, "e2": ds.e2, "n_unit": ds.n_unit,
-                "eta_phys_col": "eta_mm",
-                "n_scale": float(np.linalg.norm(ds.n_plane)), "id_col": "seg_id",
-                "halo_px": SUSTECH_HALO_PX,
-                "full_lookup": sustech_lookup,
+                "id_col": "seg_id",
+                "raw2d": sustech_raw2d,
+                "coverage_source": "raw_2d_and_observed_footprint",
+                "tr_groups": sustech_tr_clus,
             },
             summary_rows=summary_rows,
             strat_rows=strat_rows,
+            signatures=signatures,
             existing_sum=existing_sum,
             existing_strat=existing_strat,
         )
 
     if "forliu" in args.datasets:
         fl = ForLiuAdapter()
-        forliu_lookup = build_forliu_full_lookup(fl, include_b23=True)
+        forliu_lookup = fl.raw_track_lookup((2, 3))
         eval_one_dataset(
             "ForLiu_B1toB23",
             fl,
@@ -588,14 +731,15 @@ def main():
             radii=(0, 64),
             runner=runner,
             swallow_meta={
-                "proj_fns": {"L": fl.project_left, "R": fl.project_right},
-                "c0": fl.c0, "e1": fl.e1, "e2": fl.e2, "n_unit": fl.n0,
-                "eta_phys_col": "eta_raw",
-                "n_scale": 1.0, "id_col": "track_id",
+                "id_col": "track_id",
                 "full_lookup": forliu_lookup,
+                "tr_groups": fl.df_b1["group_id"].to_numpy(int),
+                "coverage_source": "raw_2d_and_connected_mask",
+                "cross_block_identity": "unknown",
             },
             summary_rows=summary_rows,
             strat_rows=strat_rows,
+            signatures=signatures,
             existing_sum=existing_sum,
             existing_strat=existing_strat,
         )
@@ -607,6 +751,8 @@ def main():
         df_tr_s = sj.df_train[sj.df_train["frame"].isin(tr_frs)].reset_index(drop=True)
         df_te_s = sj.df_test[sj.df_test["frame"].isin(te_frs)].reset_index(drop=True)
         sjtu_lookup, (df_tr_s, df_te_s) = build_sjtu_full_lookup_and_ids(sj, df_tr_s, df_te_s)
+        n_unbound = int((df_tr_s.cluster_id < 0).sum())
+        df_tr_s = df_tr_s[df_tr_s.cluster_id >= 0].reset_index(drop=True)
         wt_perm_s = make_wrong_time_perm(df_te_s["frame"].unique(), min_shift=36, seed=123)
         eval_one_dataset(
             "SJTU_Temporal80_20",
@@ -620,29 +766,41 @@ def main():
             radii=(0, 64),
             runner=runner,
             swallow_meta={
-                "proj_fns": {"R": sj.project_right},
-                "c0": sj.c0, "e1": sj.e1, "e2": sj.e2, "n_unit": sj.n0,
-                "eta_phys_col": "eta_mm",
-                "n_scale": 1.0, "id_col": "seg_id",
+                "id_col": "seg_id",
                 "full_lookup": sjtu_lookup,
+                "coverage_source": "reprojected_center_only",
+                "n_excluded_unbound": n_unbound,
+                "tr_groups": df_tr_s["cluster_id"].to_numpy(int),
             },
             summary_rows=summary_rows,
             strat_rows=strat_rows,
+            signatures=signatures,
             existing_sum=existing_sum,
             existing_strat=existing_strat,
         )
 
-    pd.DataFrame(summary_rows).to_csv(sum_csv, index=False)
-    pd.DataFrame(strat_rows).to_csv(strat_csv, index=False)
-    meta_path = OUT_DIR / "probe_meta.json"
-    prev_meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+    sel_names = [DATASET_KEY_TO_NAME[k] for k in args.datasets]
+    out_sum_df = merge_probe_tables_preserving_unselected(pd.DataFrame(summary_rows), prev_sum_all, sel_names)
+    out_strat_df = merge_probe_tables_preserving_unselected(pd.DataFrame(strat_rows), prev_strat_all, sel_names)
+    out_sum_df.to_csv(sum_csv, index=False)
+    out_strat_df.to_csv(strat_csv, index=False)
+
+    all_present_keys = [
+        k for k, ds_name in DATASET_KEY_TO_NAME.items()
+        if ds_name in set(out_sum_df["dataset"].unique())
+    ]
     meta_payload = {
-        "version": "v2_fair_2f_oracle_and_fullrate_swallow",
+        "version": "v4_group_cv_content_bound",
+        "coverage_rule": "Paired t and t-dt, strict radius (boundary counted as a breach).",
+        "classification": "Connected mask may include adjacent markers. Center-only results make no halo claim.",
+        "input_signatures": signatures,
+        "csv_sha256": {path.name: file_digest(path) for path in (sum_csv, strat_csv)},
         "crop_sz": CROP_SZ,
-        "datasets": args.datasets,
-        "sjtu_train_stride": args.sjtu_train_stride,
-        "sjtu_test_stride": args.sjtu_test_stride,
-        "full_run_elapsed_s": prev_meta.get("elapsed_s", round(time.time() - t_all, 1))
+        "datasets": all_present_keys,
+        "last_refreshed_datasets": list(args.datasets),
+        "sjtu_train_stride": args.sjtu_train_stride if "sjtu" in args.datasets else prev_meta.get("sjtu_train_stride", args.sjtu_train_stride),
+        "sjtu_test_stride": args.sjtu_test_stride if "sjtu" in args.datasets else prev_meta.get("sjtu_test_stride", args.sjtu_test_stride),
+        "full_run_elapsed_s": prev_meta.get("full_run_elapsed_s", prev_meta.get("elapsed_s", round(time.time() - t_all, 1)))
         if args.update_oracles_only else round(time.time() - t_all, 1),
         "last_refresh_s": round(time.time() - t_all, 1),
     }

@@ -26,7 +26,6 @@
       [--max-frames N] [--max-age 8] [--gate-near 5] [--gate-far 50] [--ncc-thr 0.55] [--no-foam]
 """
 import argparse
-import glob
 import os
 import pickle
 import sys
@@ -42,6 +41,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 from detection_output import load_detections_pair
+from frame_identity import stereo_frames
 import rematch_rectified as rr  # noqa: E402
 
 CALIB = os.path.join(ROOT, "camera_calibration/params/stereo_calib_params_from_matlab_full.npz")
@@ -131,14 +131,16 @@ def sparse_match(tracks, dets, gate, extra_cost=None):
     rows += list(range(n_t))
     cols += [n_d + i for i in range(n_t)]
     vals += [BIG] * n_t
-    mat = csr_matrix((vals, (rows, cols)), shape=(n_t, n_d + n_t))
+    # SciPy discards explicit zeros. Each complete assignment uses n_t edges,
+    # so shifting real and dummy costs together preserves the optimum.
+    mat = csr_matrix((np.asarray(vals) + 1.0, (rows, cols)), shape=(n_t, n_d + n_t))
     ri, ci = min_weight_full_bipartite_matching(mat)
     matches = [(t, d) for t, d in zip(ri, ci) if d < n_d]
     mt, md = set(t for t, _ in matches), set(d for _, d in matches)
     return matches, set(range(n_t)) - mt, set(range(n_d)) - md
 
 
-def track_side(side, det_pkl, out_pkl, args):
+def read_detections(side, det_pkl, args):
     # --no-foam：剔除来自大连通域（天然水沫团）的检测点（v3 meta big_comp=1）。
     # 依据：标识物 30mm 圆片尺寸已知，>1500px² 连通域不可能是标识物/小粘连对；
     # 天然水沫变形、质心漂移，不是可靠的拉格朗日标记。
@@ -152,28 +154,23 @@ def track_side(side, det_pkl, out_pkl, args):
     else:
         with open(det_pkl, "rb") as f:
             detections = pickle.load(f)
+    return detections
+
+
+def track_side(side, det_pkl, out_pkl, args, *, detections=None, images=None):
+    if detections is None:
+        detections = read_detections(side, det_pkl, args)
+    img_files = (images or stereo_frames(ROOT))[side]
+    n_frames = frame_count(len(detections), len(img_files), args.max_frames)
     calib = np.load(CALIB)
     map1, map2 = calib[f"map1_{side}"], calib[f"map2_{side}"]
-    img_files = []
-    for ext in ("*.bmp", "*.png", "*.jpg"):
-        img_files = sorted(glob.glob(os.path.join(ROOT, f"data/{side}_images/{ext}")))
-        if img_files:
-            break
-    n_frames = min(len(detections), args.max_frames or len(detections))
-    if img_files:
-        n_frames = min(n_frames, len(img_files))
-    else:
-        print(f"  [警告] {side}: 未找到 data/{side}_images/ 原图，二级外观重捕将被跳过！")
-
-    warned_no_img = False
     tracks, done, next_id = [], [], 0
     for fi in range(n_frames):
         dets = [tuple(map(float, p)) for p in detections[fi]]
-        raw = cv2.imread(img_files[fi], 0) if fi < len(img_files) else None
-        if raw is None and img_files and not warned_no_img:
-            print(f"  [警告] {side}: 第 {fi} 帧读图失败（{img_files[fi]}），该帧二级外观重捕将跳过")
-            warned_no_img = True
-        cur_img = cv2.remap(raw, map1, map2, cv2.INTER_LINEAR).astype(np.float32) if raw is not None else None
+        raw = cv2.imread(img_files[fi], 0)
+        if raw is None:
+            raise OSError(f"Cannot decode image: {img_files[fi]}")
+        cur_img = cv2.remap(raw, map1, map2, cv2.INTER_LINEAR).astype(np.float32)
 
         for t in tracks:
             t.predict()
@@ -282,6 +279,14 @@ def track_side(side, det_pkl, out_pkl, args):
     print(f"saved {out_pkl}")
 
 
+def frame_count(detections, images, limit):
+    if limit is None and detections == images and images > 0:
+        return images
+    if limit is not None and 0 < limit <= detections <= images and detections in (limit, images):
+        return limit
+    raise ValueError(f"Frame count mismatch: {detections} detections, {images} images, limit={limit}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("det_l")
@@ -296,8 +301,13 @@ def main():
     ap.add_argument("--no-foam", action="store_true",
                     help="剔除 v3 meta 中 big_comp>=1（巨型水沫团及带内分类水沫）的检测点")
     args = ap.parse_args()
-    track_side("left", args.det_l, args.out_l, args)
-    track_side("right", args.det_r, args.out_r, args)
+    images = stereo_frames(ROOT)
+    jobs = [("left", args.det_l, args.out_l), ("right", args.det_r, args.out_r)]
+    loaded = {s: read_detections(s, det, args) for s, det, _ in jobs}
+    for side in loaded:
+        frame_count(len(loaded[side]), len(images[side]), args.max_frames)
+    for side, det, out in jobs:
+        track_side(side, det, out, args, detections=loaded.pop(side), images=images)
 
 
 if __name__ == "__main__":

@@ -21,7 +21,6 @@ import sys
 import time
 from pathlib import Path
 
-import cv2
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -181,7 +180,6 @@ def render_fig1_sustech(extractor: StreamingDinoExtractor) -> Path:
     y_te = cache["y_te"]
     seg_te = cache["seg_id"]
     p_l6_2fc = cache["pred_tr16_dino_l6_2f_causal"]
-    p_l6 = cache["pred_tr16_dino_l6_3f"]
     p_su = cache["pred_tr16_su_l612_3f"]
     p_pix = cache["pred_tr16_pixel3f"]
     p_msk = cache["pred_tr16_mask3f"]
@@ -299,13 +297,16 @@ def render_fig2_forliu(extractor: StreamingDinoExtractor) -> Path:
     t0 = time.time()
     print("\n[Fig 2] Rendering For Liu out-of-convex-hull dense completion figure...", flush=True)
     ds = ForLiuAdapter(sparse_only=True)
+    from wave_modeling.visual_wave.blind_hole_core import GroupCVRidgeDecoder
     sp_df = pd.read_csv(OUT_DIR / "forliu_sparse_summary.csv")
+    if "selected_groups" not in sp_df:
+        raise BenchmarkInputError("Regenerate ForLiu sparse results with known group identities.")
     if sp_df.empty or "score_plane" not in sp_df or not sp_df.score_plane.eq("full_training_pool").all():
         raise BenchmarkInputError("The ForLiu results need the full training-pool scoring normal.")
     nh, nw = compute_aligned_size(ds.h0, ds.w0, FORLIU_MASK.scale)
     sx, sy = nw / ds.w0, nh / ds.h0
 
-    # Exact same track split as Scenario B (seed=42, 25% test tracks, 10% sparse anchors ~5-6 pts/f)
+    # Same group split as Scenario B (seed=42, nominal 25% test and 10% training groups)
     setting = next(s for s in ds.sparse_splits(42) if s.fraction == 0.10)
     df_tr10, df_te = setting.train, setting.test
 
@@ -350,8 +351,8 @@ def render_fig2_forliu(extractor: StreamingDinoExtractor) -> Path:
 
     X_tr10 = assemble_features(sampled_dino, {}, ds.sides, "dino", "delta_fixed", ("L6", "L12"), "3f_diff", "tr10")
     X_te = assemble_features(sampled_dino, {}, ds.sides, "dino", "delta_fixed", ("L6", "L12"), "3f_diff", "te")
-    dec = RidgeDecoder(device=extractor.device).fit(
-        X_tr10, df_tr10["eta_dyn"].to_numpy(dtype=np.float64), df_tr10["frame"].to_numpy(dtype=int)
+    dec = GroupCVRidgeDecoder(device=extractor.device).fit(
+        X_tr10, df_tr10["eta_dyn"].to_numpy(dtype=np.float64), df_tr10["group_id"].to_numpy(dtype=int)
     )
     p_te_vis = dec.predict(X_te)
 
@@ -437,7 +438,7 @@ def render_fig2_forliu(extractor: StreamingDinoExtractor) -> Path:
         ("1_MASK_ONLY (3f, leak ceil)", "MASK_ONLY (3f, leak)", "#9467bd", "v", "-."),
         ("2_DINO_Delta (2f_causal)", "DINOv3 Causal (2f)", "#1f77b4", "o", "-"),
         ("3a_GaussianBlend (Anchor+DINO)", "Hybrid GaussianBlend", "#d62728", "D", "-"),
-        ("3c_ResidualKrig350_LOO (Anchor+DINO)", "ResidualKrig LOO (350mm)", "#ff7f0e", "P", "--"),
+        ("3c_ResidualKrig350_GroupOOF (Anchor+DINO)", "ResidualKrig group OOF (350mm)", "#ff7f0e", "P", "--"),
     ]
     for mkey, mlbl, col, mk, ls in method_styles:
         sub = sp_df[sp_df["method"] == mkey].sort_values("sparsity_pct")
@@ -452,7 +453,7 @@ def render_fig2_forliu(extractor: StreamingDinoExtractor) -> Path:
     ax_bl.set_xscale("log")
     ax_bl.set_xticks([5, 10, 25, 100])
     ax_bl.get_xaxis().set_major_formatter(matplotlib.ticker.ScalarFormatter())
-    ax_bl.set_xlabel("Retained 3D Anchor Track Fraction (%) [5% ~3 anchors/f -> 100% ~51 anchors/f]")
+    ax_bl.set_xlabel("Retained training groups (%)")
     ax_bl.set_ylabel("Out-of-Convex-Hull RMSE (mm)")
     ax_bl.set_title("(d) Out-of-Hull Error vs. 3D Anchor Fraction (3-Seed Mean $\\pm$ Std)")
     ax_bl.grid(alpha=0.3)
@@ -483,7 +484,7 @@ def render_fig2_forliu(extractor: StreamingDinoExtractor) -> Path:
     ax_br.set_xscale("log")
     ax_br.set_xticks([5, 10, 25, 100])
     ax_br.get_xaxis().set_major_formatter(matplotlib.ticker.ScalarFormatter())
-    ax_br.set_xlabel("Retained 3D Anchor Track Fraction (%) [Same-Window B1 Evaluation]")
+    ax_br.set_xlabel("Retained training groups (%) [same-window B1]")
     ax_br.set_ylabel("Common-Support Held-Out RMSE (mm)")
     ax_br.set_title("(e) Same-Window Error on Fixed Common Support (3 Seeds)")
     ax_br.grid(alpha=0.3)

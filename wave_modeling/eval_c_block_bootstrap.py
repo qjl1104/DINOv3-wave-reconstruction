@@ -1,29 +1,9 @@
-# wave_modeling/eval_c_block_bootstrap.py
-"""
-互谱波速 c 的诚实置信区间：片段级 cluster bootstrap。
-
-现状问题：eval_tracks.py（[相] 指标）与 diag_hovmoller_xcorr.py 的 bootstrap
-以『片段对』为重采样单元（200 次），但每条片段参与数十个对，对间强相关，
-导致 CI 过窄（基线 CI[2007,2008] mm/s，显然不可信）。
-
-本脚本以片段（轨迹）为重采样单元做 cluster bootstrap：有放回抽取片段
-（多重集），对 (i,j) 以其两端片段的重数之积 m_i*m_j 为权重倍数进入 WLS
-拟合（同一对在新样本中出现 m_i*m_j 次 ⇔ 权重乘 m_i*m_j，数学上严格等价）。
-重复 400 次得片段级 95% CI；并给出按时间分块（block）的变体（块内片段
-按中位帧分组共享权重，用于检查权重敏感性；长轨跨块、欧拉频率固定），
-与原版对级 CI 并排对比。
-
-物理部分零重写：_phase_pair / fit_cn / F_WAVE 从
-diag_hovmoller_xcorr import；load_series / _regrid_uniform 从 eval_tracks
-import。MAD 剔除 + 逐片段 debias + 带通片段构建 + 实测主峰换算频率 +
-两遍去周期模糊，是 eval_tracks.evaluate 的逐行同源复制（其未封装成
-可 import 的函数）；对级 bootstrap 亦按 eval_tracks 原样（同种子同次数）
-复现。（2026-08-04 口径修正后——解缠绕周期 1/f_meas + 测频抛物线插值——
-对级 CI 现为 [1991,1993]，文中 CI[2007,2008] 为修正前历史口径。）
-
-用法：.venv_fs/Scripts/python.exe wave_modeling/eval_c_block_bootstrap.py [pkl]
+"""互谱相速的重采样诊断。联合区间以本记录、f_L、展开周期及投影方向为条件。
+每对权重乘两端轨迹的抽样重数之积。对级和中位时刻分组仅作敏感性对照。
+不足 95% 有效的重复不报区间。留一簇重新检查近对和展开，固定原始预处理。
 """
 
+import json
 import argparse
 import os
 import sys
@@ -33,7 +13,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from particle_processing.archive_pairs import load_pair, sidecar_path
-from diag_hovmoller_xcorr import compute_cross_spectral, fit_cn  # noqa: E402
+from diag_hovmoller_xcorr import compute_cross_spectral, fit_arrays, unwrap_pairs  # noqa: E402
 from run_real_pinn import FPS, PKL, OUT, pca_plane_coords  # noqa: E402
 
 MIN_SEP = 300.0    # 同 eval_tracks
@@ -120,48 +100,35 @@ def build_pairs(pkl_path):
 
 
 def two_pass_unwrap(pairs, f_meas):
-    """同源复制 eval_tracks.evaluate 的两遍去周期模糊：
-    近距对（<NEAR_SEP）拟合初值 → 全体对 τ±kT 选最近候选展开
-    （候选周期用实测频率 1/f_meas，口径修正见
-    real_run/diag_c_bias_budget_results.txt §4）。
-    返回 (c2, n2, res_rms_ms, TAU_U)，TAU_U 为展开后的时滞数组。"""
-    near = pairs["SEP"] < NEAR_SEP
-    if near.sum() >= 3:
-        c1, n1, _ = fit_cn(list(zip(pairs["TAU"][near], pairs["DU"][near],
-                                    pairs["DV"][near], pairs["W"][near])))
-    else:
-        c1, n1, _ = fit_cn(list(zip(pairs["TAU"], pairs["DU"],
-                                    pairs["DV"], pairs["W"])))
-    tau_u = np.empty_like(pairs["TAU"])
-    for k, (tau, du, dv) in enumerate(zip(pairs["TAU"], pairs["DU"],
-                                          pairs["DV"])):
-        pred = (du * n1[0] + dv * n1[1]) / c1
-        cands = [tau + kk * (1.0 / f_meas) for kk in range(-3, 4)]
-        tau_u[k] = min(cands, key=lambda x: abs(x - pred))
-    c2, n2, res = fit_cn(list(zip(tau_u, pairs["DU"], pairs["DV"],
-                                  pairs["W"])))
-    return c2, n2, float(np.sqrt(np.mean(res ** 2)) * 1000.0), tau_u
+    """Compatibility helper for Euler-equivalent lags."""
+    _, _, c, n, res, tau = unwrap_pairs(pairs, pairs["TAU"], f_meas)
+    return c, n, float(np.sqrt(np.mean(res ** 2)) * 1000), tau
 
 
 def bootstrap_pair(tau_u, pairs, n_rep, seed):
-    """对级 bootstrap：与 eval_tracks.evaluate 逐行一致（同种子同次数）。"""
-    unwrapped = list(zip(tau_u, pairs["DU"], pairs["DV"], pairs["W"]))
+    """Pair dependence makes this a diagnostic only."""
     rng = np.random.default_rng(seed)
-    return np.array([fit_cn([unwrapped[k] for k in
-                             rng.integers(len(unwrapped),
-                                          size=len(unwrapped))])[0]
-                     for _ in range(n_rep)])
+    out = []
+    for _ in range(n_rep):
+        idx = rng.integers(len(tau_u), size=len(tau_u))
+        try:
+            c, _, _ = fit_arrays(tau_u[idx], pairs["DU"][idx], pairs["DV"][idx], pairs["W"][idx])
+        except ValueError:
+            continue
+        out.append(c)
+    return np.asarray(out)
 
 
 def _fit_with_multiplicity(tau_u, pairs, seg_cnt):
-    """给定每条片段的重数 seg_cnt，对 (i,j) 以 m_i*m_j 倍权重进入 fit_cn。
-    数学等价：同一行在 WLS 中重复 m 次 ⇔ 权重乘 m（fit_cn 内 sw=√w）。"""
+    """Conditional on fixed wraps. Recheck geometry on distinct supported pairs."""
     mult = seg_cnt[pairs["I"]] * seg_cnt[pairs["J"]]
     m = mult > 0
-    if m.sum() < 6:        # 与 eval_tracks 的最少对数门槛一致
+    if m.sum() < 6:
         return None
-    c, _, _ = fit_cn(list(zip(tau_u[m], pairs["DU"][m], pairs["DV"][m],
-                              pairs["W"][m] * mult[m])))
+    try:
+        c, _, _ = fit_arrays(tau_u[m], pairs["DU"][m], pairs["DV"][m], pairs["W"][m] * mult[m])
+    except ValueError:
+        return None
     return c
 
 
@@ -259,7 +226,7 @@ def bootstrap_segment_joint(tau_u_L, f_L, frags, nvec, pairs, n_seg, n_rep, seed
             u_b = _weighted_median(drifts[valid_d], cnt[valid_d])
             if u_b is not None:
                 f_e_b = f_L + k_b * u_b / (2.0 * np.pi)
-        if f_e_b is None:
+        if f_e_b is None or not np.isfinite(f_e_b) or f_e_b <= 0:
             continue
         cs_out.append(lam_b * f_e_b)
         fe_out.append(f_e_b)
@@ -280,8 +247,53 @@ def bootstrap_block(tau_u, pairs, blk_of_seg, n_rep, seed):
     return np.array(out)
 
 
-def _ci(cs):
-    return (float(np.percentile(cs, 2.5)), float(np.percentile(cs, 97.5)))
+def interval_summary(samples, requested):
+    """A conservative reporting rule, not a guarantee of coverage."""
+    values = np.asarray(samples)
+    values = values[np.isfinite(values) & (values > 0)]
+    if not 0 < requested or len(values) > requested:
+        raise ValueError("Invalid bootstrap counts")
+    rate = len(values) / requested
+    available = rate >= 0.95 and len(values) >= 100
+    lo, hi = map(float, np.percentile(values, [2.5, 97.5])) if available else (None, None)
+    return dict(boot_valid=len(values), boot_requested=requested, boot_success_rate=rate,
+                ci_available=available, ci_lo=lo, ci_hi=hi)
+
+
+def leave_one_cluster_out(result, clusters):
+    """Delete each cluster, refit phase wraps and recompute Euler correction.
+    Hold PCA, preprocessing and f_L fixed, as for the joint bootstrap.
+    """
+    pairs = result["pairs"]
+    f = result["f_L"]
+    labels = np.unique(clusters)
+    # Projection and slope are linear. Reuse the full-record duration tier
+    # and project both horizontal slopes onto each refitted direction.
+    phi, sx, dx = _precompute_hilbert_slopes(result["frags"], (1, 0))
+    _, sy, dy = _precompute_hilbert_slopes(result["frags"], (0, 1))
+    values = []
+    for label in labels:
+        keep = clusters != label
+        mask = keep[pairs["I"]] & keep[pairs["J"]]
+        p = {key: pairs[key][mask] for key in ("SEP", "DU", "DV", "W", "TAU_L")}
+        try:
+            _, _, c, n, _, _ = unwrap_pairs(p, p["TAU_L"], f)
+        except ValueError:
+            continue
+        freq = phi / (2 * np.pi) + (sx * n[0] + sy * n[1]) * f / c
+        valid = keep & (freq >= 0.5) & (freq <= 1.2)
+        if valid.any():
+            fe = np.median(freq[valid])
+        else:
+            drift = dx * n[0] + dy * n[1]
+            valid = keep & np.isfinite(drift)
+            if not valid.any():
+                continue
+            fe = f + np.median(drift[valid]) * f / c
+        if np.isfinite(fe) and fe > 0:
+            values.append(float(c * fe / f))
+    return dict(loco_valid=len(values), loco_requested=len(labels),
+                loco_min=min(values, default=None), loco_max=max(values, default=None))
 
 
 def main():
@@ -300,7 +312,8 @@ def main():
     frags = cs_out["frags"]
     pairs = cs_out["pairs"]
     if not cs_out["ok"]:
-        raise RuntimeError(f"有效片段对不足（{len(pairs['I'])} 个），无法做 bootstrap")
+        print("无法辨识相速", cs_out.get("reason", cs_out["status"]))
+        return
     f_L = cs_out["f_L"]
     eul, ref = cs_out["euler"], cs_out["ref"]
     f_E = eul["f_E"]
@@ -357,84 +370,43 @@ def main():
         print("[粒子] 未找到 *_ids.pkl 边车文件，仅给片段级 CI（可能偏窄）")
 
     period_fr = FPS / f_E
-    rows = []
-    cs_blk_main = None
+    rows = [
+        ("pair sensitivity", cs_pair, N_BOOT_PAIR),
+        ("segment", cs_seg, N_BOOT_SEG),
+        ("segment joint", cs_joint, N_BOOT_SEG),
+    ]
+    if cs_part is not None:
+        rows.extend([("particle", cs_part, N_BOOT_SEG),
+                     ("particle joint", cs_part_joint, N_BOOT_SEG)])
     for mult_T in (1, 2, 4):
-        blk_len = mult_T * period_fr
-        blk = np.floor((f_med - f_lo) / blk_len).astype(int)
+        blk = np.floor((f_med - f_lo) / (mult_T * period_fr)).astype(int)
         cs_b = bootstrap_block(tau_u, pairs, blk, N_BOOT_BLK, SEED_BLK)
-        lo, hi = _ci(cs_b)
-        rows.append((f"轨迹中位时刻分组权重敏感性（{mult_T}T≈"
-                     f"{blk_len:.0f}帧, K={int(blk.max()) + 1}）",
-                     len(cs_b), float(np.median(cs_b)), lo, hi))
-        if mult_T == 2:
-            cs_blk_main = cs_b
+        rows.append((f"median-time sensitivity {mult_T}T", cs_b, N_BOOT_BLK))
 
-    lo_p, hi_p = _ci(cs_pair)
-    lo_s, hi_s = _ci(cs_seg)
-    lo_j, hi_j = _ci(cs_joint) if len(cs_joint) else (lo_s, hi_s)
-
-    # ---- 对比表 ----
-    print("\n========== 欧拉相速 c_E 重采样结果（中位时刻分组仅作敏感性检查）==========")
-    print(f"{'方法':<34s} | {'次数':>4s} | {'中位':>5s} | "
-          f"{'P2.5':>5s} | {'P97.5':>5s} | {'宽度':>4s}")
-    print("-" * 74)
-    print(f"{'对级 bootstrap（原版, eval_tracks 同款）':<34s} | "
-          f"{len(cs_pair):>4d} | {np.median(cs_pair):>5.0f} | "
-          f"{lo_p:>5.0f} | {hi_p:>5.0f} | {hi_p - lo_p:>4.0f}")
-    print(f"{'片段级 cluster bootstrap':<34s} | "
-          f"{len(cs_seg):>4d} | {np.median(cs_seg):>5.0f} | "
-          f"{lo_s:>5.0f} | {hi_s:>5.0f} | {hi_s - lo_s:>4.0f}")
-    if len(cs_joint):
-        lo_fe, hi_fe = _ci(fe_joint)
-        print(f"{'片段级联合 bootstrap（含 f_E 方差）':<34s} | "
-              f"{len(cs_joint):>4d} | {np.median(cs_joint):>5.0f} | "
-              f"{lo_j:>5.0f} | {hi_j:>5.0f} | {hi_j - lo_j:>4.0f}")
-    for name, n, med, lo, hi in rows:
-        print(f"{name:<34s} | {n:>4d} | {med:>5.0f} | "
-              f"{lo:>5.0f} | {hi:>5.0f} | {hi - lo:>4.0f}")
-    if cs_part is not None and len(cs_part):
-        lo_c, hi_c = _ci(cs_part)
-        print(f"{'粒子级 cluster bootstrap':<34s} | "
-              f"{len(cs_part):>4d} | {np.median(cs_part):>5.0f} | "
-              f"{lo_c:>5.0f} | {hi_c:>5.0f} | {hi_c - lo_c:>4.0f}")
-    if cs_part_joint is not None and len(cs_part_joint):
-        lo_pj, hi_pj = _ci(cs_part_joint)
-        lo_pf, hi_pf = _ci(fe_part)
-        print(f"{'粒子级联合 bootstrap（含 f_E 方差）':<34s} | "
-              f"{len(cs_part_joint):>4d} | {np.median(cs_part_joint):>5.0f} | "
-              f"{lo_pj:>5.0f} | {hi_pj:>5.0f} | {hi_pj - lo_pj:>4.0f}")
-    print("-" * 74)
-    deff = ((hi_s - lo_s) / max(hi_p - lo_p, 1e-9)) ** 2
-    print(f"[设计效应] 片段级/对级 CI 宽度比 "
-          f"{(hi_s - lo_s) / max(hi_p - lo_p, 1e-9):.1f}× "
-          f"⇒ 对级把有效样本量高估约 {deff:.0f} 倍")
-    print(f"[结论] c_E 波数片段级 95% CI [{lo_s:.0f}, {hi_s:.0f}]（半宽 {(hi_s - lo_s) / 2:.1f}）；"
-          f"联合(含 f_E) 95% CI [{lo_j:.0f}, {hi_j:.0f}]（半宽 {(hi_j - lo_j) / 2:.1f}，"
-          f"f_E 95% CI [{lo_fe:.5f}, {hi_fe:.5f}] Hz；系统误差另计）"
-          if len(cs_joint) else
-          f"[结论] c_E 统计不确定度 ≈ ±{(hi_s - lo_s) / 4:.0f} mm/s"
-          f"（片段级 95% CI [{lo_s:.0f}, {hi_s:.0f}]，半宽 {(hi_s - lo_s) / 2:.0f}；系统误差另计）")
-    if cs_part_joint is not None and len(cs_part_joint):
-        print(f"[结论-粒子级] c_E 物理粒子级联合(含 f_E) 95% CI [{lo_pj:.0f}, {hi_pj:.0f}]"
-              f"（半宽 {(hi_pj - lo_pj) / 2:.1f}；f_E 95% CI [{lo_pf:.5f}, {hi_pf:.5f}] Hz；"
-              f"仍未含全部片段共享同一段 20s 记录的共模误差，系统误差另计）")
-
-    # ---- 图 ----
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     fig, ax = plt.subplots(figsize=(9, 5))
-    plotted = np.concatenate([a for a in (cs_pair, cs_seg, cs_blk_main) if a is not None and len(a)])
-    bins = np.linspace(plotted.min() - 5, plotted.max() + 5, 60)
-    ax.hist(cs_pair, bins=bins, alpha=0.6, density=True,
-            label=f"pair-level CI [{lo_p:.0f},{hi_p:.0f}]")
-    ax.hist(cs_seg, bins=bins, alpha=0.6, density=True,
-            label=f"segment cluster CI [{lo_s:.0f},{hi_s:.0f}]")
-    if cs_blk_main is not None:
-        lo_b, hi_b = _ci(cs_blk_main)
-        ax.hist(cs_blk_main, bins=bins, alpha=0.45, density=True,
-                label=f"median-time groups (2T), weight sensitivity [{lo_b:.0f},{hi_b:.0f}]")
+    for name, samples, requested in rows:
+        stats = interval_summary(samples, requested)
+        label = f"{name} {stats['boot_valid']}/{requested}"
+        if stats["ci_available"]:
+            label += f" [{stats['ci_lo']:.1f}, {stats['ci_hi']:.1f}]"
+        else:
+            label += " (interval unavailable)"
+        print(label)
+        if name in ("segment joint", "particle joint") and stats["ci_available"]:
+            fe = fe_joint if name == "segment joint" else fe_part
+            print("f_E (Hz)", np.percentile(fe, [2.5, 97.5]))
+        if name == "particle joint":
+            stats.update(leave_one_cluster_out(cs_out, clus))
+            print("[particle_joint]", json.dumps(stats, allow_nan=False))
+        if name in ("pair sensitivity", "segment joint", "particle joint", "median-time sensitivity 2T"):
+            if len(samples):
+                ax.hist(samples, bins=36, alpha=0.45, density=True, label=label)
+            else:
+                ax.plot([], [], label=label)
+    print("条件区间固定本记录、f_L、展开周期和投影方向。仅展示有效重采样的分布。")
     ax.axvline(c2, color="k", lw=1.5, label=f"Euler c_E={c2:.0f}")
     ax.axvline(ref["c_stokes"], color="g", ls="--", lw=1.2,
                label=f"3rd Stokes {ref['c_stokes']:.0f}")

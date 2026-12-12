@@ -175,8 +175,12 @@ def spatial_fit(events, initial=None):
         lambda k: -coherence(k),
         initial,
         method="Nelder-Mead",
-        options=dict(xatol=1.0e-8, fatol=1.0e-9, maxiter=200),
+        # Absolute steps keep both axes active even for cardinal directions.
+        options=dict(xatol=1.0e-8, fatol=1.0e-9, maxiter=200,
+                     initial_simplex=np.vstack((initial, initial + np.eye(2) * 0.00025))),
     )
+    if not result.success or not np.isfinite(result.fun) or not np.isfinite(result.x).all():
+        raise RuntimeError(f"Spatial phase optimization failed: {result.message}")
     return result.x, float(-result.fun)
 
 
@@ -215,8 +219,10 @@ def mode_refine(train, stable, k):
             [-0.05, -0.05, 1.24, -np.inf, -np.inf, -np.inf],
             [0.05, 0.05, 1.76, np.inf, np.inf, np.inf],
         ),
-    ).x
-    return q[:2], float(q[2])
+    )
+    if not q.success or not np.isfinite(q.x).all():
+        raise RuntimeError(f"Mode refinement failed: {q.message}")
+    return q.x[:2], float(q.x[2])
 
 
 def empirical_coefficients(train, k, f, ffirst, flast):

@@ -34,6 +34,13 @@
 
 import os
 import pickle
+from pathlib import Path
+import tempfile
+
+if __package__:
+    from .archive_pairs import file_sha256, writer_lock
+else:
+    from archive_pairs import file_sha256, writer_lock
 
 import cv2
 import numpy as np
@@ -431,7 +438,7 @@ def match_pairs(rect_left, rect_right):
     三阶段零先验匹配（2026-12 升级）：
     1. 宽窗扫描并自动 RANSAC 估计平均液面视差平面（或采用外部给定 DISP_PLANE）；
     2. 由视差平面内高置信对自适应估计时变极线垂直偏移 dy0(t)；
-    3. 按去漂移残差 |dy − dy0(t)| ≤ MAX_MED_DY 精筛并做匈牙利 1-to-1 指派。"""
+    3. 按片段中位数 median(|dy − dy0(t)|) ≤ MAX_MED_DY 精筛并做匈牙利 1-to-1 指派。"""
     nL, nR = len(rect_left), len(rect_right)
     pos_l = [{f: k for k, f in enumerate(fl)} for fl, _ in rect_left]
     pos_r = [{f: k for k, f in enumerate(fr)} for fr, _ in rect_right]
@@ -607,6 +614,88 @@ def triangulate_pairs(pairs, rect_left, rect_right, raw_left, raw_right, P1, P2,
     return trajs_3d
 
 
+def point_residuals(kept, kept_pairs, left, right, curve):
+    """Signed per-point vertical disparity in the original triangulation order.
+
+    The selection gate is a segment median. Individual exceedances remain
+    in the primary product. A frame mismatch is never filled by reprojection.
+    """
+    if len(kept) != len(kept_pairs):
+        raise ValueError("Mismatched retained tracks and stereo pairs")
+    raw, frame = [], []
+    offsets = [0]
+    for track, (i, j, _) in zip(kept, kept_pairs):
+        a, b = left[i].points, right[j].points
+        common = sorted(a.keys() & b.keys())
+        if not np.array_equal(common, track[:, 0]):
+            raise ValueError("Stereo frames do not match the 3D trajectory")
+        frame.extend(common)
+        raw.extend(float(a[f][1]) - float(b[f][1]) for f in common)
+        offsets.append(len(frame))
+    frame = np.asarray(frame, dtype=np.int64)
+    if frame.size and (curve is None or frame.min() < 0 or frame.max() >= len(curve)):
+        raise ValueError("Missing drift calibration for retained frames")
+    dy0 = np.asarray(curve)[frame] if frame.size else np.empty(0)
+    raw = np.asarray(raw, dtype=float)
+    if not np.isfinite(raw - dy0).all():
+        raise ValueError("Non-finite vertical residual")
+    return dict(offsets=np.asarray(offsets), frame=frame, dy_raw_px=raw,
+                dy0_px=dy0, dy_corrected_px=raw - dy0)
+
+
+def dy_input_hashes(left, right, calibration):
+    return dict(left_sha256=file_sha256(left), right_sha256=file_sha256(right),
+                calibration_sha256=file_sha256(calibration))
+
+
+def save_point_residuals(primary, residuals, source_hashes):
+    """Write an optional annotation, leaving legacy trajectory schemas intact."""
+    primary = Path(primary)
+    path = primary.with_name(primary.stem + "_dy.npz")
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        temp = Path(tmp) / path.name
+        np.savez_compressed(temp, trajectory_sha256=file_sha256(primary),
+                            convention="y_left - y_right - dy0(frame), rectified pixels",
+                            **source_hashes, **residuals)
+        os.replace(temp, path)
+    absolute = np.abs(residuals["dy_corrected_px"])
+    print(f"[逐点纵差] {path} | " + " | ".join(
+        f">{k:g}px: {int((absolute > k).sum())}/{len(absolute)}" for k in (1.5, 5, 10)))
+
+
+def load_point_residuals(primary, *, source_hashes=None):
+    """Verify alignment against the primary file and, if provided, both 2D inputs."""
+    primary = Path(primary)
+    with writer_lock(primary):
+        with np.load(primary.with_name(primary.stem + "_dy.npz")) as audit:
+            if str(audit["trajectory_sha256"]) != file_sha256(primary):
+                raise ValueError("Vertical residuals belong to another trajectory archive")
+            if source_hashes and any(str(audit[k]) != v for k, v in source_hashes.items()):
+                raise ValueError("Vertical residuals belong to different 2D tracks or calibration")
+            with primary.open("rb") as f:
+                tracks = pickle.load(f)
+            frame, offsets = audit["frame"], audit["offsets"]
+            dy = audit["dy_corrected_px"]
+            if (not np.issubdtype(offsets.dtype, np.integer)
+                    or not np.array_equal(offsets, np.cumsum([0] + list(map(len, tracks))))
+                    or frame.shape != (offsets[-1],) or dy.shape != frame.shape
+                    or not np.isfinite(dy).all()
+                    or not np.array_equal(dy, audit["dy_raw_px"] - audit["dy0_px"])):
+                raise ValueError("Invalid vertical residual annotation")
+    for track, start, end in zip(tracks, offsets, offsets[1:]):
+        if not np.array_equal(track[:, 0], frame[start:end]):
+            raise ValueError("Vertical residual frames do not match trajectory")
+    return tracks, np.split(dy, offsets[1:-1]) if tracks else []
+
+
+def tracks_with_dy_limit(primary, limit_px):
+    """Sensitivity analysis only. Preserve track indices and absolute frames."""
+    if not np.isfinite(limit_px) or limit_px < 0:
+        raise ValueError("Expected a finite, nonnegative residual limit")
+    tracks, residuals = load_point_residuals(primary)
+    return [track[np.abs(dy) <= limit_px] for track, dy in zip(tracks, residuals)]
+
+
 if __name__ == "__main__":
     import sys
     # 可选命令行覆盖输入/输出（默认验证过的 *_optimized.pkl → trajectories_3d_v2.pkl）
@@ -614,6 +703,7 @@ if __name__ == "__main__":
     traj_r_path = sys.argv[2] if len(sys.argv) > 2 else TRAJ_R
     out_pkl = sys.argv[3] if len(sys.argv) > 3 else OUT_PKL
     out_png = sys.argv[4] if len(sys.argv) > 4 else OUT_PNG
+    hashes = dy_input_hashes(traj_l_path, traj_r_path, CALIB)
     with open(traj_l_path, "rb") as f:
         raw_left = pickle.load(f)
     with open(traj_r_path, "rb") as f:
@@ -652,13 +742,14 @@ if __name__ == "__main__":
                                  raw_left, raw_right, P1, P2)
 
     # 质量过滤：深度范围 + 水平跨度
-    kept = []
-    for tr in trajs_3d:
+    kept, accepted = [], []
+    for tr, pair in zip(trajs_3d, pairs):
         z_med = np.median(tr[:, 3])
         extent = max(np.ptp(tr[:, 1]), np.ptp(tr[:, 2])
                    )
         if DEPTH_RANGE[0] <= z_med <= DEPTH_RANGE[1] and extent <= MAX_EXTENT_UV:
             kept.append(tr)
+            accepted.append(pair)
     print(f"三角化后质量过滤：{len(kept)}/{len(trajs_3d)} 条保留")
     # 注意：保持按片段分组的输出（不在此去重合并）——系统深度偏差是逐片段的，
     # 下游 run_real_pinn 的逐轨迹 debias 必须在片段粒度上做；
@@ -671,8 +762,13 @@ if __name__ == "__main__":
               f"Y [{allpts[:,2].min():.0f}, {allpts[:,2].max():.0f}] mm, "
               f"Z med {np.median(allpts[:,3]):.0f} mm")
 
-    with open(out_pkl, "wb") as f:
-        pickle.dump(kept, f)
+    residuals = point_residuals(kept, accepted, raw_left, raw_right, LAST_DY0_CURVE)
+    if hashes != dy_input_hashes(traj_l_path, traj_r_path, CALIB):
+        raise RuntimeError("Stereo inputs changed during matching")
+    with writer_lock(out_pkl):
+        with open(out_pkl, "wb") as f:
+            pickle.dump(kept, f)
+        save_point_residuals(out_pkl, residuals, hashes)
     print(f"已保存 {out_pkl}")
 
     # 诊断图：匹配对的矫正轨迹 dy/disp 随帧变化 + 3D 散点

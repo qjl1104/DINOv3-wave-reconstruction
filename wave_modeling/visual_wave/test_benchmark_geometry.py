@@ -289,6 +289,307 @@ class BlindHoleLeakfreeTest(unittest.TestCase):
         err_vp = float(np.sqrt(np.mean((p_vp - y_true) ** 2)))
         self.assertLess(err_vp, err_raw * 0.25)
 
+    def test_crop_offset_oracle_zero_outside_crop_and_inside_hole_leakage(self):
+        import cv2
+        from .blind_hole_core import CROP_SZ, HALF, extract_crop_offset_oracle_row, make_hole_and_ring_masks
+
+        w0, h0 = 800, 600
+        uc, vc = 400, 300
+        r_blind = 56
+        hole_px, _, _, _ = make_hole_and_ring_masks(r_blind)
+
+        # Build two full-frame masks that are IDENTICAL inside the blind-holed 256x256 ring,
+        # but differ drastically inside the blind hole and outside the 256x256 crop boundary
+        # (including connected components straddling both boundaries).
+        full_a = np.zeros((h0, w0), dtype=np.uint8)
+        # Valid outside-hole blob inside crop
+        cv2.circle(full_a, (uc + 80, vc - 20), 6, 255, -1)
+        # Straddling blob crossing the 256x256 right border (x = uc + 128)
+        cv2.rectangle(full_a, (uc + 120, vc + 10), (uc + 170, vc + 24), 255, -1)
+        # Straddling blob crossing the R=56 blind-hole rim
+        cv2.rectangle(full_a, (uc - 70, vc - 6), (uc - 20, vc + 6), 255, -1)
+
+        full_b = full_a.copy()
+        # Mutate outside-crop extension and inside-hole core drastically in full_b
+        cv2.rectangle(full_b, (uc + 128, vc - 80), (uc + 260, vc + 90), 255, -1)
+        full_b[vc - 30:vc + 30, uc - 30:uc + 30] = 255
+
+        def _crop_mask(full_m: np.ndarray) -> np.ndarray:
+            pad = cv2.copyMakeBorder(full_m, HALF, HALF, HALF, HALF, cv2.BORDER_CONSTANT, value=0)
+            cm = pad[vc:vc + CROP_SZ, uc:uc + CROP_SZ].copy()
+            cm[hole_px] = 0
+            return cm
+
+        row_a = extract_crop_offset_oracle_row(_crop_mask(full_a), float(uc), float(vc), w0, h0)
+        row_b = extract_crop_offset_oracle_row(_crop_mask(full_b), float(uc), float(vc), w0, h0)
+        np.testing.assert_array_equal(row_a, row_b)
+
+    def test_sample_key_alignment_invariance_under_row_reversal(self):
+        from .eval_visual_physics_coupling import align_predictions_by_sample_keys
+
+        df_orig = pd.DataFrame({
+            "frame": [400, 402, 404, 406],
+            "seg_id": [10, 10, 21, 35],
+            "u_mm": [-120.4, -118.1, 45.2, 80.7],
+            "v_mm": [30.2, 33.9, -50.6, 140.0],
+            "eta_mm": [12.0, 8.5, -19.0, 4.2],
+        })
+        pred_orig = np.array([11.5, 8.0, -18.2, 4.0], dtype=np.float64)
+
+        # Reverse test sample order completely
+        df_rev = df_orig.iloc[::-1].reset_index(drop=True)
+        aligned_rev = align_predictions_by_sample_keys(
+            df_orig["frame"].to_numpy(),
+            df_orig["seg_id"].to_numpy(),
+            df_orig["u_mm"].to_numpy(),
+            df_orig["v_mm"].to_numpy(),
+            pred_orig,
+            df_rev,
+        )
+        rmse_orig = float(np.sqrt(np.mean((pred_orig - df_orig["eta_mm"].to_numpy()) ** 2)))
+        rmse_rev = float(np.sqrt(np.mean((aligned_rev - df_rev["eta_mm"].to_numpy()) ** 2)))
+        self.assertAlmostEqual(rmse_orig, rmse_rev, places=12)
+
+        df_tampered = df_rev.copy()
+        df_tampered.loc[0, "seg_id"] = 999
+        with self.assertRaises(ValueError):
+            align_predictions_by_sample_keys(
+                df_orig["frame"].to_numpy(),
+                df_orig["seg_id"].to_numpy(),
+                df_orig["u_mm"].to_numpy(),
+                df_orig["v_mm"].to_numpy(),
+                pred_orig,
+                df_tampered,
+            )
+
+    def test_raw2d_multiframe_and_observed_stencil_missing_and_overlap(self):
+        from .blind_hole_core import audit_sustech_raw2d_multiframe
+        from .eval_visual_physics_coupling import audit_grid_stencils
+
+        df_te = pd.DataFrame({
+            "seg_id": [1, 2, 3],
+            "frame": [500, 500, 500],
+            "t_s": [28.74, 28.74, 28.74],
+            "u_mm": [0.0, 0.0, 0.0],
+            "v_mm": [0.0, 0.0, 0.0],
+            "u_L": [500.0, 500.0, 500.0],
+            "v_L": [400.0, 400.0, 400.0],
+            "u_R": [500.0, 500.0, 500.0],
+            "v_R": [400.0, 400.0, 400.0],
+        })
+        # Sample 1: safe across all 3 frames (0, 4, 8)
+        # Sample 2: safe at 0 and 8, but breaches halo at middle lag=4 (dist=80 >= 88-10.8=77.2)
+        # Sample 3: safe at 0 and 8, but missing raw 2D record at middle lag=4 -> unverified_missing
+        raw2d_pack = {
+            "seg_to_lr": {1: (11, 21), 2: (12, 22), 3: (13, 23)},
+            "track_uv": {
+                "L": {
+                    (11, 500): (505.0, 402.0), (11, 496): (512.0, 405.0), (11, 492): (520.0, 410.0),
+                    (12, 500): (505.0, 400.0), (12, 496): (580.0, 400.0), (12, 492): (510.0, 400.0),
+                    (13, 500): (504.0, 400.0), (13, 492): (510.0, 400.0),
+                },
+                "R": {
+                    (21, 500): (503.0, 401.0), (21, 496): (508.0, 403.0), (21, 492): (515.0, 405.0),
+                    (22, 500): (503.0, 400.0), (22, 496): (505.0, 400.0), (22, 492): (508.0, 400.0),
+                    (23, 500): (502.0, 400.0), (23, 496): (505.0, 400.0), (23, 492): (507.0, 400.0),
+                },
+            },
+        }
+        aud = audit_sustech_raw2d_multiframe(
+            df_te, w0=1200, h0=900, raw2d_pack=raw2d_pack, r_blind=88, offsets=(0, 4, 8), halo_px=10.8
+        )
+        self.assertEqual(aud["n_verified_safe"], 1)
+        self.assertEqual(aud["n_halo_breach"], 1)
+        self.assertEqual(aud["n_unverified_missing"], 1)
+        self.assertTrue(aud["mask_verified_safe"][0])
+        self.assertTrue(aud["mask_halo_breach"][1])
+        self.assertTrue(aud["mask_unverified_missing"][2])
+
+        # All lag inputs must be known. The missing left view at lag 4 in
+        # sample 3 must remove every node even where its query geometry looks safe.
+        raw2d_pack["footprints"] = {
+            (side, tid, fr): np.array([pt]) for side, tracks in raw2d_pack["track_uv"].items()
+            for (tid, fr), pt in tracks.items()
+        }
+        guv = np.array([[500., 400.], [590., 400.]])
+        xy = np.array([[0., 0.], [80., 0.]])
+        z = np.array([[15., 1.e7]])
+
+        def evaluate():
+            return audit_grid_stencils(df_te, 1200, 900, raw2d_pack, xy, guv, guv,
+                                       np.array([500]), np.array([28.74]), z, 2*z, 56, (0, 4))
+        data = evaluate()
+        checked = data[data.template == "Observed"].reset_index(drop=True)
+        self.assertAlmostEqual(checked.visual[0], 15.)
+        self.assertAlmostEqual(checked.mask_only[0], 30.)
+        self.assertEqual(checked.overlap_weight[0], 0.)
+        self.assertFalse(checked.supported[2])
+        self.assertTrue(np.isnan(checked.visual[2]))
+        self.assertFalse(checked.fallback.any())
+        query = data[data.template == "Query"]
+        self.assertEqual(query.missing_track_weight.iloc[2], 1.)
+        raw2d_pack["footprints"].clear()
+        changed = evaluate()
+        np.testing.assert_array_equal(query.visual, changed[changed.template == "Query"].visual)
+        self.assertFalse(changed[changed.template == "Observed"].supported.any())
+
+    def test_dilated_component_intersection_regressions(self):
+        import cv2
+        from .blind_hole_core import component_footprint, footprint_hits_crop
+        gray = np.zeros((160, 160), np.uint8)
+        self.assertIsNone(component_footprint(gray, 80, 80))
+        cv2.circle(gray, (80, 80), 6, 255, -1)
+        pixels = component_footprint(gray, 80, 80)
+        self.assertTrue(footprint_hits_crop(pixels, [[126, 80]], 56)[0])
+        # Rounded target and grid centers, and measured dilated pixels from
+        # frame 809/segment 116/right/node 94 and 459/108/left/nodes 44,56.
+        for target, node, px, radius in (
+            ((590.884, 812.348), (636, 812), (580, 808), 56),
+            ((813.820, 845.852), (744, 815), (824, 852), 88),
+            ((813.820, 845.852), (830, 771), (811, 857), 88),
+        ):
+            self.assertLess(np.linalg.norm(np.subtract(target, node)), radius-10.8)
+            self.assertTrue(footprint_hits_crop(np.array([px]), [node], radius)[0])
+        for x, hit in ((-129, False), (-128, True), (56, False), (57, True), (128, False)):
+            self.assertEqual(footprint_hits_crop(np.array([[x, 0]]), [[0, 0]], 56)[0], hit)
+
+    def test_signed_grid_rejects_changed_payload(self):
+        import json
+        from .eval_visual_physics_coupling import grid_payload_digest, verify_grid_cache_signature
+        signature = {"grid_inputs_sha256": "input"}
+        data = {"cache_signature_json": np.array(json.dumps(signature)), "r56_Z_wave": np.arange(5)}
+        self.assertFalse(verify_grid_cache_signature(data, signature))
+        data["payload_sha256"] = np.array(grid_payload_digest(data))
+        self.assertTrue(verify_grid_cache_signature(data, signature))
+        data["r56_Z_wave"] = data["r56_Z_wave"][::-1]
+        self.assertFalse(verify_grid_cache_signature(data, signature))
+
+    def test_demodulation_recounts_independent_windows(self):
+        from .eval_blind_dense_wavefield import frequency_support
+        t = np.r_[20. + np.arange(60)/25., 28., 29.]
+        y = np.sin(2*np.pi*t)[:, None]
+        sel = np.ones_like(y, dtype=bool)
+        d = frequency_support(y, t, sel, ~sel)
+        self.assertEqual(d["all"]["pooled_effective_by_window"]["test"]["cells"], 2)
+        self.assertEqual(d["test"]["effective"]["cells"], 0)
+        self.assertIsNone(d["test"]["peak_hz"])
+        self.assertEqual(d["transition"]["effective"]["cells"], 60)
+        self.assertAlmostEqual(d["transition"]["peak_hz"], 1., delta=.03)
+        self.assertEqual(d["all"]["no_bright"]["cells"], 0)
+
+    def test_duplicate_target_and_changed_frame_rejected(self):
+        from .eval_visual_physics_coupling import align_predictions_by_sample_keys
+        from .blind_hole_core import sustech_input_digest
+        from types import SimpleNamespace
+
+        df = pd.DataFrame(dict(frame=[809, 809], seg_id=[116, 116], u_mm=[0., 0.], v_mm=[1., 1.]))
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            align_predictions_by_sample_keys([809, 813], [116, 116], [0., 0.], [1., 1.], [2., 3.], df)
+        with TemporaryDirectory() as td:
+            path = Path(td)
+            a, b = path / "809.bmp", path / "813.bmp"
+            a.write_bytes(b"aaaa")
+            b.write_bytes(b"bbbb")
+            ds = SimpleNamespace(map_l={809: a}, map_r={809: a}, base_dir=path, test_wt_perm={},
+                                 calib=dict.fromkeys(("K1","K2","R","T","D1","D2"), np.eye(3)),
+                                 df_primary=df, df_tr14=df, df_tr16=df)
+            with patch("wave_modeling.visual_wave.blind_hole_core.sha256_file",
+                       side_effect=lambda p: p.read_bytes().hex() if p in (a,b) else "same"):
+                before = sustech_input_digest(ds, [809])
+                ds.map_l[809] = b
+                self.assertNotEqual(before, sustech_input_digest(ds, [809]))
+
+    def test_partial_probe_refresh_preserves_unselected_datasets_and_rejects_stride_change(self):
+        from .probe_blind_hole import merge_probe_tables_preserving_unselected, validate_oracle_refresh_meta
+
+        prev_df = pd.DataFrame({
+            "dataset": ["SUSTech_14to20", "ForLiu_B1toB23", "SJTU_Temporal80_20"],
+            "method": ["m1", "m1", "m1"],
+            "R2": [0.56, 0.14, 0.28],
+        })
+        new_sjtu = pd.DataFrame({
+            "dataset": ["SJTU_Temporal80_20"],
+            "method": ["m1"],
+            "R2": [0.29],
+        })
+        merged = merge_probe_tables_preserving_unselected(new_sjtu, prev_df, ["SJTU_Temporal80_20"])
+        self.assertEqual(merged["dataset"].tolist(), ["SUSTech_14to20", "ForLiu_B1toB23", "SJTU_Temporal80_20"])
+        self.assertAlmostEqual(float(merged.loc[merged["dataset"] == "SJTU_Temporal80_20", "R2"].iloc[0]), 0.29)
+
+        with self.assertRaises(ValueError):
+            validate_oracle_refresh_meta(
+                ["sjtu"], {"sjtu_train_stride": 4, "sjtu_test_stride": 3}, sjtu_train_stride=2, sjtu_test_stride=3
+            )
+
+
+def run_sustech_integration(out):
+    """Opt-in real-image smoke test (requires SUSTech data and local DINO weights).
+
+    Run in a separate process with an empty directory. This deliberately reduced
+    training set tests the pipeline, never the published accuracy numbers.
+    """
+    import sys
+    import torch
+    from . import eval_visual_physics_coupling as grid
+    from . import eval_zerodc_multilag as zdc
+    from . import run_blind_hole_study as base
+
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=False)
+    if torch.cuda.is_available():
+        torch.cuda.set_per_process_memory_fraction(min(0.95, 3400*2**20/torch.cuda.get_device_properties(0).total_memory))
+    ds = grid.SUSTech1123Adapter()
+    ds.df_tr14 = ds.df_tr14.sample(n=160, random_state=42).sort_index().reset_index(drop=True)
+    ds.df_tr16 = ds.df_tr16.sample(n=128, random_state=42).sort_index().reset_index(drop=True)
+    ds.df_primary = ds.df_primary[ds.df_primary.frame.isin([459, 809])].reset_index(drop=True)
+    ds.test_wt_perm = {459: 809, 809: 459}
+    ids = set(zip(ds.df_primary.frame, ds.df_primary.seg_id))
+    assert {(459, 108), (809, 116)} <= ids
+    # Bound auxiliary virtual-gauge work while retaining each of the five lags.
+    keep = set(range(-248, 63)) | set(range(-933, -909, 4)) | set(range(415, 460, 4)) | set(range(793, 814, 4))
+    for mapping in (ds.map_l, ds.map_r):
+        for fr in set(mapping) - keep:
+            del mapping[fr]
+    print("Integration only. Train:", len(ds.df_tr14), "test:", len(ids), flush=True)
+    with patch.object(ds, "df_primary", pd.concat([ds.df_primary, ds.df_tr14.iloc[:1]])):
+        with unittest.TestCase().assertRaisesRegex(ValueError, "shares physical clusters"):
+            grid.load_sustech_raw2d_and_clusters(ds)
+    print("Shared train/test cluster rejected", flush=True)
+    for mod, key, radii in ((base, "RADII", (56,)), (zdc, "RADII_SCHEMEA", (88,))):
+        with patch.multiple(mod, SUSTech1123Adapter=lambda: ds, BATCH_SIZE=64, **{key: radii}), \
+                patch.object(sys, "argv", ["integration", "--output-dir", str(out)]):
+            mod.main()
+    pack = grid.load_sustech_raw2d_and_clusters(ds)
+    with patch.multiple(grid, BATCH_SIZE=64, WAVE_FR_START=459, WAVE_FR_END=809,
+                        WAVE_FR_STEP=350, TRAIN_GRID_FR_END=-228, STILL_FR_END=-917):
+        data = grid.build_or_load_cache(ds, pack, out)
+        with patch.object(grid, "StreamingDinoExtractor", side_effect=AssertionError("cache not reused")):
+            reloaded = grid.build_or_load_cache(ds, pack, out)
+        for r, offsets in ((56, (0, 4)), (88, (0, 4, 8, 12, 16))):
+            tag = f"r{r}_"
+            z = data[tag+"Z_wave"]
+            assert z.shape == (2, 140) and np.isfinite(z).all()
+            np.testing.assert_array_equal(z, reloaded[tag+"Z_wave"])
+            mask = data[tag+"Z_wave_mask"]
+            assert np.isfinite(mask).all() and not np.array_equal(z, mask)
+            gain = 1/grid.compute_grid_smoother_shrinkage(data["xy_grid_mm"], data["train_grid_t"], data[tag+"Z_train"])
+            pred, _ = grid.report_stencils(
+                ds, pack, data["xy_grid_mm"], data["grid_uv_L"], data["grid_uv_R"], data["wave_frs"],
+                data["wave_t"], z, mask, r, offsets, data[tag+"test_pred_b0"], gain,
+                data[tag+"oof_meta"][-1], out, "reduced_integration_only")
+            assert pred.supported.all() and np.isfinite(pred.visual).all()
+        import json
+        sig = json.loads(str(data["cache_signature_json"]))
+        assert grid.verify_grid_cache_signature(data, sig)
+        reloaded["r56_Z_wave"] = reloaded["r56_Z_wave"][::-1]
+        assert not grid.verify_grid_cache_signature(reloaded, sig)
+        print("Reordered grid payload rejected", flush=True)
+        ds.map_l[809] = ds.map_l[813]
+        with unittest.TestCase().assertRaisesRegex(ValueError, "stale or unsigned"):
+            grid.build_or_load_cache(ds, pack, out)
+    peak = torch.cuda.max_memory_reserved()/2**20 if torch.cuda.is_available() else 0.
+    print(f"PASS: grid cache hit, frame substitution rejected; peak reserved {peak:.0f} MiB", flush=True)
+
 
 if __name__ == "__main__":
     unittest.main()

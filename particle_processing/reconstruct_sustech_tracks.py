@@ -12,7 +12,13 @@ import pandas as pd
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import cdist
 
-from track_sustech_markers import CALIB, DATA, OUTPUT, file_index
+if __package__:
+    from . import track_sustech_markers as tracking
+else:
+    import track_sustech_markers as tracking
+
+CALIB, DATA, file_index = tracking.CALIB, tracking.DATA, tracking.file_index
+OUTPUT = tracking.OUTPUT
 
 
 @dataclass(frozen=True)
@@ -130,6 +136,8 @@ def layout_evidence(frames, files, model):
 def use_frozen_layout(path, model, local_evidence, local_stats):
     """Test independent target-run correspondences against an unmodified source H."""
     source_report = json.loads(path.read_text(encoding="utf8"))
+    if source_report.get("calibration_sha256") and source_report["calibration_sha256"] != tracking.file_digest(model):
+        raise ValueError("Frozen layout calibration content differs from target calibration")
     if Path(source_report["calibration"]).resolve() != model.resolve():
         raise ValueError("Frozen layout and current run must use the same calibration.")
     source = source_report["layout"]
@@ -139,6 +147,7 @@ def use_frozen_layout(path, model, local_evidence, local_stats):
     evidence["layout_error_px"] = np.linalg.norm(uv - evidence[["right_u", "right_v"]].to_numpy(), axis=1)
     stats = {
         "frozen_source": str(path.resolve()),
+        "frozen_source_sha256": tracking.file_digest(path),
         "H_left_undistorted_to_right_undistorted": H.tolist(),
         "reference_plane_normal_left": source["reference_plane_normal_left"],
         "reference_plane_reference_point_mm": source["reference_plane_reference_point_mm"],
@@ -307,9 +316,57 @@ def height_gate_check(points, H, model, normal, band):
     return result
 
 
+def validated_tracks(directory, raw, calib, indexes, frames, model, allow_legacy=False):
+    tracking.validate_directory(directory, raw, calib)
+    sides, sizes, provenance = [], set(), {}
+    for i, (side, index) in enumerate(indexes.items(), 1):
+        manifest = directory / f"{side}_tracking_summary.json"
+        info = json.loads(manifest.read_text(encoding="utf8"))
+        path = directory / f"{side}_tracks.npz"
+        expected = dict(frames=len(frames), first=int(frames[0]), last=int(frames[-1]),
+                        input_frame_count=index[1]["frameCount"])
+        if any(info.get(k) != v for k, v in expected.items()):
+            raise ValueError(f"Frame metadata mismatch: {manifest}")
+        sizes.add(info.get("size_reference_mm", 20))  # original 2026-11-19 detector
+        signed = {"input_sha256", "tracks_sha256", "calibration_sha256", "side"}
+        legacy = signed.isdisjoint(info)
+        if legacy and not allow_legacy:
+            raise ValueError(f"Unsigned legacy tracks in {manifest}. Re-track or explicitly use --allow-legacy-tracks.")
+        actual = dict(side=side, tracks_sha256=tracking.file_digest(path),
+                      calibration_sha256=tracking.file_digest(calib),
+                      input_sha256=tracking.input_digest(index, frames))
+        if not legacy and any(info.get(k) != v for k, v in actual.items()):
+            raise ValueError(f"Track, calibration or input signature mismatch: {manifest}")
+        if legacy:
+            print(f"WARNING: unsigned legacy {side} tracks, original source binding unverified.")
+        tracks = Tracks(path, i, model)
+        if (len(tracks.frame) != info["observations"] or len(tracks.unique_ids) != info["tracks"]
+                or not np.isin(tracks.frame, frames).all()):
+            raise ValueError(f"Track counts or signed frame IDs disagree with {manifest}")
+        provenance[side] = dict(actual, source_verified=not legacy)
+        sides.append(tracks)
+    if len(sizes) != 1:
+        raise ValueError("Different detector diameters for left and right")
+    return sides, sizes.pop(), provenance
+
+
+def validate_layout_output(directory, frozen_layout):
+    """Preserve an existing run's choice of independent or frozen geometry."""
+    report = directory / "stereo_summary.json"
+    if not report.exists():
+        return
+    previous = json.loads(report.read_text(encoding="utf8"))["layout"]
+    old = previous.get("frozen_source")
+    if ((Path(old).resolve() if old else None) != (frozen_layout.resolve() if frozen_layout else None)
+            or (previous.get("frozen_source_sha256")
+                and previous["frozen_source_sha256"] != tracking.file_digest(frozen_layout))):
+        raise ValueError("Layout source changed. Use the original --frozen-layout or a separate --output.")
+
+
 def run(args):
     cv.setNumThreads(2)
     cv.setRNGSeed(1119)
+    calibration_hash = tracking.file_digest(args.calibration)
     with np.load(args.calibration, allow_pickle=False) as file:
         if str(file["length_unit"]) != "mm" or str(file["pose_source"]) != "burst":
             raise ValueError("Supply the metric SUSTech burst-pose calibration.")
@@ -317,21 +374,34 @@ def run(args):
     f_left, meta_left = file_index(args.raw, "left")
     f_right, meta_right = file_index(args.raw, "right")
     frames = np.array(sorted(f_left.keys() & f_right.keys()))
+    if not len(frames):
+        raise ValueError("No shared acquisition frames")
     for m in (meta_left, meta_right):
         if m["acquisitionPeriodNs"] != 20000000:
-            raise ValueError("This tuning expects the 50 Hz 20 mm recording.")
+            raise ValueError("This tuning expects 50 Hz recordings.")
+    args.output = args.output or tracking.default_output(args.raw)
+    track_dir = args.tracks if args.tracks is not None else args.output
+    tracking.validate_directory(args.output, args.raw, args.calibration)
+    validate_layout_output(args.output, args.frozen_layout)
+    indexes = {"left": (f_left, meta_left), "right": (f_right, meta_right)}
+    (left, right), diameter, provenance = validated_tracks(
+        track_dir, args.raw, args.calibration, indexes, frames, model, getattr(args, "allow_legacy_tracks", False))
+    signatures = {side: provenance[side]["input_sha256"] for side in indexes}
+    tracking.validate_directory(args.output, args.raw, args.calibration, diameter, signatures)
+    for side in indexes:
+        previous = args.output / f"{side}_tracks.npz"
+        if previous.exists() and tracking.file_digest(previous) != provenance[side]["tracks_sha256"]:
+            raise ValueError(f"Output already contains different {side} tracks. Use a separate --output.")
     H, evidence, layout_stats = layout_evidence(frames, (f_left, f_right), model)
     if args.frozen_layout is not None:
         H, evidence, layout_stats = use_frozen_layout(args.frozen_layout, args.calibration, evidence, layout_stats)
-    track_dir = args.tracks if args.tracks is not None else args.output
-    left, right = [Tracks(track_dir / f"{side}_tracks.npz", i, model) for i, side in enumerate(("left", "right"), 1)]
-    if not np.isin(left.frame, frames).all() or not np.isin(right.frame, frames).all():
-        raise ValueError("2D tracks contain unsigned or out-of-set frame IDs.")
     standard = Gates()
     configs = {"main": standard, "layout12": replace(standard, layout_px=12), "layout48": replace(standard, layout_px=48),
                "strict": Gates(12, 1.8, 5, 1.5, 6, 60), "relaxed": Gates(48, 5, 2, 4, 20, 15)}
     summary = {"dataset": str(args.raw.resolve()), "calibration": str(args.calibration.resolve()),
                "tracks": str(track_dir.resolve()),
+                "provenance": provenance, "size_reference_mm": diameter,
+                "calibration_sha256": calibration_hash,
                "fps": 50, "frame_first": int(frames[0]), "frame_last": int(frames[-1]), "layout": layout_stats,
                "coordinate_system": "Original left camera, mm. X right, Y down, Z forward. Triangulation uses the two observed undistorted centroids. No plane constraint or height normalization.",
                "association": "Each common signed acquisition: epipolar gate in the rectified view; homography envelope in original undistorted right pixels; Hungarian allocation with hypot(layout,2*dy); mutual first choice and minimum margin on both sides. No interpolated detections. Split at frame gaps, ID changes or large 3D steps. Segment counts are not physical disk counts.",
@@ -365,8 +435,18 @@ def run(args):
                 frame_counts.rename("reliable_points").rename_axis("frame").to_csv(staging / "stereo_frame_coverage.csv")
             print(k, "segments", metrics["reliable_segments"], "points", metrics["reliable_points"], flush=True)
         (staging / "stereo_summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf8")
-        for path in sorted(staging.iterdir()):
-            path.replace(args.output / path.name)
+        with tracking.writer_lock(args.output):
+            tracking.verify_inputs(args.raw, args.calibration, calibration_hash, signatures)
+            tracking.validate_directory(args.output, args.raw, args.calibration, diameter, signatures)
+            validate_layout_output(args.output, args.frozen_layout)
+            if args.frozen_layout and tracking.file_digest(args.frozen_layout) != layout_stats["frozen_source_sha256"]:
+                raise ValueError("Frozen layout changed during reconstruction")
+            for side in indexes:
+                source = track_dir / f"{side}_tracks.npz"
+                if tracking.file_digest(source) != provenance[side]["tracks_sha256"]:
+                    raise ValueError(f"Tracks changed during processing: {source}")
+            for path in sorted(staging.iterdir()):
+                path.replace(args.output / path.name)
 
 
 if __name__ == "__main__":
@@ -375,5 +455,7 @@ if __name__ == "__main__":
     parser.add_argument("--calibration", type=Path, default=CALIB)
     parser.add_argument("--frozen-layout", type=Path, help="Use unmodified H from this source stereo_summary.json; independently validate on the target run.")
     parser.add_argument("--tracks", type=Path, help="Directory containing the two calibrated 2D track archives, if different from output.")
-    parser.add_argument("--output", type=Path, default=OUTPUT, help="Directory containing left_tracks.npz and right_tracks.npz")
+    parser.add_argument("--output", type=Path, help="Defaults to the matching 11/19 acquisition directory.")
+    parser.add_argument("--allow-legacy-tracks", action="store_true",
+                        help="Allow unsigned historical summaries after source, frame and count checks.")
     run(parser.parse_args())

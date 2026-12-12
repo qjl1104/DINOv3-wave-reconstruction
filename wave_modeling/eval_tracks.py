@@ -7,7 +7,7 @@
 - 数据量：片段数、总点数、片段长度分布
 - 去偏质量：MAD 离群剔除 + 逐片段中位数 debias 后 η std（≈波幅为好）
 - 频率锚点：≥100 帧片段 FFT 主峰落在 0.79±0.1Hz 的比例、频率中位
-- 相位测速：互谱相位法 c（对角化两遍及 200 次 bootstrap CI）
+- 相位测速：互谱相位法 c（对角化两遍，区间见 eval_c_block_bootstrap.py）
 用法：.venv_fs/Scripts/python.exe wave_modeling/eval_tracks.py <pkl> [标签]
 """
 
@@ -18,7 +18,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from diag_hovmoller_xcorr import (  # noqa: E402
-    F_WAVE, compute_cross_spectral, fit_cn, peak_freq_interp,
+    F_WAVE, compute_cross_spectral, peak_freq_interp,
 )
 from run_real_pinn import FPS, load_trajectories, pca_plane_coords  # noqa: E402
 
@@ -99,11 +99,13 @@ def evaluate(pkl_path, label):
 
     # FFT 主峰（均匀重网格 + 零填充 8192 + 抛物线插值，消除短段粗 bin 量化盲区）
     pk_f = []
+    n_obs = 0
     for s in series:
         fr = np.round(s[:, 3] * FPS).astype(int)
         order = np.argsort(fr)
         fr, et = fr[order], s[order, 2]
         _, uniq = np.unique(fr, return_index=True)
+        n_obs += int(len(uniq) >= 100)
         fr, et = _regrid_uniform(fr[uniq], et[uniq])
         if len(fr) < 100:
             continue
@@ -115,7 +117,7 @@ def evaluate(pkl_path, label):
     pk_f = np.array(pk_f)
     if len(pk_f):
         frac = np.mean(np.abs(pk_f - F_WAVE) < 0.1)
-        print(f"[频] ≥100帧片段 {len(pk_f)} 条 | 主峰 0.79±0.1Hz 比例 {frac:.0%} | "
+        print(f"[频] 跨度≥100帧片段 {len(pk_f)} 条 | 实测≥100帧片段 {n_obs} 条 | 主峰 0.79±0.1Hz 比例 {frac:.0%} | "
               f"拉格朗日 f_L 中位 {np.median(pk_f):.4f} Hz")
 
     # 相位测速（重叠窗口内平均位置 + 欧拉/拉格朗日参考系分离）
@@ -126,23 +128,18 @@ def evaluate(pkl_path, label):
     if cs_out["ok"]:
         c_E, c_L, lam, n2 = cs_out["c_E"], cs_out["c_L"], cs_out["lam"], cs_out["n"]
         eul, ref = cs_out["euler"], cs_out["ref"]
-        tau_u_E = cs_out["tau_u_E"]
-        unwrapped = list(zip(tau_u_E, pairs["DU"], pairs["DV"], pairs["W"]))
-        rng = np.random.default_rng(1)
-        cs = np.array([fit_cn([unwrapped[k] for k in
-                               rng.integers(len(unwrapped), size=len(unwrapped))])[0]
-                       for _ in range(200)])
         print(f"[相] c = {c_E:.0f} mm/s（欧拉 c_E=λ·f_E；三阶Stokes {ref['c_stokes']:.0f} "
               f"偏 {(c_E - ref['c_stokes']) / ref['c_stokes']:+.1%}，"
               f"线性深水 {ref['c_lin']:.0f} 偏 {(c_E - ref['c_lin']) / ref['c_lin']:+.1%}）"
               f"| λ = {lam:.0f} mm（Stokes {ref['lam_stokes']:.0f}）"
-              f"| 残差 RMS {cs_out['res_rms_E_ms']:.1f} ms | 对级 95% CI "
-              f"[{np.percentile(cs, 2.5):.0f}, {np.percentile(cs, 97.5):.0f}]")
+              f"| 残差 RMS {cs_out['res_rms_E_ms']:.1f} ms")
         fh_s = f"{eul['f_E_hilbert']:.4f}" if eul["f_E_hilbert"] is not None else "N/A"
         print(f"[系] 欧拉 f_E = {eul['f_E']:.4f} Hz（Hilbert={fh_s}, Doppler={eul['f_E_doppler']:.4f}；"
               f"浪高仪 0.7899）| 漂移 U = {eul['U_drift']:.1f} mm/s | "
               f"拉格朗日 f_L = {f_L:.4f} Hz, c_L = {c_L:.0f} mm/s | "
               f"方向 ({n2[0]:.3f}, {n2[1]:.3f})")
+    elif cs_out["status"] == "unidentifiable":
+        print(f"[相] 无法唯一辨识相速（近对 {cs_out['n_near']}）：{cs_out['reason']}")
     else:
         print("[相] 有效对不足，无法测 c")
 

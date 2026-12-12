@@ -28,7 +28,6 @@
 import argparse
 import os
 import pickle
-from pathlib import Path
 import re
 import subprocess
 import sys
@@ -37,12 +36,12 @@ import time
 if __package__:
     from . import sweep_cache as cache
     from .archive_pairs import writer_lock
-    from .frame_identity import file_revision
+    from .frame_identity import file_revision, stereo_frames
     from .thin_detections import pct_str as pct
 else:
     import sweep_cache as cache
     from archive_pairs import writer_lock
-    from frame_identity import file_revision
+    from frame_identity import file_revision, stereo_frames
     from thin_detections import pct_str as pct
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -64,7 +63,7 @@ ALL_COMBOS = [(0.5, [1]), (0.25, [1]), (0.1, [1]),
 CSV_FIELDS = ["p", "seed", "n_det_left", "n_det_right",
               "n_traj2d_left", "n_traj2d_right",
               "n_3d_seg", "n_3d_pts", "eta_std_mm", "peak_rate_pct", "n_ge100",
-              "c_mm_s", "ci_lo", "ci_hi", "status", "elapsed_s", "note", "input_sha256", "output_sha256"]
+              "n_obs_ge100", *cache.BOOT_FIELDS, "c_mm_s", "ci_lo", "ci_hi", "status", "elapsed_s", "note", "input_sha256", "output_sha256"]
 
 
 def paths(p, seed):
@@ -88,14 +87,7 @@ def provenance():
     common = [__file__, os.path.join(HERE, "sweep_cache.py"), os.path.join(HERE, "archive_pairs.py")]
     thin = cache.input_digest(dets + common + [os.path.join(HERE, name) for name in
                                                ("thin_detections.py", "detection_output.py")])
-    images = []
-    for side in ("left", "right"):
-        directory = Path(ROOT) / "data" / f"{side}_images"
-        for pattern in ("*.bmp", "*.png", "*.jpg"):
-            files = sorted(directory.glob(pattern))
-            if files:
-                images.extend(files)
-                break
+    images = [path for side in stereo_frames(ROOT).values() for path in side]
     calib = os.path.join(ROOT, "camera_calibration", "params", "stereo_calib_params_from_matlab_full.npz")
     revisions = [(str(path), file_revision(path)) for path in images]
     track_inputs = [calib, os.path.join(HERE, "03b_tracker_appearance.py"), os.path.join(HERE, "frame_identity.py")]

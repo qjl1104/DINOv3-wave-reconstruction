@@ -1,5 +1,5 @@
 {
-  "version": "v2_strict_zero_intercept_and_radius_audit",
+  "version": "v3_physical_cluster_cv_and_5frame_raw2d_audit",
   "radii": [
     56,
     72,
@@ -12,6 +12,52 @@
     16
   ],
   "sustech_halo_px": 10.8,
+  "n_train_clusters": 53,
+  "n_test_clusters": 12,
+  "raw2d_5frame_subsets": {
+    "R56_strict_5frame": {
+      "all_N": 1391,
+      "all_RMSE": 10.51531494204022,
+      "all_R2": 0.5181667613832797,
+      "verified_safe_N": 961,
+      "verified_safe_RMSE": 9.817339127739428,
+      "verified_safe_R2": 0.5088792443321684,
+      "halo_breach_N": 258,
+      "halo_breach_RMSE": 11.250791598281943,
+      "halo_breach_R2": 0.5688369638203075,
+      "unverified_N": 172,
+      "unverified_RMSE": 12.878321166386703,
+      "unverified_R2": 0.3829806906019846
+    },
+    "R72_strict_5frame": {
+      "all_N": 1391,
+      "all_RMSE": 10.500188309632431,
+      "all_R2": 0.5195520307616506,
+      "verified_safe_N": 1084,
+      "verified_safe_RMSE": 9.824040749831763,
+      "verified_safe_R2": 0.5479710544971788,
+      "halo_breach_N": 99,
+      "halo_breach_RMSE": 12.92181933559143,
+      "halo_breach_R2": 0.08922199863240166,
+      "unverified_N": 208,
+      "unverified_RMSE": 12.444901023622261,
+      "unverified_R2": 0.43573693270412495
+    },
+    "R88_strict_5frame": {
+      "all_N": 1391,
+      "all_RMSE": 10.387281122108247,
+      "all_R2": 0.5298288709567494,
+      "verified_safe_N": 1130,
+      "verified_safe_RMSE": 9.801411663301018,
+      "verified_safe_R2": 0.5495703975110992,
+      "halo_breach_N": 31,
+      "halo_breach_RMSE": 15.886003505160813,
+      "halo_breach_R2": -0.7496430918430905,
+      "unverified_N": 230,
+      "unverified_RMSE": 12.10515631646801,
+      "unverified_R2": 0.4985658229716109
+    }
+  },
   "stereo_ref": {
     "f_hz": 1.4517326593400863,
     "lambda_m": 0.7943641203618963,
@@ -21,5 +67,5 @@
     "amp_mm": 30.633970117500358,
     "train_fit_rmse_mm": 4.681125828916893
   },
-  "elapsed_s": 1453.6
+  "elapsed_s": 1252.2
 }

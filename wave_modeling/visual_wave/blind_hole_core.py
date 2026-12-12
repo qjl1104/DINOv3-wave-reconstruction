@@ -1,4 +1,4 @@
-"""Shared leak-free blind-hole extraction, strict group-CV decoders, and swallow-audit primitives.
+"""Shared blind-hole extraction, strict group-CV decoders, and swallow-audit primitives.
 
 Centralizes common logic across the blind-hole verification scripts (KISS / DRY):
   - Native-resolution mask & causal unmasked median background fitting
@@ -33,7 +33,7 @@ from wave_modeling.visual_wave.decoders import (
     compute_metrics,
 )
 from wave_modeling.visual_wave.features import StreamingDinoExtractor
-from wave_modeling.visual_wave.preprocess import MaskConfig
+from wave_modeling.visual_wave.preprocess import MaskConfig, SUSTECH_1123_MASK
 
 CROP_SZ = 256
 HALF = CROP_SZ // 2
@@ -43,6 +43,26 @@ K_NN = 3
 SUSTECH_HALO_PX = 10.8  # 10 mm marker radius (~5.3 px) + dilate_px=11 radius (5.5 px)
 
 
+def check_study_output(out, *reserved):
+    historical = Path(__file__).resolve().parent / "outputs" / "blind_hole_study"
+    if out.resolve() == historical.resolve():
+        raise ValueError("Use an independent directory; historical blind-hole outputs are read-only here.")
+    for name in reserved:
+        if (out / name).exists():
+            raise FileExistsError(f"Refusing to replace {out / name}; choose another output directory.")
+    out.mkdir(parents=True, exist_ok=True)
+
+
+def study_output_dir(*reserved):
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output-dir", required=True, type=Path)
+    out = parser.parse_args().output_dir
+    check_study_output(out, *reserved)
+    return out
+
+
 def sha256_file(path: Path) -> str:
     """Compute hex SHA-256 digest of a file on disk."""
     h = hashlib.sha256()
@@ -50,6 +70,43 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def sustech_input_digest(ds, frames):
+    """Hash actual ordered frame identities and file bytes, weights, config, tracks and code."""
+    from wave_modeling.visual_wave.features import DEFAULT_DINO_PATH
+
+    frames = sorted(set(frames))
+    digest = hashlib.sha256()
+
+    def add(key, path):
+        digest.update(f"{key}={sha256_file(path)}\n".encode())
+
+    for side, mapping in (("L", ds.map_l), ("R", ds.map_r)):
+        for fr in frames:
+            add(f"{side}:{fr}", mapping[fr])
+    for name in ("left_tracks.npz", "right_tracks.npz", "reliable_points.csv"):
+        add(name, ds.base_dir / "size10" / name)
+    add("points16", ds.base_dir / "use_cases" / "local_field" / "measured_stereo_points_16to20.csv")
+    for path in sorted(DEFAULT_DINO_PATH.iterdir()):
+        if path.suffix in {".json", ".safetensors", ".bin"}:
+            add(path.name, path)
+    for name in ("blind_hole_core", "datasets", "features", "preprocess", "decoders",
+                 "run_blind_hole_study", "eval_zerodc_multilag"):
+        add(name, Path(__file__).with_name(name + ".py"))
+    for name in ('K1', 'D1', 'K2', 'D2', 'R', 'T'):
+        digest.update(name.encode() + ds.calib[name].tobytes())
+    digest.update(repr(SUSTECH_1123_MASK).encode())
+    digest.update(repr(sorted(ds.test_wt_perm.items())).encode())
+    for df in (ds.df_tr14, ds.df_tr16, ds.df_primary):
+        digest.update(df.to_numpy(dtype="<f8").tobytes())
+    return digest.hexdigest()
+
+
+def locked_inputs(ds, offsets):
+    frames = {int(fr)-off for df in (ds.df_tr14, ds.df_tr16, ds.df_primary)
+              for fr in df.frame.unique() for off in offsets}
+    return sustech_input_digest(ds, frames)
 
 
 def build_native_mask(gray: np.ndarray, cfg: MaskConfig) -> np.ndarray:
@@ -260,35 +317,37 @@ class CropDinoRunner:
         return out_feats
 
 
-def extract_offset_oracle_row(
-    cc_pts: np.ndarray,
-    uc: int,
-    vc: int,
-    r_blind: int,
+def extract_crop_offset_oracle_row(
+    c_mask: np.ndarray,
     u_raw: float,
     v_raw: float,
     w0: int,
     h0: int,
     k_nn: int = K_NN,
 ) -> np.ndarray:
-    """Extract nearest K_NN outside-hole mask centroids inside the 256x256 window + normalized uv."""
+    """Extract nearest K_NN mask centroids strictly from the already blind-holed 256x256 crop.
+
+    Runs ``connectedComponentsWithStats`` directly on ``c_mask`` (where inside-hole pixels
+    have already been zeroed and outside-crop pixels do not exist), guaranteeing 100%
+    pixel-identical visibility with ``MASK_ONLY`` and ``BlindDINO``.
+    """
     row = np.full(3 * k_nn + 2, 1e4, dtype=np.float64)
     row[-2] = float(u_raw) / float(w0)
     row[-1] = float(v_raw) / float(h0)
-    if len(cc_pts):
-        dx = cc_pts[:, 0] - float(uc)
-        dy = cc_pts[:, 1] - float(vc)
+    m_bin = (np.asarray(c_mask) > 0).astype(np.uint8)
+    if not m_bin.any():
+        return row
+    n_cc, _, _, cc = cv2.connectedComponentsWithStats(m_bin, connectivity=8)
+    if n_cc > 1:
+        pts = cc[1:]
+        dx = pts[:, 0] - float(HALF)
+        dy = pts[:, 1] - float(HALF)
         dd = np.hypot(dx, dy)
-        keep = (np.abs(dx) <= float(HALF)) & (np.abs(dy) <= float(HALF))
-        if r_blind > 0:
-            keep &= dd > float(r_blind)
-        if np.any(keep):
-            dxk, dyk, ddk = dx[keep], dy[keep], dd[keep]
-            order = np.argsort(ddk)[:k_nn]
-            for j, idx_j in enumerate(order):
-                row[3 * j] = dxk[idx_j]
-                row[3 * j + 1] = dyk[idx_j]
-                row[3 * j + 2] = ddk[idx_j]
+        order = np.argsort(dd)[:k_nn]
+        for j, idx_j in enumerate(order):
+            row[3 * j] = float(dx[idx_j])
+            row[3 * j + 1] = float(dy[idx_j])
+            row[3 * j + 2] = float(dd[idx_j])
     return row
 
 
@@ -298,11 +357,15 @@ def fit_eval_fair_offset_oracles(
     tr_frames: np.ndarray,
     Xte_2f: np.ndarray,
     Xwt_2f: np.ndarray | None = None,
+    tr_groups: np.ndarray | None = None,
 ) -> dict[str, tuple[np.ndarray, np.ndarray | None]]:
     """Fair 2f_causal regularized Offset_oracle baselines (Ridge + shallow regularized GBDT)."""
     Xtr_lin = np.where(Xtr_2f > 500.0, 0.0, Xtr_2f)
     Xte_lin = np.where(Xte_2f > 500.0, 0.0, Xte_2f)
-    dec_r = RidgeDecoder().fit(Xtr_lin, y_tr, tr_frames)
+    if tr_groups is not None and len(np.unique(tr_groups)) >= 5:
+        dec_r = GroupCVRidgeDecoder(n_splits=5).fit(Xtr_lin, y_tr, tr_groups)
+    else:
+        dec_r = RidgeDecoder().fit(Xtr_lin, y_tr, tr_frames)
     p_te_r = dec_r.predict(Xte_lin)
     p_wt_r = dec_r.predict(np.where(Xwt_2f > 500.0, 0.0, Xwt_2f)) if Xwt_2f is not None else None
 
@@ -672,6 +735,317 @@ def compute_extended_diagnostics(
     }
 
 
+def load_sustech_raw2d_and_clusters(ds) -> dict:
+    """Load raw 2D left/right camera tracks and union-find physical trajectory clusters for SUSTech.
+
+    Merges ``segment_id`` values that share either ``left_track_id`` or ``right_track_id`` across
+    ``reliable_points.csv`` and ``measured_stereo_points_16to20.csv`` (yielding 53 training clusters
+    in ``tr14`` and 12 independent test clusters in ``df_primary``, with zero cross-split overlap).
+    """
+    rel = pd.read_csv(ds.base_dir / "size10" / "reliable_points.csv")
+    m16_p = ds.base_dir / "use_cases" / "local_field" / "measured_stereo_points_16to20.csv"
+    frames_src = [rel[["segment_id", "left_track_id", "right_track_id"]]]
+    if m16_p.is_file():
+        m16 = pd.read_csv(m16_p)
+        if {"segment_id", "left_track_id", "right_track_id"}.issubset(m16.columns):
+            frames_src.append(m16[["segment_id", "left_track_id", "right_track_id"]])
+    all_pairs = pd.concat(frames_src, ignore_index=True).drop_duplicates()
+
+    parent: dict[tuple[str, int], tuple[str, int]] = {}
+
+    def _find(x: tuple[str, int]) -> tuple[str, int]:
+        while parent.setdefault(x, x) != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: tuple[str, int], b: tuple[str, int]) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    seg_to_lr: dict[int, tuple[int, int]] = {}
+    for row in all_pairs.itertuples(index=False):
+        sid = int(row.segment_id)
+        lid = int(row.left_track_id)
+        rid = int(row.right_track_id)
+        if sid in seg_to_lr and seg_to_lr[sid] != (lid, rid):
+            raise ValueError(f"Ambiguous SUSTech track identity for segment {sid}")
+        seg_to_lr[sid] = (lid, rid)
+        _union(("S", sid), ("L", lid))
+        _union(("S", sid), ("R", rid))
+
+    root_to_min_seg: dict[tuple[str, int], int] = {}
+    for sid in sorted(seg_to_lr.keys()):
+        rt = _find(("S", sid))
+        if rt not in root_to_min_seg or sid < root_to_min_seg[rt]:
+            root_to_min_seg[rt] = sid
+    seg_to_cluster = {sid: root_to_min_seg[_find(("S", sid))] for sid in seg_to_lr}
+
+    # Indirect left/right links can join otherwise disjoint 2D ID sets.
+    training = {seg_to_cluster[s] for df in (ds.df_tr14, ds.df_tr16) for s in df.seg_id.unique()}
+    testing = {seg_to_cluster[s] for s in ds.df_primary.seg_id.unique()}
+    if training & testing:
+        raise ValueError("SUSTech holdout shares physical clusters with training")
+    track_uv: dict[str, dict[tuple[int, int], tuple[float, float]]] = {"L": {}, "R": {}}
+    frame_pts: dict[str, dict[int, np.ndarray]] = {"L": {}, "R": {}}
+    for side, fname in [("L", "left_tracks.npz"), ("R", "right_tracks.npz")]:
+        npz_p = ds.base_dir / "size10" / fname
+        with np.load(npz_p) as d:
+            frs = d["frame"].astype(int)
+            tids = d["track_id"].astype(int)
+            xs = d["x"].astype(np.float64)
+            ys = d["y"].astype(np.float64)
+        t_map = track_uv[side]
+        by_fr: dict[int, list[tuple[float, float, float]]] = {}
+        for i in range(len(frs)):
+            fr_i = int(frs[i])
+            tid_i = int(tids[i])
+            xi, yi = float(xs[i]), float(ys[i])
+            if (tid_i, fr_i) in t_map or not np.isfinite([xi, yi]).all():
+                raise ValueError(f"Ambiguous SUSTech observation: {side} {tid_i}, {fr_i}")
+            t_map[(tid_i, fr_i)] = (xi, yi)
+            by_fr.setdefault(fr_i, []).append((float(tid_i), xi, yi))
+        frame_pts[side] = {f: np.asarray(rows, dtype=np.float64) for f, rows in by_fr.items()}
+
+    return {
+        "seg_to_cluster": seg_to_cluster,
+        "seg_to_lr": seg_to_lr,
+        "track_uv": track_uv,
+        "frame_pts": frame_pts,
+    }
+
+
+def map_sustech_clusters(df: pd.DataFrame, raw2d_pack: dict) -> np.ndarray:
+    """Map SUSTech ``df['seg_id']`` to physical trajectory cluster IDs."""
+    s2c = raw2d_pack["seg_to_cluster"]
+    return np.array([int(s2c[int(s)]) for s in df["seg_id"].to_numpy(int)], dtype=int)
+
+
+def component_footprint(gray, x, y, cfg=SUSTECH_1123_MASK):
+    """Pixels (x,y) in the complete dilated bright component, or None if ambiguous.
+
+    The compact-component criteria match the review witness. We retain overlapping
+    pixels too, so the footprint contains the entire mask difference. It cannot
+    bound unthresholded reflections, split components or a misidentified track.
+    """
+    xc, yc = round(x), round(y)
+    # Opening reads up to k-1 pixels beyond each output pixel. The component
+    # and its immediate neighbours must be away from the local image boundary.
+    half = 12 + cfg.tophat_ksize + cfg.dilate_px
+    h, w = gray.shape
+    if not (half <= xc < w - half and half <= yc < h - half):
+        return None
+    roi = gray[yc-half:yc+half+1, xc-half:xc+half+1]
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (cfg.tophat_ksize,) * 2)
+    th = cv2.morphologyEx(roi, cv2.MORPH_TOPHAT, kernel)
+    raw = ((th > cfg.tophat_thresh) | (roi > cfg.bright_thresh)).astype(np.uint8)
+    _, labels, stats, centers = cv2.connectedComponentsWithStats(raw)
+    idx = labels[half, half]
+    if idx == 0 or not 30 <= stats[idx, cv2.CC_STAT_AREA] <= 150:
+        return None
+    dx, dy = xc - half - x, yc - half - y
+    if np.hypot(*(centers[idx] + (dx, dy))) > 1.0:
+        return None
+    component = (labels == idx).astype(np.uint8)
+    yy, xx = np.nonzero(component)
+    if np.hypot(xx + dx, yy + dy).max() > 10:
+        return None
+    dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (cfg.dilate_px,) * 2)
+    yy, xx = np.nonzero(cv2.dilate(component, dil))
+    return np.column_stack((xx + xc - half, yy + yc - half))
+
+
+def footprint_hits_crop(pixels, centers, radius):
+    """Exact intersection with the half-open 256-square crop outside the closed hole."""
+    centers = np.asarray(centers).reshape(-1, 2)
+    lo, hi = pixels.min(axis=0), pixels.max(axis=0)
+    candidate = ((lo < centers + HALF) & (hi >= centers - HALF)).all(axis=1)
+    # The whole bounding rectangle is inside the disk if all corners are.
+    far = np.maximum(abs(lo - centers), abs(hi - centers))
+    if radius > 0:
+        candidate &= (far ** 2).sum(axis=1) > radius ** 2
+    hits = np.zeros(len(centers), bool)
+    if candidate.any():
+        dx, dy = (pixels[:, None, :] - centers[candidate]).transpose(2, 0, 1)
+        hits[candidate] = ((dx >= -HALF) & (dx < HALF) & (dy >= -HALF) & (dy < HALF)
+                           & ((dx * dx + dy * dy > radius ** 2) | (radius <= 0))).any(axis=0)
+    return hits
+
+
+def attach_sustech_footprints(ds, pack, df, offsets, *, frames=None, raw_cache=None):
+    """Attach observed component pixels. Missing evidence stays unknown."""
+    footprint_map = pack.setdefault("footprints", {})
+    if frames is None:
+        frames = df["frame"].unique()
+    needed = sorted({int(f) - int(off) for f in frames for off in offsets})
+    for si, side in enumerate(("L", "R")):
+        ids = {pack["seg_to_lr"][sid][si] for sid in df["seg_id"].unique()
+               if sid in pack["seg_to_lr"]}
+        for fr in needed:
+            img = None
+            for tid, x, y in pack["frame_pts"][side].get(fr, ()):
+                key = (side, int(tid), fr)
+                if tid not in ids or key in footprint_map:
+                    continue
+                if img is None:
+                    img = ds.read_raw(side, fr) if raw_cache is None else raw_cache[side, fr]
+                footprint_map[key] = component_footprint(img, x, y)
+    return footprint_map
+
+
+def audit_sustech_raw2d_multiframe(
+    df: pd.DataFrame,
+    w0: int,
+    h0: int,
+    raw2d_pack: dict,
+    r_blind: int,
+    offsets: Sequence[int],
+    halo_px: float = SUSTECH_HALO_PX,
+    frame_perm: dict[int, int] | None = None,
+) -> dict:
+    """Audit blind-hole coverage across ALL input frames using raw 2D left/right tracks & rounded crop centers.
+
+    The legacy "verified_safe" fields describe only a center-margin test.
+    The separate footprint fields require observed bright components; no
+    component data means unknown, even if a center-margin check passes.
+
+    Partitions all ``N`` samples into three mutually exclusive, exhaustive categories:
+      - ``verified_safe``: every (side, lag) input frame has a raw 2D track record and all lie within ``< R_blind - halo_px``
+      - ``halo_breach``: at least one known raw 2D position reaches ``>= R_blind - halo_px`` (or ``r_blind <= 0``)
+      - ``unverified_missing``: no known position breaches ``R_blind - halo_px``, but >=1 input frame lacks a raw 2D record
+    """
+    n = len(df)
+    r_safe = max(float(r_blind) - float(halo_px), 0.0)
+    mask_safe = np.zeros(n, dtype=bool)
+    mask_breach = np.zeros(n, dtype=bool)
+    footprints = raw2d_pack.get("footprints", {})
+    fp_unknown = np.zeros(n, dtype=bool)
+    fp_breach = np.zeros(n, dtype=bool)
+    mask_center_breach = np.zeros(n, dtype=bool)
+    mask_unknown = np.zeros(n, dtype=bool)
+    max_known_dist = np.full(n, np.nan, dtype=np.float64)
+
+    segs = df["seg_id"].to_numpy(int)
+    frs = df["frame"].to_numpy(int)
+    uL = df["u_L"].to_numpy(np.float64)
+    vL = df["v_L"].to_numpy(np.float64)
+    uR = df["u_R"].to_numpy(np.float64)
+    vR = df["v_R"].to_numpy(np.float64)
+
+    seg_to_lr = raw2d_pack["seg_to_lr"]
+    tL = raw2d_pack["track_uv"]["L"]
+    tR = raw2d_pack["track_uv"]["R"]
+    offs = tuple(int(o) for o in offsets)
+
+    for i in range(n):
+        lr = seg_to_lr.get(int(segs[i]))
+        if lr is None:
+            mask_unknown[i] = fp_unknown[i] = True
+            continue
+        lid, rid = lr
+        ucL = int(np.clip(round(float(uL[i])), 0, w0 - 1))
+        vcL = int(np.clip(round(float(vL[i])), 0, h0 - 1))
+        ucR = int(np.clip(round(float(uR[i])), 0, w0 - 1))
+        vcR = int(np.clip(round(float(vR[i])), 0, h0 - 1))
+        base_fr = int(frame_perm[int(frs[i])]) if frame_perm is not None else int(frs[i])
+
+        has_missing = False
+        d_max = -1.0
+        for off in offs:
+            q_fr = base_fr - off
+            pL = tL.get((lid, q_fr))
+            pR = tR.get((rid, q_fr))
+            for side, tid, point, uc, vc in (("L", lid, pL, ucL, vcL), ("R", rid, pR, ucR, vcR)):
+                pixels = footprints.get((side, tid, q_fr))
+                if point is None or pixels is None:
+                    fp_unknown[i] = True
+                elif footprint_hits_crop(pixels, [[uc, vc]], r_blind)[0]:
+                    fp_breach[i] = True
+            if pL is None or pR is None:
+                has_missing = True
+            if pL is not None:
+                d_max = max(d_max, float(np.hypot(pL[0] - ucL, pL[1] - vcL)))
+            if pR is not None:
+                d_max = max(d_max, float(np.hypot(pR[0] - ucR, pR[1] - vcR)))
+
+        if d_max >= 0.0:
+            max_known_dist[i] = d_max
+        if r_blind <= 0 or (d_max >= 0.0 and d_max >= r_safe):
+            mask_breach[i] = True
+            if r_blind <= 0 or (d_max >= 0.0 and d_max >= float(r_blind)):
+                mask_center_breach[i] = True
+        elif has_missing or d_max < 0.0:
+            mask_unknown[i] = True
+        else:
+            mask_safe[i] = True
+
+    fp_unknown &= ~fp_breach
+    fp_pass = ~(fp_unknown | fp_breach)
+    valid_d = max_known_dist[np.isfinite(max_known_dist)]
+    return {
+        "n_total": int(n),
+        "footprint_rule": "compact dilated component intersection; no optical guarantee",
+        "n_footprint_pass": int(fp_pass.sum()),
+        "n_footprint_breach": int(fp_breach.sum()),
+        "n_footprint_unknown": int(fp_unknown.sum()),
+        "mask_footprint_pass": fp_pass,
+        "mask_footprint_breach": fp_breach,
+        "mask_footprint_unknown": fp_unknown,
+        "n_verified_safe": int(mask_safe.sum()),
+        "n_halo_breach": int(mask_breach.sum()),
+        "n_center_breach": int(mask_center_breach.sum()),
+        "n_unverified_missing": int(mask_unknown.sum()),
+        "frac_verified_safe_total": float(mask_safe.mean()) if n > 0 else float("nan"),
+        "frac_halo_breach_total": float(mask_breach.mean()) if n > 0 else float("nan"),
+        "frac_unverified_total": float(mask_unknown.mean()) if n > 0 else float("nan"),
+        "max_known_px": float(valid_d.max()) if len(valid_d) else float("nan"),
+        "p95_known_px": float(np.percentile(valid_d, 95)) if len(valid_d) else float("nan"),
+        "mask_verified_safe": mask_safe,
+        "mask_halo_breach": mask_breach,
+        "mask_unverified_missing": mask_unknown,
+        "max_known_dist_arr": max_known_dist,
+    }
+
+
+def summarize_swallow_subsets(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    audit_res: dict,
+) -> dict[str, float]:
+    """Compute RMSE and R2 separately on All, Verified-Safe, Halo-Breach, and Unverified subsets."""
+    y_true = np.asarray(y_true, dtype=np.float64)
+    y_pred = np.asarray(y_pred, dtype=np.float64)
+
+    def _sub(m: np.ndarray) -> tuple[int, float, float]:
+        cnt = int(m.sum())
+        if cnt == 0:
+            return 0, float("nan"), float("nan")
+        rmse = float(np.sqrt(np.mean((y_pred[m] - y_true[m]) ** 2)))
+        r2 = float(compute_metrics(y_pred[m], y_true[m])["R2"]) if cnt >= 3 else float("nan")
+        return cnt, rmse, r2
+
+    fp = {}
+    for status in ("pass", "breach", "unknown"):
+        key = "footprint_" + status
+        count, rmse, r2 = _sub(audit_res["mask_" + key])
+        fp.update({key + "_N": count, key + "_RMSE": rmse, key + "_R2": r2})
+    n_all, rmse_all, r2_all = _sub(np.ones(len(y_true), dtype=bool))
+    n_s, rmse_s, r2_s = _sub(audit_res["mask_verified_safe"])
+    n_b, rmse_b, r2_b = _sub(audit_res["mask_halo_breach"])
+    n_u, rmse_u, r2_u = _sub(audit_res["mask_unverified_missing"])
+    return {
+        **fp,
+        "all_N": n_all, "all_RMSE": rmse_all, "all_R2": r2_all,
+        "verified_safe_N": n_s, "verified_safe_RMSE": rmse_s, "verified_safe_R2": r2_s,
+        "halo_breach_N": n_b, "halo_breach_RMSE": rmse_b, "halo_breach_R2": r2_b,
+        "unverified_N": n_u, "unverified_RMSE": rmse_u, "unverified_R2": r2_u,
+    }
+
+
 def build_sustech_full_lookup(ds) -> dict[tuple[int, int], dict[str, tuple[float, float]]]:
     """Build complete (seg_id, frame) -> real marker (u_L, v_L, u_R, v_R) lookup from reliable_points.csv."""
     rel = pd.read_csv(ds.base_dir / "size10" / "reliable_points.csv")
@@ -732,9 +1106,16 @@ def build_sjtu_full_lookup_and_ids(
     3D trajectories recovers exact full-rate (1-frame step) raw 3D positions ``xyz(t)`` and ``xyz(t-dt)``
     including each track's constant vertical offset before debiasing.
     """
-    from wave_modeling.run_real_pinn import load_trajectories
+    from particle_processing.archive_pairs import load_pair
+    from wave_modeling.eval_c_block_bootstrap import clusters_from_ids
 
-    trajs = load_trajectories(str(ds.pkl_path), min_len=20)
+    # Refuse absent or mismatched IDs. Perform filtering on the verified archive,
+    # without re-opening a path that may since have been replaced.
+    raw_all_trajs, raw_ids = load_pair(ds.pkl_path, "_ids")
+    kept = [i for i, t in enumerate(raw_all_trajs) if len(t) >= 20]
+    trajs = [np.asarray(raw_all_trajs[i], dtype=np.float64) for i in kept]
+    tid_to_cluster = clusters_from_ids(raw_ids, kept)
+
     lookup: dict[tuple[int, int], dict[str, tuple[float, float]]] = {}
     uv_to_tid: dict[tuple[int, int, int], int] = {}
 
@@ -749,6 +1130,9 @@ def build_sjtu_full_lookup_and_ids(
             fr_i = int(frs[k])
             lookup[(tid, fr_i)] = {"R": (float(uvR[k, 0]), float(uvR[k, 1]))}
             key = (fr_i, int(round(float(u_mm[k]) * 100.0)), int(round(float(v_mm[k]) * 100.0)))
+            if key in uv_to_tid and uv_to_tid[key] != tid:
+                uv_to_tid[key] = -1
+                continue
             uv_to_tid[key] = tid
 
     out_dfs: list[pd.DataFrame] = []
@@ -758,22 +1142,24 @@ def build_sjtu_full_lookup_and_ids(
         us = dfc["u_mm"].to_numpy(np.float64)
         vs = dfc["v_mm"].to_numpy(np.float64)
         seg_ids = np.full(len(dfc), -1, dtype=int)
+        cluster_ids = np.full(len(dfc), -1, dtype=int)
         for i in range(len(dfc)):
             ku = int(round(float(us[i]) * 100.0))
             kv = int(round(float(vs[i]) * 100.0))
             hit = uv_to_tid.get((int(frs[i]), ku, kv))
             if hit is None:
-                # 0.01 mm rounding boundary tolerance fallback
-                for du in (-1, 0, 1):
-                    for dv in (-1, 0, 1):
-                        hit = uv_to_tid.get((int(frs[i]), ku + du, kv + dv))
-                        if hit is not None:
-                            break
-                    if hit is not None:
-                        break
-            if hit is not None:
+                # Allow a rounding boundary only when the match is unique.
+                candidates = {uv_to_tid[k] for du in (-1, 0, 1) for dv in (-1, 0, 1)
+                              if (k := (int(frs[i]), ku + du, kv + dv)) in uv_to_tid}
+                if len(candidates) != 1:
+                    # Deduplicated grid cells may average several unrelated particles.
+                    continue
+                hit = candidates.pop()
+            if hit >= 0:
                 seg_ids[i] = hit
+                cluster_ids[i] = int(tid_to_cluster[hit])
         dfc["seg_id"] = seg_ids
+        dfc["cluster_id"] = cluster_ids
         out_dfs.append(dfc)
     return lookup, out_dfs
 
@@ -793,66 +1179,112 @@ def compute_swallow_stats(
     dt_frames: int,
     halo_px: float = 0.0,
     full_lookup: dict[tuple[int, int], dict[str, tuple[float, float]]] | None = None,
+    w0: int | None = None,
+    h0: int | None = None,
 ) -> dict[str, float]:
     """Audit fraction of samples whose real marker center (and dilated halo) lies strictly inside R_blind.
 
-    Returns ``NaN`` (never a misleading ``0.0``) when no ``t - dt`` trajectory pairs can be matched.
+    Evaluates against rounded integer crop centers ``(uc, vc)`` when ``w0, h0`` are supplied,
+    returns ``NaN`` (never a misleading ``0.0``) when no ``t - dt`` trajectory pairs exist, and
+    additionally reports exhaustive 3-way counts (``verified_both_safe``, ``halo_breach``, ``unverified_missing``)
+    over the full ``len(df)`` denominator.
     """
+    n_total = len(df)
+    r_safe = max(float(r_blind) - float(halo_px), 0.0)
+
+    def _crop_center(s: str, idx_i: int) -> tuple[float, float]:
+        ur = float(df[f"u_{s}"].iloc[idx_i])
+        vr = float(df[f"v_{s}"].iloc[idx_i])
+        if w0 is not None and h0 is not None:
+            return float(int(np.clip(round(ur), 0, w0 - 1))), float(int(np.clip(round(vr), 0, h0 - 1)))
+        return float(round(ur)), float(round(vr))
+
+    n_both_safe = 0
+    n_breach = 0
+    n_unknown = 0
+
     if full_lookup is not None and id_col in df.columns:
         ids = df[id_col].to_numpy(int)
         frs = df["frame"].to_numpy(int)
         d0_vals = []
         dm_vals = []
-        for idx_i in range(len(df)):
+        for idx_i in range(n_total):
+            centers = {s: _crop_center(s, idx_i) for s in sides}
             if ids[idx_i] < 0:
+                n_unknown += 1
                 continue
             hit0 = full_lookup.get((int(ids[idx_i]), int(frs[idx_i])))
-            if hit0 is not None:
-                d0_vals.append(max(
-                    float(np.hypot(hit0[s][0] - df[f"u_{s}"].iloc[idx_i], hit0[s][1] - df[f"v_{s}"].iloc[idx_i]))
-                    for s in sides
-                ))
             hitm = full_lookup.get((int(ids[idx_i]), int(frs[idx_i] - dt_frames)))
+            d0_i = None
+            dm_i = None
+            if hit0 is not None:
+                d0_i = max(float(np.hypot(hit0[s][0] - centers[s][0], hit0[s][1] - centers[s][1])) for s in sides)
+                d0_vals.append(d0_i)
             if hitm is not None:
-                dm_vals.append(max(
-                    float(np.hypot(hitm[s][0] - df[f"u_{s}"].iloc[idx_i], hitm[s][1] - df[f"v_{s}"].iloc[idx_i]))
-                    for s in sides
-                ))
+                dm_i = max(float(np.hypot(hitm[s][0] - centers[s][0], hitm[s][1] - centers[s][1])) for s in sides)
+                dm_vals.append(dm_i)
+            known = [d for d in (d0_i, dm_i) if d is not None]
+            if r_blind <= 0 or any(d >= r_safe for d in known):
+                n_breach += 1
+            elif hit0 is None or hitm is None:
+                n_unknown += 1
+            else:
+                n_both_safe += 1
         d0_max = np.asarray(d0_vals, dtype=np.float64)
         dm_arr = np.asarray(dm_vals, dtype=np.float64)
     else:
         xyz_p = c0[None, :] + df["u_mm"].to_numpy()[:, None] * e1[None, :] + df["v_mm"].to_numpy()[:, None] * e2[None, :]
         xyz = xyz_p + (df[ycol].to_numpy() / n_scale)[:, None] * n_unit[None, :]
-        d0_max = np.zeros(len(df), dtype=np.float64)
+        d0_max = np.zeros(n_total, dtype=np.float64)
         real_uv = {}
         for s in sides:
             uv_r = proj_fns[s](xyz)
             real_uv[s] = uv_r
-            d0 = np.hypot(uv_r[:, 0] - df[f"u_{s}"].to_numpy(), uv_r[:, 1] - df[f"v_{s}"].to_numpy())
+            c_u = np.round(df[f"u_{s}"].to_numpy())
+            c_v = np.round(df[f"v_{s}"].to_numpy())
+            if w0 is not None and h0 is not None:
+                c_u = np.clip(c_u, 0, w0 - 1)
+                c_v = np.clip(c_v, 0, h0 - 1)
+            d0 = np.hypot(uv_r[:, 0] - c_u, uv_r[:, 1] - c_v)
             d0_max = np.maximum(d0_max, d0)
 
         dm_vals = []
-        if id_col in df.columns:
-            lookup = {}
+        lookup = {}
+        has_id = id_col in df.columns
+        if has_id:
             ids = df[id_col].to_numpy()
             frs = df["frame"].to_numpy(int)
-            for idx_i in range(len(df)):
+            for idx_i in range(n_total):
                 lookup[(ids[idx_i], int(frs[idx_i]))] = idx_i
-            for idx_i in range(len(df)):
-                prev_i = lookup.get((ids[idx_i], int(frs[idx_i] - dt_frames)))
+        for idx_i in range(n_total):
+            d0_i = float(d0_max[idx_i])
+            dm_i = None
+            if has_id:
+                prev_i = lookup.get((df[id_col].iloc[idx_i], int(df["frame"].iloc[idx_i]) - dt_frames))
                 if prev_i is not None:
-                    dm = max(
-                        float(np.hypot(real_uv[s][prev_i, 0] - df[f"u_{s}"].iloc[idx_i],
-                                       real_uv[s][prev_i, 1] - df[f"v_{s}"].iloc[idx_i]))
+                    centers = {s: _crop_center(s, idx_i) for s in sides}
+                    dm_i = max(
+                        float(np.hypot(real_uv[s][prev_i, 0] - centers[s][0], real_uv[s][prev_i, 1] - centers[s][1]))
                         for s in sides
                     )
-                    dm_vals.append(dm)
+                    dm_vals.append(dm_i)
+            known = [d0_i] + ([dm_i] if dm_i is not None else [])
+            if r_blind <= 0 or any(d >= r_safe for d in known):
+                n_breach += 1
+            elif dm_i is None:
+                n_unknown += 1
+            else:
+                n_both_safe += 1
         dm_arr = np.asarray(dm_vals, dtype=np.float64)
 
-    r_safe = max(float(r_blind) - float(halo_px), 0.0)
     has_d0 = len(d0_max) > 0
     has_dm = len(dm_arr) > 0
     return {
+        "n_total": int(n_total),
+        "n_verified_both_safe": int(n_both_safe),
+        "n_halo_breach": int(n_breach),
+        "n_unverified_missing": int(n_unknown),
+        "frac_verified_both_safe_total": float(n_both_safe / n_total) if n_total > 0 else float("nan"),
         "d0_n": int(len(d0_max)),
         "d0_max_px": float(d0_max.max()) if has_d0 else float("nan"),
         "d0_p95_px": float(np.percentile(d0_max, 95)) if has_d0 else float("nan"),

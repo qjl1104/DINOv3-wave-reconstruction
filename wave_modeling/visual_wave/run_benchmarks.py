@@ -9,10 +9,10 @@ Key rigor guarantees:
   - Strictly separates online-causal backward difference (``2f_causal``: [f(t), f(t)-f(t-4)])
     from offline centered difference (``3f_diff``: [f(t), f(t+4)-f(t-4)]).
   - Enforces +-dt_frames temporal guard band on SJTU (train fr<=795, test fr>=804).
-  - Uses exact closed-form Ridge Leave-One-Out (LOO) residuals for ResidualAnchorFusion.
+  - Uses nested group out-of-fold residuals for ResidualAnchorFusion.
   - Reports SJTU foam-distance stratified audit (d>=0 / d>0 / d>=16 / d>=32 native px)
     to describe sensitivity to mask proximity.
-  - Writes current results under ``outputs/train_pool_score/``.
+  - Use a fresh --out-dir for group-based For Liu results.
   - ``--datasets forliu-sparse`` runs only the sparse study. In its tables, Common
     uses frozen shared anchor support; FullCohort covers every held-out marker.
   - ``--datasets sjtu-wt`` recomputes the principal SJTU wrong-time controls. A
@@ -48,7 +48,9 @@ from wave_modeling.visual_wave.datasets import (
     make_query_sets,
 )
 from wave_modeling.run_real_pinn import file_sha256
+from wave_modeling.visual_wave.blind_hole_core import GroupCVRidgeDecoder, make_group_folds
 from wave_modeling.visual_wave.decoders import (
+    make_inner_val_mask,
     GaussianBlendFusion,
     PCAMLPDecoder,
     ResidualAnchorFusion,
@@ -322,7 +324,7 @@ def run_sustech_benchmark(
 
 
 # =====================================================================
-# 2. For Liu 5000 Irregular Wave Benchmark & 3-Seed LOO Residual Fusion
+# 2. For Liu 5000 Irregular Wave Benchmark & 3-Seed Group OOF Residual Fusion
 # =====================================================================
 
 def run_forliu_benchmark(
@@ -334,7 +336,7 @@ def run_forliu_benchmark(
 ) -> None:
     t0 = time.time()
     print("\n" + "=" * 78, flush=True)
-    print("[2/3] For Liu 5000 Irregular Wave: Cross-Block (B1->B2/3) & 3-Seed LOO Hull Completion", flush=True)
+    print("[2/3] For Liu 5000 Irregular Wave: Cross-Block (B1->B2/3) & 3-Seed Group OOF Hull Completion", flush=True)
     print("=" * 78, flush=True)
 
     ds = ForLiuAdapter()
@@ -392,7 +394,14 @@ def run_forliu_benchmark(
 
     # ---------- Scenario A: Cross-Block Extrapolation (B1 -> B2 & B3) ----------
     y_tr = ds.df_b1["eta_dyn"].to_numpy(dtype=np.float64)
-    f_tr = ds.df_b1["frame"].to_numpy(dtype=int)
+    groups_b1 = ds.df_b1["group_id"].to_numpy(dtype=int)
+    # Legacy decoder ablations accept one ordered validation split. Pass a
+    # deterministic group rank instead of time and reject any row-wise fallback.
+    labels, inverse = np.unique(groups_b1, return_inverse=True)
+    ranks = np.random.default_rng(42).permutation(len(labels))[inverse]
+    inner_tr, inner_val = make_inner_val_mask(ranks)
+    if np.intersect1d(groups_b1[inner_tr], groups_b1[inner_val]).size:
+        raise ValueError("ForLiu decoder ablation cannot split a group across folds.")
     y_b2 = ds.df_b2["eta_dyn"].to_numpy(dtype=np.float64)
     y_b3 = ds.df_b3["eta_dyn"].to_numpy(dtype=np.float64)
     y_b23 = ds.df_b23["eta_dyn"].to_numpy(dtype=np.float64)
@@ -434,7 +443,7 @@ def run_forliu_benchmark(
         Xtr = assemble_features(sampled_dino, sampled_pix, ds.sides, kind, mode, layers, temp, "b1")
         Xte = assemble_features(sampled_dino, sampled_pix, ds.sides, kind, mode, layers, temp, "b23")
         Xwt = assemble_features(sampled_dino, sampled_pix, ds.sides, kind, mode, layers, temp, "wt")
-        dec = RidgeDecoder(device=extractor.device).fit(Xtr, y_tr, f_tr)
+        dec = GroupCVRidgeDecoder(device=extractor.device).fit(Xtr, y_tr, groups_b1)
         pred = dec.predict(Xte)
         pred_wt = dec.predict(Xwt)
         rm2 = compute_metrics(pred[:n2], y_b2)["RMSE"]
@@ -460,7 +469,7 @@ def run_forliu_benchmark(
     print(f"\n  [Decoder Ablation] ForLiu_CrossBlock | FixedBG_L6+12_3f (D={Xtr.shape[1]})", flush=True)
     print(f"  {'Decoder':22s} | {'ValRMSE':>7s} | {'B2+3 RMSE':>9s} {'R2':>7s} {'r':>6s} {'AmpR':>5s} | {'WT_R2':>7s}", flush=True)
     for dec in build_decoder_suite(device=extractor.device):
-        dec.fit(Xtr, y_tr, f_tr, uv_tr=uv_b1)
+        dec.fit(Xtr, y_tr, ranks, uv_tr=uv_b1)
         pred = dec.predict(Xte, uv_te=uv_b23)
         pred_wt = dec.predict(Xwt, uv_te=uv_b23)
         ma = compute_metrics(pred, y_b23)
@@ -478,12 +487,14 @@ def run_forliu_benchmark(
             "WT_RMSE": mwt["RMSE"], "WT_R2": mwt["R2"], "info": json.dumps(dec.info),
         })
 
-    # ---------- Scenario B: B1 Same-Window Sparse 3D Anchor Completion (3 Seeds + Exact LOO Residual) ----------
-    print("\n  --- Scenario B: For Liu B1 Same-Window Sparse 3D Anchor Completion (3 Seeds, Exact LOO Kriging) ---", flush=True)
+    # ---------- Scenario B: B1 Same-Window Sparse 3D Anchor Completion (3 Seeds + Group OOF Residual) ----------
+    print("\n  --- Scenario B: For Liu B1 Same-Window Sparse 3D Anchor Completion (3 Seeds, Group OOF Kriging) ---", flush=True)
     del sampled_dino, sampled_pix, Xtr, Xte, Xwt
     gc.collect()
     run_forliu_sparse(ds, extractor, sparse_rows)
     meta["forliu"] = {
+        "known_b1_groups": len(labels), "cross_block_identity": "unknown",
+        "ablation_validation": "single seeded group holdout", "ridge_validation": "5-fold grouped",
         "n_b1": len(ds.df_b1), "n_b2": len(ds.df_b2), "n_b3": len(ds.df_b3),
         "sparse_seeds": [42, 43, 44], "sides": side_stats, "elapsed_s": round(time.time() - t0, 1),
         "sparse_plane": "Each seed/fraction fits only retained anchors at scheduled B1 times.",
@@ -535,18 +546,24 @@ def run_forliu_sparse(ds, extractor, sparse_rows):
             n_keep = df_tr_s.track_id.nunique()
             y_te_b1 = df_te_b1["score_truth"].to_numpy()
             y_tr_s = df_tr_s["eta_dyn"].to_numpy(dtype=np.float64)
-            f_tr_s = df_tr_s["frame"].to_numpy(dtype=int)
-            def fit_predict(kind, mode, temporal, loo=False):
+            groups = df_tr_s["group_id"].to_numpy(dtype=int)
+            def fit_predict(kind, mode, temporal, oof=False):
                 args = (dino, pix, ds.sides, kind, mode, ("L6", "L12"), temporal)
                 x = assemble_features(*args, f"{i}_train")
-                decoder = RidgeDecoder(device=extractor.device).fit(x, y_tr_s, f_tr_s)
+                decoder = GroupCVRidgeDecoder(device=extractor.device).fit(x, y_tr_s, groups)
                 pred = decoder.predict(assemble_features(*args, f"{i}_test"))
-                return (pred, decoder.predict_loo_train(x, y_tr_s)) if loo else pred
+                if not oof:
+                    return pred
+                held = np.empty_like(y_tr_s)
+                for tr, va in make_group_folds(groups):
+                    inner = GroupCVRidgeDecoder(device=extractor.device).fit(x[tr], y_tr_s[tr], groups[tr])
+                    held[va] = inner.predict(x[va])
+                return pred, held
             p_pix = fit_predict("pixel", "delta_fixed", "3f_diff")
             p_msk = fit_predict("dino", "mask_only", "3f_diff")
             p_d1f = fit_predict("dino", "delta_fixed", "1f")
             p_d2c = fit_predict("dino", "delta_fixed", "2f_causal")
-            p_d3f, p_d3f_loo = fit_predict("dino", "delta_fixed", "3f_diff", loo=True)
+            p_d3f, p_d3f_oof = fit_predict("dino", "delta_fixed", "3f_diff", oof=True)
 
             pred_del_fb = np.zeros(len(df_te_b1), dtype=np.float64)
             pred_gblend = np.zeros(len(df_te_b1), dtype=np.float64)
@@ -560,14 +577,14 @@ def run_forliu_sparse(ds, extractor, sparse_rows):
                 xy_te = gte[["u_mm", "v_mm"]].to_numpy()
                 xy_tr = df_tr_s.loc[tr_fr_mask, ["u_mm", "v_mm"]].to_numpy()
                 z_tr = y_tr_s[tr_fr_mask]
-                zv_tr_loo = p_d3f_loo[tr_fr_mask]
+                zv_tr_oof = p_d3f_oof[tr_fr_mask]
 
                 gb, dfb, ih = gblend.fuse_frame(xy_tr, z_tr, xy_te, p_d3f[idx_te])
                 pred_del_fb[idx_te] = dfb
                 pred_gblend[idx_te] = gb
                 in_hull[idx_te] = ih
-                pred_res260[idx_te] = res_fuse_260.fuse_frame(xy_tr, z_tr, zv_tr_loo, xy_te, p_d3f[idx_te])
-                pred_res350[idx_te] = res_fuse_350.fuse_frame(xy_tr, z_tr, zv_tr_loo, xy_te, p_d3f[idx_te])
+                pred_res260[idx_te] = res_fuse_260.fuse_frame(xy_tr, z_tr, zv_tr_oof, xy_te, p_d3f[idx_te])
+                pred_res350[idx_te] = res_fuse_350.fuse_frame(xy_tr, z_tr, zv_tr_oof, xy_te, p_d3f[idx_te])
 
             supported = df_te_b1.frame.isin(shared_frames).to_numpy()
             in_hull &= supported
@@ -581,8 +598,8 @@ def run_forliu_sparse(ds, extractor, sparse_rows):
                 ("2_DINO_Delta (2f_causal)", p_d2c),
                 ("2_DINO_Delta (3f_diff)", p_d3f),
                 ("3a_GaussianBlend (Anchor+DINO)", pred_gblend),
-                ("3b_ResidualKrig260_LOO (Anchor+DINO)", pred_res260),
-                ("3c_ResidualKrig350_LOO (Anchor+DINO)", pred_res350),
+                ("3b_ResidualKrig260_GroupOOF (Anchor+DINO)", pred_res260),
+                ("3c_ResidualKrig350_GroupOOF (Anchor+DINO)", pred_res350),
             ]:
                 pp = setting.score_predictions(pp)
                 ma = compute_metrics(pp[supported], y_te_b1[supported])
@@ -596,9 +613,7 @@ def run_forliu_sparse(ds, extractor, sparse_rows):
                     "score_nx": setting.score_normal[0], "score_ny": setting.score_normal[1],
                     "score_nz": setting.score_normal[2],
                     "sparsity_pct": frac * 100,
-                    "pool_tracks": setting.pool_size, "selected_tracks": setting.selected_tracks,
-                    "realized_pct": 100 * setting.selected_tracks / setting.pool_size,
-                    "n_train_tracks": int(n_keep),
+                    **setting.counts(),
                     "n_test": len(y_te_b1), "n_common": int(supported.sum()), "n_predicted": int(ok.sum()),
                     "n_in_hull_common": int(in_hull.sum()), "n_out_hull_common": int(out_hull.sum()),
                     "FullCohort_RMSE": full["RMSE"], "FullCohort_R2": full["R2"],
@@ -610,7 +625,8 @@ def run_forliu_sparse(ds, extractor, sparse_rows):
                     "OutHull_RMSE": mo["RMSE"], "OutHull_R2": mo["R2"],
                 })
             print(f"  [seed {seed}, {frac:.0%}] {n_keep} tracks; {supported.sum()}/{len(supported)} common points", flush=True)
-        del dino, pix
+        dino.clear()
+        pix.clear()
 
     # Aggregate 3-seed mean +- std
     df_seed = pd.DataFrame(seed_records)
@@ -623,8 +639,8 @@ def run_forliu_sparse(ds, extractor, sparse_rows):
         "2_DINO_Delta (2f_causal)",
         "2_DINO_Delta (3f_diff)",
         "3a_GaussianBlend (Anchor+DINO)",
-        "3b_ResidualKrig260_LOO (Anchor+DINO)",
-        "3c_ResidualKrig350_LOO (Anchor+DINO)",
+        "3b_ResidualKrig260_GroupOOF (Anchor+DINO)",
+        "3c_ResidualKrig350_GroupOOF (Anchor+DINO)",
     ]
     for sp in (5, 10, 25, 100):
         sub_sp = df_seed[df_seed["sparsity_pct"] == sp]
@@ -642,8 +658,8 @@ def run_forliu_sparse(ds, extractor, sparse_rows):
                 "sparsity_pct": sp,
                 "score_plane": "full_training_pool",
                 "n_seeds": len(seeds),
-                "pool_tracks": int(g["pool_tracks"].iloc[0]),
-                "selected_tracks": int(g["selected_tracks"].iloc[0]),
+                "pool_groups": int(g["pool_groups"].iloc[0]),
+                "selected_groups": int(g["selected_groups"].iloc[0]),
                 "realized_pct": float(g["realized_pct"].mean()),
                 "n_train_tracks": float(g["n_train_tracks"].mean()),
                 "avg_anchors_per_frame": round(float(g["avg_anchors_per_frame"].mean()), 2),
@@ -1114,6 +1130,9 @@ def main() -> None:
 
     if {"sjtu", "sjtu-wt"}.intersection(args.datasets) and not args.sjtu_pkl.is_file():
         parser.error(f"SJTU trajectories missing at {args.sjtu_pkl}. Supply the 3D trajectory file with --sjtu-pkl.")
+    if {"forliu", "forliu-sparse"}.intersection(args.datasets):
+        if args.out_dir is None or any(args.out_dir.glob("forliu_sparse*")):
+            parser.error("Use --out-dir with a fresh directory for grouped ForLiu runs.")
     OUT_DIR = benchmark_output_dir(args.sjtu_pkl, args.out_dir)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     t_all = time.time()
@@ -1153,7 +1172,7 @@ def main() -> None:
         _save_merged_csv(OUT_DIR / "decoder_ablation.csv", ablation_rows, replace_ds, key_col="dataset")
     if sparse_rows:
         pd.DataFrame(sparse_rows).to_csv(OUT_DIR / "forliu_sparse_summary.csv", index=False)
-        meta["forliu_sparse"] = {"scoring_normal": "full_training_pool", "seeds": [42, 43, 44],
+        meta["forliu_sparse"] = {"split": "known_identity_groups", "scoring_normal": "full_training_pool", "seeds": [42, 43, 44],
                                  "fractions": [0.05, 0.10, 0.25, 1.0]}
 
     meta["last_run_elapsed_s"] = round(time.time() - t_all, 1)

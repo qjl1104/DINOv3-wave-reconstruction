@@ -48,7 +48,7 @@ ALL_COMBOS = [(1.0, [1]), (0.5, [1, 2, 3]), (0.25, [1, 2, 3]), (0.1, [1, 2, 3, 4
 
 CSV_FIELDS = ["p", "q", "seed", "n_traj_left", "n_traj_right",
               "n_3d_seg", "n_3d_pts", "eta_std_mm", "peak_rate_pct", "n_ge100",
-              "c_mm_s", "ci_lo", "ci_hi", "status", "elapsed_s", "note", "mode", "reference_3d",
+              "n_obs_ge100", *cache.BOOT_FIELDS, "c_mm_s", "ci_lo", "ci_hi", "status", "elapsed_s", "note", "mode", "reference_3d",
               "reference_sha256", "input_sha256", "output_sha256"]
 
 _cache = {}  # side -> canonical jump-cut fragments

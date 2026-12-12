@@ -14,7 +14,7 @@ import numpy as np
 REAL_RUN = Path(__file__).resolve().parent / "real_run"
 METRICS = (
     ("n_3d_seg", "3D trajectory segments", "Segments with at least 30 frames"),
-    ("peak_rate_pct", "Dominant frequency in segments ≥100 frames", "Within 0.79 ± 0.10 Hz (%)"),
+    ("peak_rate_pct", "Dominant frequency in segments spanning ≥100 frames", "Within 0.79 ± 0.10 Hz (%)"),
     ("c_mm_s", "Eulerian phase speed", "Phase speed (mm/s)"),
     ("eta_std_mm", "Surface elevation after debiasing", "Standard deviation (mm)"),
 )
@@ -40,6 +40,14 @@ def number(row, key):
         return float(row[key])
     except (KeyError, ValueError, TypeError):
         return np.nan
+
+
+def verified_interval(row):
+    """Legacy intervals without denominator or eligibility are unverified."""
+    n, total = number(row, "boot_valid"), number(row, "boot_requested")
+    if str(row.get("ci_available")).lower() == "true" and 100 <= n <= total and n >= .95 * total:
+        return number(row, "ci_lo"), number(row, "ci_hi")
+    return np.nan, np.nan
 
 
 def anchor_row(rows, external_rows=None):
@@ -87,7 +95,7 @@ def draw_metric(ax, rows, key, label, color, joint, missing_y=.045):
         values = []
         for index, row in enumerate(sorted(records, key=lambda r: int(r["seed"]))):
             value = number(row, key)
-            if row.get("status") not in {"ok", "insufficient_pairs", "no_segments"} or not np.isfinite(value):
+            if row.get("status") not in {"ok", "insufficient_pairs", "no_segments", "unidentifiable"} or not np.isfinite(value):
                 failures.append(x)
                 continue
             values.append(value)
@@ -99,7 +107,7 @@ def draw_metric(ax, rows, key, label, color, joint, missing_y=.045):
             ax.update_datalim([(x, value)])
             point_label = "_nolegend_"
             if key == "c_mm_s":
-                lo, hi = number(row, "ci_lo"), number(row, "ci_hi")
+                lo, hi = verified_interval(row)
                 if np.isfinite(lo) and np.isfinite(hi) and lo <= hi:
                     ax.vlines(x, lo, hi, transform=transform, color=color, lw=1.1,
                               alpha=.7, label=interval_label)
@@ -173,7 +181,7 @@ def plot(rows, visibility, anchor, output, joint):
             ax.scatter(1., number(anchor, key), marker="*", s=120, color="#a83d48",
                        zorder=5, label=f"{series} sweep p=1")
             if key == "c_mm_s":
-                lo, hi = number(anchor, "ci_lo"), number(anchor, "ci_hi")
+                lo, hi = verified_interval(anchor)
                 if np.isfinite(lo) and np.isfinite(hi) and lo <= hi:
                     ax.vlines(1., lo, hi, color="#a83d48", lw=1.2)
         if key == "peak_rate_pct":

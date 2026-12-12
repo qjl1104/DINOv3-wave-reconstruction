@@ -50,6 +50,51 @@ def predict_grid(model, xi, zeta, ts):
     return torch.cat(out).numpy().reshape(len(xi), len(zeta), len(ts))
 
 
+WAVE_FILTER = "harmonic_plus_tapered_residual_v1"
+EDGE_S = 0.5
+
+
+def wave_component(field, times):
+    """Regular-wave visualization. Continue a fitted carrier beyond both ends.
+
+    A shared peak is estimated from Hann-windowed grid spectra. Only the
+    detrended residual needs tapering and zero padding. The raised-cosine
+    transition is 0.5–0.6 and 1.0–1.1 Hz. Keep edge samples flagged.
+    """
+    t = np.asarray(times, dtype=float)
+    if t.ndim != 1 or len(t) < 8 or len(t) != field.shape[-1]:
+        raise ValueError("Expected a uniform time axis matching the field")
+    dt = t[1] - t[0]
+    if not 0 < dt < 0.5 / 1.1 or not np.allclose(np.diff(t), dt):
+        raise ValueError("Invalid time sampling for the wave band")
+    y = np.asarray(field, dtype=float).reshape(-1, len(t))
+    nfft = max(4096, len(t))
+    freq = np.fft.rfftfreq(nfft, dt)
+    idx = np.flatnonzero((freq >= 0.6) & (freq <= 1.0))
+    power = np.zeros_like(freq)
+    win = np.hanning(len(t))
+    for start in range(0, len(y), 128):
+        chunk = y[start:start + 128]
+        spectrum = np.fft.rfft((chunk - chunk.mean(axis=1, keepdims=True)) * win, nfft)
+        power += np.sum(np.abs(spectrum) ** 2, axis=0)
+    carrier = np.clip(peak_freq_interp(power, freq, idx[np.argmax(power[idx])]), .6, 1.)
+    phase = 2 * np.pi * carrier * t
+    design = np.c_[np.cos(phase), np.sin(phase), np.ones_like(t), t - t.mean()]
+    coef = y @ np.linalg.pinv(design).T
+    harmonic = coef[:, :2] @ design[:, :2].T
+    distance = np.minimum(t - t[0], t[-1] - t)
+    taper = np.sin(np.pi / 2 * np.minimum(1, distance / EDGE_S)) ** 2
+    # Padding separates the two ends by two record lengths.
+    freq = np.fft.rfftfreq(3 * len(t), dt)
+    gain = np.cos(np.pi / 2 * np.clip((np.abs(freq - .8) - .2) / .1, 0, 1)) ** 2
+    for start in range(0, len(y), 512):
+        sl = slice(start, start + 512)
+        residual = y[sl] - coef[sl] @ design.T
+        spec = np.fft.rfft(residual * taper, 3 * len(t))
+        harmonic[sl] += np.fft.irfft(spec * gain, 3 * len(t))[:, :len(t)]
+    return harmonic.reshape(field.shape), distance >= EDGE_S, float(carrier)
+
+
 def main():
     import matplotlib
     matplotlib.use("Agg")
@@ -60,6 +105,14 @@ def main():
     parser.add_argument("--checkpoint", default=os.path.join(OUT, "pinn_real.pt"))
     parser.add_argument("--output-dir", default=OUT)
     args = parser.parse_args()
+    def canonical(path):
+        return os.path.normcase(os.path.realpath(path))
+
+    if canonical(args.output_dir) == canonical(OUT) and (
+        canonical(args.checkpoint) != canonical(os.path.join(OUT, "pinn_real.pt"))
+        or canonical(args.pkl) != canonical(PKL)
+    ):
+        parser.error("Use an independent --output-dir when exporting an experimental checkpoint or trajectory.")
     os.makedirs(args.output_dir, exist_ok=True)
     traj_pkl = args.pkl
     model, ck = load_model(args.checkpoint)
@@ -78,17 +131,9 @@ def main():
     print(f"[重建] 网格 {len(xi)}×{len(zeta)}×{len(ts)}")
     eta_g = predict_grid(model, xi, zeta, ts) * sign
 
-    # ---- 波成分提取：PINN 在数据稀疏/边缘区会生成慢变结构（~0.1Hz，
-    # 全场 rms 可达 100mm），而数据本身 std 仅 40mm。波信号在 0.79Hz，
-    # 对每个网格点的时间序列做 [0.6,1.0]Hz 带通，得到真实波成分场。
-    # 注意：同款带通同源复制于 diag_hovmoller_xcorr._frag_series 与
-    # run_real_pinn.measure_direction / eval_tracks（均用 [0.5,1.2]Hz，
-    # 本处刻意收窄以压掉 PINN 边缘伪结构）——改动任一处请对照其余几处。
     dt = ts[1] - ts[0]
-    E = np.fft.rfft(eta_g - eta_g.mean(axis=2, keepdims=True), axis=2)
-    fq_g = np.fft.rfftfreq(len(ts), dt)
-    E[:, :, (fq_g < 0.6) | (fq_g > 1.0)] = 0.0
-    eta_w = np.fft.irfft(E, n=len(ts), axis=2)
+    eta_w, valid_t, carrier = wave_component(eta_g, ts)
+    print(f"[带通] 规则波可视化，载频 {carrier:.5f} Hz，首尾各 {EDGE_S}s 为边界估计")
 
     # 数据覆盖掩模：无数据点（任一时刻）400mm 内的网格视为外推区，不展示
     from scipy.spatial import cKDTree
@@ -201,6 +246,9 @@ def main():
     ax[1, 1].plot(ts, eta_g[ix, iz2], color="gray", lw=1, alpha=0.7,
                   label="PINN raw")
     ax[1, 1].plot(ts, eta_w[ix, iz2], "r-", lw=1.5, label="PINN wave comp.")
+    for axis in ax[1, :2]:
+        axis.axvspan(ts[0], ts[0] + EDGE_S, color="gray", alpha=.3, label="filter edge")
+        axis.axvspan(ts[-1] - EDGE_S, ts[-1], color="gray", alpha=.3)
     ax[1, 1].set_title(f"time series at ({cu:.0f},{cv:.0f})mm")
     ax[1, 1].set_xlabel("t (s)"); ax[1, 1].set_ylabel("eta (mm)")
     ax[1, 1].legend()
@@ -223,6 +271,10 @@ def main():
     field_path = os.path.join(args.output_dir, "final_field.npz")
     np.savez_compressed(field_path,
                         xi=xi, zeta=zeta, t=ts, eta=eta_g, eta_wave=eta_w,
+                        eta_wave_valid_t=valid_t, eta_wave_carrier_hz=carrier,
+                        eta_wave_filter=WAVE_FILTER, eta_wave_edge_s=EDGE_S,
+                        eta_wave_band_hz=[0.6, 1.0], eta_wave_transition_hz=0.1,
+                        eta_wave_definition="regular-wave visualization; tapered edges flagged, not raw model output",
                         coverage=cov, coverage_definition="within 400 mm of any observed horizontal position across all frames",
                         rot=rot, eta_positive="toward_camera",
                         model_to_up_sign=sign, plane_centroid=c0, pca_vt=vt,

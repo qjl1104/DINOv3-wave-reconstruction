@@ -35,7 +35,7 @@ def measure(args):
     result = build_pairs_from_tracks(tracks)
     row["n_pairs"] = len(result["pairs"]["I"])
     if not result["ok"]:
-        return dict(row, status="insufficient_pairs")
+        return dict(row, status=result["status"], reason=result.get("reason"))
     if not len(result["pk_bp"]) or not result["euler"]["n_drift"]:
         return dict(row, status="insufficient_frequency_observations")
     return dict(row, status="ok", c_E_mm_s=result["c_E"], f_E_hz=result["euler"]["f_E"],

@@ -1,25 +1,11 @@
-"""Scheme B (v2 reviewer-hardened): For Liu B1 label-sparsity hull completion under R_blind=64 px.
+"""For Liu B1 same-window nested group-label subsampling.
 
-Important physical scope disclosure (from self-review):
-  In this same-window B1 benchmark, only the TRAINING LABELS are subsampled to 5%-25%
-  (3-14 anchors/frame), while 100% of unlabeled physical markers remain visible on the
-  water surface (ring mask density ~24.4%, yielding residual L2 neighbor-mask R2=+0.28..+0.58).
-  Accordingly, this benchmark tests weak-label calibration under full-field physical markers,
-  NOT a physically 5%-marker water surface.
-
-Reviewer-hardened upgrades (v2):
-1. Adds strict Wrong-Time controls (min_shift=150 frames inside B1) for all visual methods.
-2. Adds the missing ``5a_GaussianBlend (Anchor+Pixel_Delta)`` baseline directly alongside
-   ``5b_GaussianBlend (Anchor+BlindDINO)`` to honestly test whether DINOv3 improves over
-   30-dim hand-crafted pixel deltas in the extreme 5% regime.
-3. Upgrades Offset_oracle to fair 2f_causal regularized Ridge + shallow RegGBDT.
-4. Decomposes Common R2 into FrameMean_R2 vs WithinFrame_Spatial_R2 and audits true
-   self-marker offsets at lag=0, 4, 8 directly from full ``b1_tracks_raw``.
-5. Fixes Demo frame coordinate consistency (all 2D fields, train anchors, and held-out GT
-   markers plotted strictly in the same local plane ``eta_dyn`` coordinate frame).
+Unlabelled markers remain in the images. Raw 2D tracks and connected mask
+components audit observed support only, not unknown glare or physical accuracy.
 """
 from __future__ import annotations
 
+import argparse
 import gc
 import json
 import sys
@@ -44,7 +30,6 @@ from wave_modeling.visual_wave.datasets import (  # noqa: E402
 )
 from wave_modeling.visual_wave.decoders import (  # noqa: E402
     GaussianBlendFusion,
-    RidgeDecoder,
     compute_metrics,
 )
 from wave_modeling.visual_wave.features import StreamingDinoExtractor  # noqa: E402
@@ -55,9 +40,9 @@ from wave_modeling.visual_wave.blind_hole_core import (  # noqa: E402
     K_NN,
     CropDinoRunner,
     GPUPixelStatsExtractor,
-    build_forliu_full_lookup,
+    GroupCVRidgeDecoder,
     build_native_mask,
-    extract_offset_oracle_row,
+    extract_crop_offset_oracle_row,
     fit_bg_from_cache,
     fit_eval_fair_offset_oracles,
     make_hole_and_ring_masks,
@@ -84,31 +69,48 @@ def preload_forliu_b1(ds: ForLiuAdapter, frames: Sequence[int]):
     return raw_cache, mask_cache
 
 
-def audit_forliu_swallow(ds: ForLiuAdapter, df_te: pd.DataFrame, r_blind: int) -> dict[str, dict[str, float]]:
-    """Audit true self-marker offsets at lag=0, 4, 8 from full b1_tracks_raw."""
-    lookup = build_forliu_full_lookup(ds, include_b23=False)
-    tids = df_te["track_id"].to_numpy(int)
-    frs = df_te["frame"].to_numpy(int)
-    uL, vL = df_te["u_L"].to_numpy(np.float64), df_te["v_L"].to_numpy(np.float64)
-    uR, vR = df_te["u_R"].to_numpy(np.float64), df_te["v_R"].to_numpy(np.float64)
-    out = {}
-    for lg in OFFSETS:
-        ds_lg = []
-        for i in range(len(df_te)):
-            hit = lookup.get((int(tids[i]), int(frs[i] - lg)))
-            if hit is not None:
-                ds_lg.append(max(
-                    np.hypot(hit["L"][0] - uL[i], hit["L"][1] - vL[i]),
-                    np.hypot(hit["R"][0] - uR[i], hit["R"][1] - vR[i]),
-                ))
-        arr = np.asarray(ds_lg, dtype=np.float64)
-        out[f"lag_{lg}"] = {
-            "n": int(len(arr)),
-            "p95_px": float(np.percentile(arr, 95)) if len(arr) else float("nan"),
-            "max_px": float(arr.max()) if len(arr) else float("nan"),
-            "frac_in_hole": float((arr < r_blind).mean()) if len(arr) else float("nan"),
-        }
-    return out
+def component_extent(mask, center, uv, radius):
+    """Connected dilated mask touching a measured center, clipped after a breach."""
+    x, y = center
+    x0, y0 = max(0, x-radius), max(0, y-radius)
+    window = mask[y0:y+radius+1, x0:x+radius+1]
+    u, v = int(round(uv[0]))-x0, int(round(uv[1]))-y0
+    if not (0 <= u < window.shape[1] and 0 <= v < window.shape[0] and window[v, u]):
+        return None
+    part = window.astype(np.uint8)
+    cv2.floodFill(part, None, (u, v), 2, flags=8)
+    dy, dx = np.where(part == 2)
+    return float(np.hypot(dx+x0-x, dy+y0-y).max())
+
+
+def audit_forliu_swallow(ds, df, r_blind, lookup, masks, perm=None):
+    """Per-lag and joint three-way counts on the full query denominator."""
+    n = len(df)
+    dist = np.full((n, len(OFFSETS), 2), np.nan)
+    extent = dist.copy()
+    frames = df.frame.to_numpy(int)
+    tids = df.track_id.to_numpy(int)
+    for side_idx, side in enumerate(ds.sides):
+        centers = np.clip(np.rint(df[[f"u_{side}", f"v_{side}"]].to_numpy()).astype(int),
+                          0, [ds.w0-1, ds.h0-1])
+        for i, (tid, frame) in enumerate(zip(tids, frames)):
+            for j, off in enumerate(OFFSETS):
+                fr = int(perm[frame] if perm is not None else frame) - off
+                uv = lookup.get((tid, fr), {}).get(side)
+                if uv is None or not np.isfinite(uv).all():
+                    continue
+                d = float(np.hypot(*(uv - centers[i])))
+                dist[i, j, side_idx] = d
+                extent[i, j, side_idx] = d if d >= r_blind else component_extent(
+                    masks[side, fr], centers[i], uv, r_blind)
+    def counts(values):
+        breach = (values >= r_blind).any(axis=(1, 2))
+        missing = ~breach & ~np.isfinite(values).all(axis=(1, 2))
+        return dict(total=n, inside=int((~breach & ~missing).sum()),
+                    breach=int(breach.sum()), unknown=int(missing.sum()))
+    return {key: {"center": counts(dist[:, idx]), "connected_mask": counts(extent[:, idx])}
+            for key, idx in (("lag0", [0]), ("lag4", [1]), ("lag8", [2]),
+                             ("two_frames", [0, 1]), ("three_frames", [0, 1, 2]))}
 
 
 def extract_seed_crops_blind(
@@ -189,8 +191,6 @@ def extract_seed_crops_blind(
 
             pad_masked = cv2.copyMakeBorder(masked_u8, HALF, HALF, HALF, HALF, cv2.BORDER_CONSTANT, value=128)
             pad_mask = cv2.copyMakeBorder(mask_u8, HALF, HALF, HALF, HALF, cv2.BORDER_CONSTANT, value=0)
-            n_cc_f, _, _, cc_f = cv2.connectedComponentsWithStats(mask_u8, connectivity=8)
-            cc_pts_f = cc_f[1:] if n_cc_f > 1 else np.zeros((0, 2), dtype=np.float64)
 
             for sname, off, ri, u_raw, v_raw in frame_jobs[fr]:
                 uc = int(np.clip(round(u_raw), 0, ds.w0 - 1))
@@ -201,8 +201,8 @@ def extract_seed_crops_blind(
                 c_mask[hole_px] = 0
 
                 if off in (0, 4):
-                    res_off[(side, sname, off)][ri] = extract_offset_oracle_row(
-                        cc_pts_f, uc, vc, R_BLIND, u_raw, v_raw, ds.w0, ds.h0, k_nn=K_NN
+                    res_off[(side, sname, off)][ri] = extract_crop_offset_oracle_row(
+                        c_mask, u_raw, v_raw, ds.w0, ds.h0, k_nn=K_NN
                     )
                 if off == 0:
                     res_rmf[(side, sname)][ri] = float((c_mask[outside_hole_px] > 0).mean())
@@ -251,7 +251,7 @@ def render_demo_frame_5pct(
     mask_cache: dict[tuple[str, int], np.ndarray],
     bgs: dict[str, tuple[np.ndarray, float]],
     setting,
-    decoder: RidgeDecoder,
+    decoder: GroupCVRidgeDecoder,
     runner: CropDinoRunner,
 ) -> None:
     """Compute one 5%-label-sparse representative frame in strict unified local-plane eta_dyn coords."""
@@ -345,11 +345,17 @@ def render_demo_frame_5pct(
 
 def main():
     t0 = time.time()
+    global OUT_DIR
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output-dir", type=Path, required=True)
+    OUT_DIR = parser.parse_args().output_dir
     OUT_DIR.mkdir(parents=True, exist_ok=True)
+    if any(OUT_DIR.glob("forliu_blind_sparse*")):
+        parser.error("Choose a fresh output directory for this experiment.")
     ds = ForLiuAdapter(sparse_only=True)
 
     needed_frs = sorted({fr - off for fr in ds.b1_frs for off in OFFSETS if fr - off >= 0})
-    print(f"[预载] 缓存 {len(needed_frs)} 对 For Liu B1 原片与原生掩膜 (R_blind={R_BLIND} px, v2 含 WT 与 Pixel 融合)...", flush=True)
+    print(f"[预载] 缓存 {len(needed_frs)} 对 For Liu B1 原片与原生掩膜 (R_blind={R_BLIND} px, v3 含 WT 与 Pixel 融合)...", flush=True)
     raw_cache, mask_cache = preload_forliu_b1(ds, needed_frs)
     bgs = {s: fit_bg_from_cache(raw_cache, mask_cache, s, ds.b1_frs) for s in ds.sides}
     print(f"  完成 ({time.time() - t0:.1f}s) | BG d_scale L={bgs['L'][1]:.2f}, R={bgs['R'][1]:.2f}", flush=True)
@@ -359,16 +365,32 @@ def main():
     gblend = GaussianBlendFusion(sigma_mm=250.0)
 
     seed_records: list[dict] = []
-    swallow_audit = None
+    swallow_audit = []
+    lookup = ds.raw_track_lookup()
 
     for seed in SEEDS:
         ts = time.time()
         settings = ds.sparse_splits(seed, fractions=FRACTIONS)
         shared_frames = set.intersection(*(set(s.train.frame.unique()) for s in settings))
         wt_perm = make_wrong_time_perm(np.array(ds.b1_frs, dtype=int), min_shift=150, seed=100 + seed)
-        if swallow_audit is None:
-            swallow_audit = audit_forliu_swallow(ds, settings[0].test, R_BLIND)
-            print("  [For Liu B1 自点全帧吞没审计 (R=64 px)]", json.dumps(swallow_audit), flush=True)
+        for setting in settings:
+            if setting.train.group_id.nunique() < 5:
+                raise ValueError("ForLiu requires five distinct training groups for inner CV.")
+            supported = setting.test.frame.isin(shared_frames)
+            record = dict(seed=seed, fraction=setting.fraction, **setting.counts(),
+                          common=int(supported.sum()), test=len(setting.test),
+                          common_frames=setting.test.loc[supported, "frame"].nunique(),
+                          train_groups=sorted(set(setting.train.group_id)),
+                          test_groups=sorted(set(setting.test.group_id)),
+                          center=setting.center.tolist(), normal=setting.normal.tolist(),
+                          score_normal=setting.score_normal.tolist())
+            for split, frame, perm in (("test_audit", setting.test, None),
+                                       ("common_audit", setting.test[supported], None),
+                                       ("wrong_time_audit", setting.test, wt_perm),
+                                       ("train_audit", setting.train, None)):
+                record[split] = audit_forliu_swallow(ds, frame, R_BLIND, lookup, mask_cache, perm)
+            swallow_audit.append(record)
+            print(f"  {seed} {setting.fraction:g} raw 2D t,t-4,t-8: {record['test_audit']['three_frames']}", flush=True)
 
         query_splits: dict[str, tuple[pd.DataFrame, dict[int, int] | None]] = {}
         for i, setting in enumerate(settings):
@@ -388,17 +410,18 @@ def main():
             f_tr = df_tr["frame"].to_numpy(int)
             y_te = df_te["score_truth"].to_numpy(np.float64)
 
-            # Fair 2f_causal regularized Offset_oracle baselines
+            # Fair crop-level 2f_causal regularized Offset_oracle baselines
+            tr_groups = df_tr["group_id"].to_numpy(int)
             Xtr_o = np.hstack([pack["offset_oracle"][(s, f"{i}_train", of)] for s in ds.sides for of in (0, 4)])
             Xte_o = np.hstack([pack["offset_oracle"][(s, f"{i}_test", of)] for s in ds.sides for of in (0, 4)])
             Xwt_o = np.hstack([pack["offset_oracle"][(s, f"{i}_test_wt", of)] for s in ds.sides for of in (0, 4)])
-            fair_offs = fit_eval_fair_offset_oracles(Xtr_o, y_tr, f_tr, Xte_o, Xwt_o)
+            fair_offs = fit_eval_fair_offset_oracles(Xtr_o, y_tr, f_tr, Xte_o, Xwt_o, tr_groups=tr_groups)
 
             def _fit_pred(kind, mode, layers, inc_f0, lags):
                 Xtr = build_feat(pack, kind, mode, ds.sides, layers, inc_f0, lags, f"{i}_train")
                 Xte = build_feat(pack, kind, mode, ds.sides, layers, inc_f0, lags, f"{i}_test")
                 Xwt = build_feat(pack, kind, mode, ds.sides, layers, inc_f0, lags, f"{i}_test_wt")
-                dec = RidgeDecoder().fit(Xtr, y_tr, f_tr)
+                dec = GroupCVRidgeDecoder().fit(Xtr, y_tr, tr_groups)
                 return dec.predict(Xte), dec.predict(Xwt), dec
 
             p_msk, p_msk_wt, _ = _fit_pred("dino", "mask_only", ("L6", "L12"), True, (4,))
@@ -408,10 +431,12 @@ def main():
             p_d2c, p_d2c_wt, dec_main = _fit_pred("dino", "masked_delta", ("L6", "L12"), True, (4,))
             p_zdc, p_zdc_wt, _ = _fit_pred("dino", "masked_delta", ("L6", "L12"), False, (4, 8))
 
-            # Spatial anchor fusion: Delaunay, Anchor+Pixel_Delta, Anchor+BlindDINO
+            # Spatial anchor fusion: Delaunay, Anchor+Pixel_Delta, Anchor+BlindDINO (+ matched Wrong-Time visual prior controls)
             pred_del = np.zeros(len(df_te), dtype=np.float64)
             pred_gb_pix = np.zeros(len(df_te), dtype=np.float64)
+            pred_gb_pix_wt = np.zeros(len(df_te), dtype=np.float64)
             pred_gb_dino = np.zeros(len(df_te), dtype=np.float64)
+            pred_gb_dino_wt = np.zeros(len(df_te), dtype=np.float64)
             in_hull = np.zeros(len(df_te), dtype=bool)
             for fr, gte in df_te.groupby("frame"):
                 idx_te = gte.index.to_numpy()
@@ -420,10 +445,14 @@ def main():
                 tr_z = y_tr[tr_m]
                 q_xy = gte[["u_mm", "v_mm"]].to_numpy()
                 gb_d, dfb, ih = gblend.fuse_frame(tr_xy, tr_z, q_xy, p_d2c[idx_te])
+                gb_d_wt, _, _ = gblend.fuse_frame(tr_xy, tr_z, q_xy, p_d2c_wt[idx_te])
                 gb_p, _, _ = gblend.fuse_frame(tr_xy, tr_z, q_xy, p_pix[idx_te])
+                gb_p_wt, _, _ = gblend.fuse_frame(tr_xy, tr_z, q_xy, p_pix_wt[idx_te])
                 pred_del[idx_te] = dfb
                 pred_gb_pix[idx_te] = gb_p
+                pred_gb_pix_wt[idx_te] = gb_p_wt
                 pred_gb_dino[idx_te] = gb_d
+                pred_gb_dino_wt[idx_te] = gb_d_wt
                 in_hull[idx_te] = ih
 
             if seed == 42 and abs(frac - 0.05) < 1e-6:
@@ -436,7 +465,7 @@ def main():
             rmf_med = float(np.median(np.mean([pack["ring_mask_frac"][(s, f"{i}_test")] for s in ds.sides], axis=0)))
 
             print(
-                f"  -- Seed {seed} | {frac*100:4.0f}% ({setting.selected_tracks:3d} trks, anchors/fr={avg_a:4.1f}, "
+                f"  -- Seed {seed} | {frac*100:4.0f}% ({setting.selected_groups:3d} groups, anchors/fr={avg_a:4.1f}, "
                 f"in-hull={in_hull[supported].mean()*100:4.1f}%, ring_mask={rmf_med:.1%}) --",
                 flush=True,
             )
@@ -450,8 +479,8 @@ def main():
                 ("4b_BlindDINO L6 (R=64, 2f)", p_dl6, p_dl6_wt),
                 ("4c_BlindDINO L6+12 (R=64, 2f)", p_d2c, p_d2c_wt),
                 ("4d_BlindDINO ZeroDC (R=64, 4&8)", p_zdc, p_zdc_wt),
-                ("5a_GaussianBlend (Anchor+Pixel)", pred_gb_pix, None),
-                ("5b_GaussianBlend (Anchor+BlindDINO)", pred_gb_dino, None),
+                ("5a_GaussianBlend (Anchor+Pixel)", pred_gb_pix, pred_gb_pix_wt),
+                ("5b_GaussianBlend (Anchor+BlindDINO)", pred_gb_dino, pred_gb_dino_wt),
             ]
             for ml, raw_pp, raw_wt in eval_list:
                 pp = setting.score_predictions(raw_pp, df_te)
@@ -463,8 +492,10 @@ def main():
                 if raw_wt is not None:
                     pwt = setting.score_predictions(raw_wt, df_te)
                     mwt = compute_metrics(pwt[supported], y_te[supported])
+                    mwt_out = compute_metrics(pwt[out_hull], y_te[out_hull]) if out_hull.sum() > 10 else {"RMSE": np.nan, "R2": np.nan}
                 else:
                     mwt = {"RMSE": np.nan, "R2": np.nan}
+                    mwt_out = {"RMSE": np.nan, "R2": np.nan}
 
                 # Frame-mean vs within-frame spatial residual R2 on supported test points
                 dtmp = pd.DataFrame({"frame": df_te["frame"][supported], "y": y_te[supported], "p": pp[supported]})
@@ -484,7 +515,10 @@ def main():
                     "seed": seed,
                     "sparsity_pct": frac * 100.0,
                     "r_blind_px": R_BLIND,
-                    "selected_tracks": setting.selected_tracks,
+                    **setting.counts(),
+                    "n_common_frames": df_te.loc[supported, "frame"].nunique(),
+                    "n_predicted": int(ok.sum()),
+                    "n_in_hull_common": int(in_hull.sum()), "n_out_hull_common": int(out_hull.sum()),
                     "avg_anchors_per_frame": float(avg_a),
                     "in_hull_pct": float(in_hull[supported].mean() * 100.0),
                     "ring_mask_med": rmf_med,
@@ -493,6 +527,7 @@ def main():
                     "n_common": int(supported.sum()),
                     "Common_RMSE": ma["RMSE"], "Common_R2": ma["R2"], "Common_AmpR": ma["AmpR"],
                     "WT_RMSE": mwt["RMSE"], "WT_R2": mwt["R2"],
+                    "OutHull_WT_RMSE": mwt_out["RMSE"], "OutHull_WT_R2": mwt_out["R2"],
                     "FrameMean_R2": m_fm["R2"], "WithinFrame_Spatial_R2": m_sp["R2"],
                     "FullCohort_RMSE": full["RMSE"], "FullCohort_R2": full["R2"],
                     "InHull_RMSE": mi["RMSE"], "InHull_R2": mi["R2"],
@@ -520,54 +555,83 @@ def main():
         "5b_GaussianBlend (Anchor+BlindDINO)",
     ]
     summary_rows = []
-    print(f"\n{'=' * 104}\n[方案 B v2 3-Seed 汇总] For Liu B1 标签抽稀边界测试 (R_blind={R_BLIND} px, 全场未标注粒子仍在场)\n{'=' * 104}", flush=True)
+    print(f"\n{'=' * 104}\n[方案 B v3 3-Seed 汇总] For Liu B1 标签抽稀边界测试 (R_blind={R_BLIND} px, 全场未标注粒子仍在场)\n{'=' * 104}", flush=True)
     for sp in [5.0, 10.0, 25.0, 100.0]:
         print(f"  === Label Sparsity {sp:.0f}% ===", flush=True)
+        pix_ref = df_seed[(df_seed["sparsity_pct"] == sp) & (df_seed["method"] == "3_Pixel_Delta (R=64, 2f)")].set_index("seed")
         for ml in method_order:
-            sub = df_seed[(df_seed["sparsity_pct"] == sp) & (df_seed["method"] == ml)]
+            sub = df_seed[(df_seed["sparsity_pct"] == sp) & (df_seed["method"] == ml)].sort_values("seed")
+            n_val_common = int(sub["Common_RMSE"].notna().sum())
+            n_val_full = int(sub["FullCohort_RMSE"].notna().sum())
+            n_val_in = int(sub["InHull_RMSE"].notna().sum())
+            n_val_out = int(sub["OutHull_RMSE"].notna().sum())
+            n_val_wt = int(sub["WT_R2"].notna().sum())
+
+            # Paired comparison on exact shared valid seeds against 3_Pixel_Delta
+            joined = sub.set_index("seed")[["Common_RMSE"]].join(
+                pix_ref[["Common_RMSE"]].rename(columns={"Common_RMSE": "pix_rmse"}), how="inner"
+            ).dropna()
+            paired_drmse_vs_pix = float((joined["pix_rmse"] - joined["Common_RMSE"]).mean()) if len(joined) else float("nan")
+
             row = {
                 "sparsity_pct": sp,
                 "r_blind_px": R_BLIND,
-                "n_seeds": len(sub),
-                "selected_tracks": int(sub["selected_tracks"].iloc[0]),
+                "n_seeds_run": len(sub),
+                "n_valid_common": n_val_common,
+                "n_valid_full_cohort": n_val_full,
+                "n_valid_inhull": n_val_in,
+                "n_valid_outhull": n_val_out,
+                "n_valid_wt": n_val_wt,
+                "selected_groups": int(sub["selected_groups"].iloc[0]),
+                "pool_groups": int(sub["pool_groups"].iloc[0]),
+                "realized_pct": float(sub["realized_pct"].mean()),
+                **{col + "_total": int(sub[col].sum()) for col in (
+                    "n_test", "n_common", "n_train_groups", "n_train_tracks", "n_train_anchors",
+                    "n_predicted", "n_in_hull_common", "n_out_hull_common")},
                 "avg_anchors_per_frame": float(sub["avg_anchors_per_frame"].mean()),
                 "in_hull_pct": float(sub["in_hull_pct"].mean()),
                 "ring_mask_med": float(sub["ring_mask_med"].mean()),
                 "method": ml,
                 "Common_RMSE": float(sub["Common_RMSE"].mean()),
-                "Common_RMSE_std": float(sub["Common_RMSE"].std(ddof=1)),
+                "Common_RMSE_std": float(sub["Common_RMSE"].std(ddof=1)) if n_val_common >= 2 else float("nan"),
                 "Common_R2": float(sub["Common_R2"].mean()),
-                "WT_R2": float(sub["WT_R2"].mean()) if sub["WT_R2"].notna().any() else float("nan"),
+                "paired_Common_dRMSE_vs_Pixel": paired_drmse_vs_pix,
+                "WT_RMSE": float(sub["WT_RMSE"].mean()) if n_val_wt > 0 else float("nan"),
+                "WT_R2": float(sub["WT_R2"].mean()) if n_val_wt > 0 else float("nan"),
+                "OutHull_WT_RMSE": float(sub["OutHull_WT_RMSE"].mean()) if sub["OutHull_WT_RMSE"].notna().any() else float("nan"),
+                "OutHull_WT_R2": float(sub["OutHull_WT_R2"].mean()) if sub["OutHull_WT_R2"].notna().any() else float("nan"),
                 "FrameMean_R2": float(sub["FrameMean_R2"].mean()),
                 "WithinFrame_Spatial_R2": float(sub["WithinFrame_Spatial_R2"].mean()),
-                "FullCohort_RMSE": float(sub["FullCohort_RMSE"].mean()),
+                "FullCohort_RMSE": float(sub["FullCohort_RMSE"].mean()) if n_val_full == len(sub) else float("nan"),
+                "FullCohort_RMSE_partial": float(sub["FullCohort_RMSE"].mean()) if n_val_full > 0 else float("nan"),
                 "InHull_RMSE": float(sub["InHull_RMSE"].mean()),
-                "InHull_RMSE_std": float(sub["InHull_RMSE"].std(ddof=1)),
+                "InHull_RMSE_std": float(sub["InHull_RMSE"].std(ddof=1)) if n_val_in >= 2 else float("nan"),
                 "OutHull_RMSE": float(sub["OutHull_RMSE"].mean()),
-                "OutHull_RMSE_std": float(sub["OutHull_RMSE"].std(ddof=1)),
+                "OutHull_RMSE_std": float(sub["OutHull_RMSE"].std(ddof=1)) if n_val_out >= 2 else float("nan"),
                 "OutHull_R2": float(sub["OutHull_R2"].mean()),
             }
             summary_rows.append(row)
-            wt_s = f"WT={row['WT_R2']:+.2f}" if np.isfinite(row["WT_R2"]) else "WT= n/a"
+            wt_s = f"WT={row['WT_R2']:+.2f}(OutWT={row['OutHull_WT_RMSE']:4.1f})" if np.isfinite(row["WT_R2"]) else "WT= n/a"
             print(
-                f"    {ml:<36s} Common={row['Common_RMSE']:5.2f}±{row['Common_RMSE_std']:.2f} (R2={row['Common_R2']:+.3f}) | "
-                f"Out={row['OutHull_RMSE']:5.2f}±{row['OutHull_RMSE_std']:.2f} | SpR2={row['WithinFrame_Spatial_R2']:+.3f} | {wt_s}",
+                f"    {ml:<36s} Common({n_val_common}s)={row['Common_RMSE']:5.2f}±{row['Common_RMSE_std']:.2f} "
+                f"(R2={row['Common_R2']:+.3f}) | Out={row['OutHull_RMSE']:5.2f} | Full({n_val_full}s)={row['FullCohort_RMSE_partial']:5.2f} | {wt_s}",
                 flush=True,
             )
 
     pd.DataFrame(summary_rows).to_csv(OUT_DIR / "forliu_blind_sparse_summary.csv", index=False)
     (OUT_DIR / "forliu_blind_sparse_meta.json").write_text(
         json.dumps({
-            "version": "v2_honest_label_sparsity_with_wt_and_pixel_fusion",
+            "version": "v3_known_group_split_group_cv",
             "r_blind": R_BLIND,
             "seeds": list(SEEDS),
             "fractions": list(FRACTIONS),
             "swallow_audit": swallow_audit,
+            "audit_scope": "Raw 2D centers and touching connected dilated masks. Unknown glare is not certified.",
             "elapsed_s": round(time.time() - t0, 1),
         }, indent=2),
         encoding="utf-8",
     )
-    print(f"\n[完成] 方案 B v2 总耗时 {time.time() - t0:.1f}s -> {OUT_DIR / 'forliu_blind_sparse_summary.csv'}", flush=True)
+    print(f"\n[完成] 方案 B v3 总耗时 {time.time() - t0:.1f}s -> {OUT_DIR / 'forliu_blind_sparse_summary.csv'}", flush=True)
 
 
 if __name__ == "__main__":

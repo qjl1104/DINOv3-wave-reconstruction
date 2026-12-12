@@ -25,8 +25,8 @@ sys.path.insert(0, PP_DIR)
 # 2D 轨迹 pkl 反序列化需要 Track 等类定义（与 stage_gallery.py 相同的补丁）
 import __main__  # noqa: E402
 from detection_output import load_detections_pair
-from frame_identity import file_revision
-from archive_pairs import pair_is_current
+from frame_identity import file_revision, stereo_frames
+from archive_pairs import load_pair, pair_is_current, sidecar_path
 import rematch_rectified as rr  # noqa: E402
 from wave_modeling.diag_hovmoller_xcorr import peak_freq_interp
 from wave_modeling.production_paths import OUT as REAL_RUN, PKL as TRAJ3D
@@ -56,9 +56,14 @@ st.set_page_config(page_title="波浪重建工序调试台", layout="wide")
 
 
 # ---------------------------------------------------------------- 数据加载（缓存）
-@st.cache_resource
 def load_calib():
-    return np.load(CALIB)
+    return _load_calib(file_revision(CALIB))
+
+
+@st.cache_resource
+def _load_calib(revision):
+    with np.load(CALIB) as data:
+        return dict(data)
 
 
 @st.cache_data
@@ -72,14 +77,21 @@ def _load_detection_points(path, revision):
         return pickle.load(f)
 
 
-@st.cache_data
 def load_tracks2d(side, variant="v3nf"):
-    with open(os.path.join(ROOT, f"data/trajectories/trajectories_2d_{side}_{variant}_jumpcut.pkl"), "rb") as f:
-        return pickle.load(f)
+    path = trajectory2d_path(side, variant)
+    return _load_detection_points(path, file_revision(path))
+
+
+def trajectory2d_path(side, variant):
+    return os.path.join(ROOT, f"data/trajectories/trajectories_2d_{side}_{variant}_jumpcut.pkl")
+
+
+def trajectory_path(variant):
+    return TRAJ3D if variant == "v3nf_hung" else os.path.join(ROOT, f"data/trajectories/trajectories_3d_{variant}_dino.pkl")
 
 
 def load_traj3d(variant="v3nf_hung"):
-    path = TRAJ3D if variant == "v3nf_hung" else os.path.join(ROOT, f"data/trajectories/trajectories_3d_{variant}_dino.pkl")
+    path = trajectory_path(variant)
     return _read_traj3d(path, file_revision(path))
 
 
@@ -87,6 +99,50 @@ def load_traj3d(variant="v3nf_hung"):
 def _read_traj3d(path, revision):
     with open(path, "rb") as f:
         return pickle.load(f)
+
+
+@st.cache_data
+def _matched_tracks(path, revision, ids_revision):
+    return load_pair(path, "_ids")
+
+
+@st.cache_data
+def _bound_residuals(path, left, right, calibration, revisions):
+    hashes = rr.dy_input_hashes(left, right, calibration)
+    return rr.load_point_residuals(path, source_hashes=hashes)[1]
+
+
+def matched_observations(frame, ids, left, right):
+    """Only a unique original ID at this exact frame is an observation."""
+    result = np.full((len(ids), 2, 2), np.nan)
+    for side, tracks in enumerate((left, right)):
+        points = {}
+        for track in tracks:
+            if frame in track.points:
+                key = getattr(track, "orig_id", track.id)
+                points[key] = track.points[frame] if key not in points else None
+        for row, pair in enumerate(ids):
+            xy = points.get(pair[side])
+            if xy is not None:
+                result[row, side] = xy
+    return result, np.isfinite(result).all(axis=(1, 2))
+
+
+def supported_field(field, wave):
+    valid = np.asarray(field["coverage"], dtype=bool)[:, :, None]
+    if wave:
+        t = field["t"]
+        edges = (t >= t[0] + 0.5) & (t <= t[-1] - 0.5)
+        valid = valid & field.get("eta_wave_valid_t", edges)[None, None, :]
+    return np.where(valid, field["eta_wave" if wave else "eta"], np.nan)
+
+
+def shift_without_wrap(values, lag):
+    shifted = np.full(len(values), np.nan)
+    if abs(lag) < len(values):
+        start, stop = max(0, lag), min(len(values), len(values) + lag)
+        shifted[start:stop] = values[start - lag:stop - lag]
+    return shifted
 
 
 TRAJ2D_VARIANTS = {"v3nf (泡沫过滤, 生产)": "v3nf", "v3app (含泡沫, 对照)": "v3app"}
@@ -151,11 +207,30 @@ def load_yan():
     return out
 
 
+def image_files():
+    stamps = tuple(os.stat(os.path.join(ROOT, f"data/{side}_images")).st_mtime_ns
+                   for side in ("left", "right"))
+    return _image_files(ROOT, stamps)
+
+
 @st.cache_data
+def _image_files(root, stamps):
+    return stereo_frames(root)
+
+
 def rect_frame(side, frame0, gray=True):
     """frame0 为 0 基帧号；返回矫正图（gray 或 bgr）。全分辨率。"""
+    files = image_files()[side]
+    if not 0 <= frame0 < len(files):
+        return None
+    path = files[frame0]
+    return _rect_frame(side, path, file_revision(path), file_revision(CALIB), gray)
+
+
+@st.cache_data(max_entries=32)
+def _rect_frame(side, path, revision, calib_revision, gray):
     calib = load_calib()
-    img = cv2.imread(os.path.join(ROOT, f"data/{side}_images/{side}{frame0 + 1:04d}.bmp"), 0)
+    img = cv2.imread(path, 0)
     if img is None:
         return None
     rect = cv2.remap(img, calib[f"map1_{side}"], calib[f"map2_{side}"], cv2.INTER_LINEAR)
@@ -274,7 +349,7 @@ def tab_overview():
         meta = os.path.splitext(det)[0] + "_meta.pkl"
         tracks = os.path.join(ROOT, f"data/trajectories/trajectories_2d_{side}_v3nf.pkl")
         chain.extend([
-            (f"v3 检测 ({label})", det, [img_dir, CALIB, *pp_py("02c_detection_v3_localmax", "detection_output", "archive_pairs")]),
+            (f"v3 检测 ({label})", det, [img_dir, *image_files()[side], CALIB, *pp_py("02c_detection_v3_localmax", "detection_output", "archive_pairs", "frame_identity")]),
             (f"v3 检测元数据 ({label})", meta, [det]),
             (f"2D 轨迹 ({label})", tracks, [det, meta, CALIB, *pp_py("03b_tracker_appearance")]),
             (f"2D 轨迹 jumpcut ({label})", TRAJ2D[side], [tracks, *pp_py("clean_tracks_jumpcut")]),
@@ -283,6 +358,7 @@ def tab_overview():
     chain += [
         ("3D 轨迹 (v3nf_hung, 生产)", TRAJ3D, [*TRAJ2D.values(), CALIB, *pp_py("rematch_dino_v2", "rematch_rectified", "rematch_dino_common", "archive_pairs")]),
         ("3D 粒子 ID 边车", traj_ids, [TRAJ3D]),
+        ("逐点纵向残差", os.path.splitext(TRAJ3D)[0] + "_dy.npz", [TRAJ3D, *TRAJ2D.values(), CALIB]),
         ("PINN 模型 (learn_c=True)", PINN_PT, [TRAJ3D, traj_ids, *wm_py("pinn_v2", "run_real_pinn", "diag_hovmoller_xcorr")]),
         ("最终场 npz", FIELD_NPZ, [PINN_PT, TRAJ3D, *wm_py("final_visualize", "diag_hovmoller_xcorr")]),
         ("最终成果图", os.path.join(REAL_RUN, "final_result.png"), [PINN_PT, TRAJ3D, *wm_py("final_visualize", "diag_hovmoller_xcorr")]),
@@ -296,16 +372,17 @@ def tab_overview():
             continue
         mt = os.path.getmtime(path)
         issues = [os.path.basename(d) for d in deps if not os.path.exists(d) or os.path.getmtime(d) > mt]
-        status = "🔴 输入缺失或已更新 (" + ", ".join(issues) + ")" if issues else "🟢 与所列输入一致"
+        detail = ", ".join(issues[:5]) + (f" 等 {len(issues)} 项" if len(issues) > 5 else "")
+        status = "🔴 输入缺失或已更新 (" + detail + ")" if issues else "🟢 与所列输入一致"
         for suffix in ("_meta", "_ids"):
             if path.endswith(suffix + ".pkl") and not pair_is_current(deps[0], suffix):
                 status = "🔴 主文件与边车内容不匹配"
         if path == PINN_PT and status.startswith("🟢") and os.path.isfile(TRAJ3D):
             if not checkpoint_matches(PINN_PT, TRAJ3D):
-                status = "🔴 权重与当前 3D 轨迹基底/指纹不匹配"
+                status = "🔴 权重缺少生产训练配置或与当前轨迹不匹配"
         if path == FIELD_NPZ and status.startswith("🟢") and os.path.isfile(PINN_PT) and os.path.isfile(TRAJ3D):
             if not field_matches(FIELD_NPZ, PINN_PT, TRAJ3D):
-                status = "🔴 场文件缺少或未通过权重/轨迹 SHA-256 校验"
+                status = "🔴 场文件的滤波版本、有效时窗或输入指纹不匹配"
         rows.append((name, time.strftime("%m-%d %H:%M", time.localtime(mt)),
                      f"{os.path.getsize(path) / 1e6:.1f} MB", status))
     st.table({"产物": [r[0] for r in rows], "修改时间": [r[1] for r in rows],
@@ -341,8 +418,9 @@ def tab_overview():
 def tab_preprocess():
     st.header("① 预处理与矫正")
     side = st.radio("相机", ["left", "right"], horizontal=True)
-    frame0, playing, fps = frame_player("pp", "帧号(0基)", list(range(1000)))
-    raw = cv2.imread(os.path.join(ROOT, f"data/{side}_images/{side}{frame0 + 1:04d}.bmp"), 0)
+    files = image_files()[side]
+    frame0, playing, fps = frame_player("pp", "帧号(0基)", list(range(len(files))))
+    raw = cv2.imread(files[frame0], 0)
     rect = rect_frame(side, frame0)
     pp_path = os.path.join(ROOT, f"data/preprocessed/{side}/preprocessed_frame_{frame0:05d}.png")
     pp = cv2.imread(pp_path, 0) if os.path.exists(pp_path) else None
@@ -360,7 +438,7 @@ def tab_preprocess():
         with st.expander("背景模型图"):
             st.image(cv2.imread(bg_path, 0), width='stretch')
     st.caption("看点：预处理后泡沫是否清晰保留、背景是否压干净；矫正后左右图同一行是否对应同一水平线。")
-    frame_player_tick("pp", list(range(1000)), fps)
+    frame_player_tick("pp", list(range(len(files))), fps)
 
 
 def tab_detection():
@@ -535,10 +613,20 @@ def tab_tracks2d():
 def tab_matching():
     st.header("④ 跨相机匹配")
     variant = st.radio("数据集", list(TRAJ3D_VARIANTS.keys()), horizontal=True, key="m_var")
+    kind = TRAJ3D_VARIANTS[variant]
+    path = trajectory_path(kind)
+    ids = None
     try:
-        trajs = load_traj3d(TRAJ3D_VARIANTS[variant])
+        sidecar = sidecar_path(path, "_ids")
+        if sidecar.exists():
+            trajs, ids = _matched_tracks(path, file_revision(path), file_revision(sidecar))
+        else:
+            trajs = load_traj3d(kind)
     except FileNotFoundError:
         st.warning(f"数据集 {variant} 的 3D 轨迹尚未生成")
+        return
+    except ValueError as exc:
+        st.warning(f"无法确认源粒子身份，停止展示匹配统计。{exc}")
         return
     calib = load_calib()
     from collections import Counter
@@ -557,7 +645,8 @@ def tab_matching():
     K_rect = calib["P1"][:, :3]
     t_rect = np.linalg.inv(calib["P2"][:, :3]) @ calib["P2"][:, 3]
     R1 = calib["R1"]
-    pts = np.vstack([t[t[:, 0] == frame, 1:4] for t in trajs if np.any(t[:, 0] == frame)])
+    rows = [(i, row[1:4]) for i, t in enumerate(trajs) for row in t[t[:, 0] == frame]]
+    pts = np.vstack([point for _, point in rows])
     xr = pts @ R1.T
     hl = xr @ K_rect.T
     pl_proj = hl[:, :2] / hl[:, 2:3]
@@ -565,25 +654,29 @@ def tab_matching():
     pr_proj = hr[:, :2] / hr[:, 2:3]
 
     # 回查该帧真实左右 2D 观测轨迹点（避免重投影点因 t_rect[1]==0 导致 v_L≡v_R 恒为 0 的假指标）
-    pl, pr = pl_proj.copy(), pr_proj.copy()
-    has_obs_2d = False
-    var_2d = "v3nf" if TRAJ3D_VARIANTS[variant] == "v3nf_hung" else "v3app"
-    try:
-        from scipy.spatial import cKDTree
-        tl_2d = load_tracks2d("left", var_2d)
-        tr_2d = load_tracks2d("right", var_2d)
-        obs_l = np.array([t.points[frame] for t in tl_2d if frame in t.points], dtype=np.float64)
-        obs_r = np.array([t.points[frame] for t in tr_2d if frame in t.points], dtype=np.float64)
-        if len(obs_l) and len(obs_r):
-            dl, il = cKDTree(obs_l).query(pl_proj)
-            dr, ir = cKDTree(obs_r).query(pr_proj)
-            hit = (dl < 5.0) & (dr < 5.0)
-            if np.any(hit):
-                pl[hit] = obs_l[il[hit]]
-                pr[hit] = obs_r[ir[hit]]
-                has_obs_2d = True
-    except FileNotFoundError:
-        pass
+    pl, pr = pl_proj, pr_proj
+    hit = np.zeros(len(rows), dtype=bool)
+    corrected = None
+    if ids is not None:
+        var_2d = kind.removesuffix("_hung")
+        try:
+            annotation = os.path.splitext(path)[0] + "_dy.npz"
+            if os.path.exists(annotation):
+                left, right = [trajectory2d_path(s, var_2d) for s in ("left", "right")]
+                revisions = tuple(file_revision(p) for p in (path, annotation, left, right, CALIB))
+                residuals = _bound_residuals(path, left, right, CALIB, revisions)
+                corrected = np.concatenate([dy[t[:, 0] == frame] for dy, t in zip(residuals, trajs)])
+            else:
+                st.caption("旧档没有逐点纵差文件，可按 ID 回查，无法核验当时的 2D 文件指纹。")
+            obs, hit = matched_observations(frame, [ids[i] for i, _ in rows],
+                                            load_tracks2d("left", var_2d), load_tracks2d("right", var_2d))
+            if hit.any():
+                pl, pr = obs[hit, 0], obs[hit, 1]
+        except FileNotFoundError:
+            st.warning("源 2D 轨迹缺失")
+        except (ValueError, KeyError, OSError, EOFError) as exc:
+            st.warning(f"无法确认匹配来源，仅展示重投影。{exc}")
+    st.caption(f"按原始粒子 ID 与帧号回查双侧观测，覆盖 {hit.sum()}/{len(hit)}（{hit.mean():.1%}）。缺测或不唯一的点不参与统计。")
 
     L = rect_frame("left", frame, gray=False)
     Rr = rect_frame("right", frame, gray=False)
@@ -592,7 +685,7 @@ def tab_matching():
         return
     both = np.hstack([L, Rr])
     W = L.shape[1]
-    n_show = st.slider("显示连线数", 10, min(200, len(pl)), min(60, len(pl)))
+    n_show = st.slider("显示连线数", 1, min(200, len(pl)), min(60, len(pl))) if len(pl) > 1 else 1
     rng = np.random.default_rng(2)
     sel = rng.choice(len(pl), min(n_show, len(pl)), replace=False)
     for k in sel:
@@ -600,8 +693,12 @@ def tab_matching():
         cv2.line(both, tuple(np.int32(pl[k])), tuple(np.int32(pr[k] + [W, 0])), col, 1, cv2.LINE_AA)
         cv2.circle(both, tuple(np.int32(pl[k])), 4, col, -1, cv2.LINE_AA)
         cv2.circle(both, tuple(np.int32(pr[k] + [W, 0])), 4, col, -1, cv2.LINE_AA)
-    cap_src = "真实 2D 观测匹配点" if has_obs_2d else "3D 重投影点（未找到源 2D 轨迹）"
+    cap_src = "按 ID 回查的双侧观测" if hit.any() else "仅 3D 重投影，无法核实双侧观测"
     st.image(bgr2rgb(both), caption=f"连线应近似水平（{cap_src}）", width='stretch')
+    if not hit.any():
+        st.info("缺少可核实的双侧观测，本帧的纵差和视差统计留空。")
+        frame_player_tick("m", frames_sorted[:200], fps)
+        return
 
     dy = pl[:, 1] - pr[:, 1]
     dy0_frame = float(np.median(dy))
@@ -609,7 +706,7 @@ def tab_matching():
     plane = DISP_PLANE
     if plane is None:
         # 由当前 3D 轨迹抽样重投影点自洽拟合平均液面视差平面（无硬编码先验）
-        pts_fit = np.vstack([t[::max(1, len(t) // 10), 1:4] for t in trajs if len(t) >= 5])
+        pts_fit = np.vstack([t[::max(1, len(t) // 10), 1:4] for t in trajs if len(t)])
         xr_fit = pts_fit @ R1.T
         hl_f = xr_fit @ K_rect.T
         pl_f = hl_f[:, :2] / hl_f[:, 2:3]
@@ -619,14 +716,20 @@ def tab_matching():
         plane, *_ = np.linalg.lstsq(A_f, pl_f[:, 0] - pr_f[:, 0], rcond=None)
     d_pred = plane[0] * pl[:, 0] + plane[1] * pl[:, 1] + plane[2]
     col1, col2, col3, col4 = st.columns(4)
-    if has_obs_2d:
-        col1.metric("观测 dy 中位 (v_L−v_R)", f"{dy0_frame:+.2f} px",
-                    help="真实 2D 观测极线垂直偏移 dy0(t)；生产链自适应估计并扣除该时变漂移")
-        col2.metric("去漂移 |dy−dy0| 中位", f"{np.median(np.abs(dy - dy0_frame)):.2f} px",
-                    help="扣除当帧整体极线偏移后的纵向匹配残差；生产门限 ≤ 1.5 px")
+    col1.metric("观测 dy 中位 (v_L−v_R)", f"{dy0_frame:+.2f} px")
+    if corrected is None:
+        col2.metric("帧内绝对偏差中位", f"{np.median(np.abs(dy - dy0_frame)):.2f} px",
+                    help="此处扣除当帧观测的中位纵差。生产匹配的 1.5 px 门限作用于去漂移后的片段中位数。")
     else:
-        col1.metric("重投影 dy 中位", "0.00 px (重投影)", help="缺少源 2D 轨迹时重投影 v_L≡v_R 恒为 0")
-        col2.metric("去漂移 |dy−dy0| 中位", "—")
+        col2.metric("去漂移纵差绝对值中位", f"{np.median(np.abs(corrected[hit])):.2f} px",
+                    help="按生产匹配的时变漂移曲线校正。1.5 px 门限作用于片段中位数。")
+    with st.expander("逐点纵差与原始 ID"):
+        table = {"片段": [i for i, _ in rows],
+                 "左 ID": [ids[i][0] for i, _ in rows], "右 ID": [ids[i][1] for i, _ in rows],
+                 "双侧有效": hit, "观测 dy (px)": obs[:, 0, 1] - obs[:, 1, 1]}
+        if corrected is not None:
+            table["去漂移 dy (px)"] = np.where(hit, corrected, np.nan)
+        st.dataframe(table)
     col3.metric("视差范围 (std)", f"{disp.min():.0f}–{disp.max():.0f} px ({disp.std():.1f})",
                 help="相机斜视水面由近及远存在深度梯度，视差跨度反映视场景深分布")
     tol_str = f"±{DISP_PLANE_TOL:.1f} px" if DISP_PLANE_TOL is not None else "自适应(P90波幅+3·MAD)"
@@ -743,6 +846,7 @@ def tab_judge():
     _n30 = sum(1 for x in _prod if len(x) >= 30)
     _npts = sum(len(x) for x in _prod if len(x) >= 30)
     _n100 = sum(1 for x in _prod if len(x) >= 100)
+    _span100 = sum(1 for x in _prod if len(x) >= 30 and np.ptp(x[:, 0]) + 1 >= 100)
     _r2_str = "—"
     if os.path.exists(PINN_PT):
         import torch
@@ -755,13 +859,13 @@ def tab_judge():
             if "r2_test" in _ck:
                 _r2_str = f"{float(_ck['r2_test']):.4f}"
     st.table({
-        "指标": ["3D 段数(≥30帧)", "总 3D 点数(≥30帧)", "≥100帧片段", "主峰率", "相位残差 RMS",
+        "指标": ["3D 段数(≥30次观测)", "总 3D 点数(≥30次观测)", "长段（历史各自口径）", "主峰率", "相位残差 RMS",
                "欧拉 c_E (mm/s)", "95% CI（按行口径）", "PINN 留出 R²"],
         "v1 旧生产(历史口径)": ["190", "10747", "21", "71%", "24 ms", "2033*", "[2000,2070]*", "0.456"],
         "v3 含泡沫(历史对照组)": ["1474", "335819", "421", "93%", "—", "2007*", "[2006,2008]*", "0.854"],
         "v3nf 归档 (7b30b86)": ["937", "375174", "427", "100%", "14.9 ms",
                               "1996", "[1993,1998]（粒子级）", "0.9744"],
-        "v3nf 当前磁盘": [f"{_n30}", f"{_npts}", f"{_n100}", "—", "—", "—", "—", _r2_str],
+        "v3nf 当前磁盘": [f"{_n30}", f"{_npts}", f"≥100 次观测 {_n100}，跨度≥100 帧 {_span100}", "—", "—", "—", "—", _r2_str],
         "DINO门控(历史多对一对照)": ["2578", "472396", "841", "88%", "61 ms", "1997*", "[1996,1997]*", "—"],
     })
     st.caption("注：带 * 列为 2026-07/08 历史口径（未改窗口平均位置/未分离欧拉系/对级 CI），仅作演进趋势参考；"
@@ -770,17 +874,22 @@ def tab_judge():
     ds = st.radio("选择裁判对象", ["生产基线 v3nf_hung(泡沫过滤)", "对照组 v3app_hung(含泡沫)"],
                   horizontal=True, key="judge_ds")
     pkl = TRAJ3D if "生产" in ds else os.path.join(ROOT, "data/trajectories/trajectories_3d_v3app_hung_dino.pkl")
-    if st.button("运行 eval_tracks（约 1 分钟，含 bootstrap）"):
+    dependencies = [pkl, sidecar_path(pkl, "_ids")] + [
+        os.path.join(ROOT, "wave_modeling", name + ".py")
+        for name in ("eval_tracks", "diag_hovmoller_xcorr", "run_real_pinn", "eval_c_block_bootstrap")]
+    eval_key = (pkl, tuple(file_revision(p) if os.path.exists(p) else None for p in dependencies))
+    if st.button("运行 eval_tracks"):
         if not os.path.exists(pkl):
             st.warning("该数据集 3D 轨迹尚未生成（过滤链可能还在跑）")
         else:
             with st.spinner("评估中..."):
                 r = subprocess.run([sys.executable, os.path.join(ROOT, "wave_modeling/eval_tracks.py"),
-                                    pkl, ds], capture_output=True, text=True, cwd=ROOT,
+                                    pkl, ds], capture_output=True, text=True, cwd=ROOT, encoding="utf-8", errors="replace",
                                    env=dict(os.environ, PYTHONIOENCODING="utf-8"))
-                st.session_state["eval_out"] = r.stdout + ("\n[stderr]\n" + r.stderr if r.returncode else "")
-    if "eval_out" in st.session_state:
-        st.code(st.session_state["eval_out"])
+                st.session_state["eval_out"] = (eval_key, (r.stdout or "") + ("\n[stderr]\n" + (r.stderr or "") if r.returncode else ""))
+    previous = st.session_state.get("eval_out")
+    if previous and previous[0] == eval_key:
+        st.code(previous[1])
 
     for img_name, cap in [("diag_hovmoller.png", "Hovmöller 分箱占用 + PINN 场对比（应见对角传播条纹）"),
                           ("diag_xcorr.png", "互谱相位法测 c（两遍及 bootstrap CI）")]:
@@ -817,8 +926,12 @@ def tab_pinn():
             fig.update_layout(height=450, xaxis_title="ζ mm", yaxis_title="ξ mm")
             st.plotly_chart(fig, width='stretch')
         else:
-            arr = f["eta_wave"] if comp.startswith("波动") else f["eta"]
-            ti = st.slider("时间步", 0, arr.shape[2] - 1, 0)
+            wave = comp.startswith("波动")
+            arr = supported_field(f, wave)
+            st.caption("支持域外留空。" + ("带通分量首尾边界也留空。" if wave else ""))
+            if wave and "eta_wave_valid_t" not in f:
+                st.caption("旧版导出没有有效时窗记录，显示时保守排除首尾各 0.5 秒。")
+            ti = st.slider("时间步", 0, arr.shape[2] - 1, arr.shape[2] // 2)
             fig = go.Figure(go.Heatmap(x=zeta, y=xi, z=arr[:, :, ti], colorscale="RdBu_r",
                                        zmid=0, colorbar=dict(title="η mm")))
             t_lab = float(tt[ti]) if ti < len(tt) else ti
@@ -868,14 +981,14 @@ def tab_reference():
                 t_sec = t_sec - t_sec[0]
                 # 互相关对齐到浪高仪曲线前 4s
                 g = d[:, 1] - d[:, 1].mean()
-                e = np.interp(d[:, 0], t_sec, eta)
-                e = e - e.mean()
-                cc = np.correlate(g, e, "full")
+                e = np.interp(d[:, 0], t_sec, eta, left=np.nan, right=np.nan)
+                e = e - np.nanmean(e)
+                cc = np.correlate(g, np.nan_to_num(e), "full")
                 lag = np.argmax(cc) - (len(e) - 1)
-                fig.add_trace(go.Scatter(x=d[:, 0], y=np.roll(e, lag) + d[:, 1].mean(),
+                fig.add_trace(go.Scatter(x=d[:, 0], y=shift_without_wrap(e, lag) + d[:, 1].mean(),
                                          mode="lines", name="本项目最长轨迹 η(t)（互相关对齐）"))
                 dt_ms = float(np.median(np.diff(d[:, 0]))) * 1000  # 从数据求采样间隔，勿硬编码
-                st.caption(f"互相关对齐时延 {lag * dt_ms:.0f} ms；浪高仪曲线的绝对相位无物理意义，仅比波形/波幅。")
+                st.caption(f"示意平移 {lag * dt_ms:.0f} ms，非重叠区留空。浪高仪异地、异步，平移量不能解释为传播时延。")
         except Exception as ex:
             st.info(f"己方轨迹叠加失败: {ex}")
         fig.update_layout(height=400, xaxis_title="t (s)", yaxis_title="η (mm)")
@@ -921,7 +1034,7 @@ def main():
         st.cache_data.clear()
         st.sidebar.success("已清空")
     st.sidebar.markdown("""### 说明
-- 帧号一律 0 基（图像文件 = 帧号+1）
+- 帧号一律从左右共同首帧起按 0 基计数
 - 大数据（轨迹/场）首次加载需几秒，之后走缓存
 - 改完任何一环，先跑 `run_full_pipeline.py` 刷新产物，再回这里逐页检查""")
 

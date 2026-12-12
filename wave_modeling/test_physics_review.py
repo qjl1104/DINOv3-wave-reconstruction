@@ -4,6 +4,7 @@ import io
 import json
 import os
 import pickle
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,6 +13,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from eval_recon_baselines import FixedHoldout, eval_delaunay
 from eval_time_deletion import omit_interval
 import run_real_pinn as rrp
@@ -177,6 +179,137 @@ class PhysicsReviewTests(unittest.TestCase):
         self.assertEqual(result["anchored"]["rmse"], 0)
         self.assertEqual(result["anchored"]["n"], 3)
         self.assertIsNone(result["all"])
+
+
+class SpectralReviewTests(unittest.TestCase):
+    @staticmethod
+    def wave(coords):
+        from diag_hovmoller_xcorr import compute_cross_spectral
+
+        t = np.arange(1000) / 50
+        series = []
+        for x, y in coords:
+            tau = (.5 * x + np.sqrt(3) / 2 * y) / 2000
+            eta = 40 * np.cos(2 * np.pi * .8 * (t - tau))
+            series.append(np.column_stack([np.full_like(t, x), np.full_like(t, y), eta, t]))
+        return compute_cross_spectral(series)
+
+    def test_point_residuals_are_annotations_with_archive_and_frame_binding(self):
+        from types import SimpleNamespace
+        from particle_processing import rematch_rectified as rr
+
+        left = [SimpleNamespace(points={4: (0, 20), 2: (0, 1), 1: (0, 5)})]
+        right = [SimpleNamespace(points={1: (0, 8), 2: (0, 3), 4: (0, 3)})]
+        curve = np.array([0, -3, -2, -1, -1])
+        track = np.column_stack(([1, 2, 4], np.zeros((3, 3))))
+        pairs = [(0, 0, ())]
+        audit = rr.point_residuals([track], pairs, left, right, curve)
+        np.testing.assert_array_equal(audit["dy_corrected_px"], [0., 0., 18.])
+        self.assertEqual(len(track), 3)
+        with self.assertRaisesRegex(ValueError, "Stereo frames"):
+            rr.point_residuals([track[::-1]], pairs, left, right, curve)
+        with self.assertRaisesRegex(ValueError, "Missing drift"):
+            rr.point_residuals([track], pairs, left, right, curve[:3])
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp, "test.pkl")
+            p.write_bytes(pickle.dumps([track]))
+            rr.save_point_residuals(p, audit, {})
+            np.testing.assert_array_equal(rr.tracks_with_dy_limit(p, 1.5)[0], track[:2])
+            p.write_bytes(pickle.dumps([track + 1]))
+            with self.assertRaisesRegex(ValueError, "another trajectory"):
+                rr.tracks_with_dy_limit(p, 1.5)
+        empty = rr.point_residuals([], [], [], [], None)
+        self.assertEqual(empty["dy_corrected_px"].size, 0)
+
+    def test_projected_and_aliased_speeds_are_unidentifiable(self):
+        for coords in (
+            [(500 * i, 0) for i in range(4)],
+            [(500 * i, i % 2) for i in range(4)],
+            [(0, 0), (1800, 0), (0, 1800), (1800, 1800)],
+        ):
+            result = self.wave(coords)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["status"], "unidentifiable")
+            self.assertNotIn("c_E", result)
+
+    def test_resolved_geometry_and_loss_of_one_of_four_clusters(self):
+        import eval_c_block_bootstrap as bt
+
+        result = self.wave([(0, 0), (600, 0), (0, 600), (600, 600)])
+        self.assertTrue(result["ok"])
+        self.assertAlmostEqual(result["c_E"], 2000, delta=5)
+        deleted = bt.leave_one_cluster_out(result, np.arange(4))
+        self.assertEqual(deleted["loco_valid"], 0)
+        self.assertIsNone(deleted["loco_min"])
+        pairs = result["pairs"]
+        samples, _ = bt.bootstrap_segment_joint(result["tau_u_L"], result["f_L"],
+            result["frags"], result["n"], pairs, 4, 400, 3, np.arange(4))
+        stats = bt.interval_summary(samples, 400)
+        self.assertLess(stats["boot_success_rate"], .2)
+        self.assertIsNone(stats["ci_lo"])
+
+    def test_cycle_tie_rejected(self):
+        from diag_hovmoller_xcorr import unwrap_pairs
+
+        u = np.array([400, 100, 300, 1200, 1800, 1500])
+        v = np.array([100, 500, 400, 1200, 0, 200])
+        pairs = dict(DU=u, DV=v, SEP=np.hypot(u, v), W=np.ones(len(u)))
+        tau = u / 2000.
+        tau[-1] += .5 / .8
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            unwrap_pairs(pairs, tau, .8)
+
+    def test_intervals_require_success_counts_and_geometry(self):
+        import eval_c_block_bootstrap as bt
+        from plot_thin_density_sweep import verified_interval
+
+        p = dict(DU=np.arange(6), DV=np.zeros(6), W=np.ones(6),
+                 I=np.zeros(6, int), J=np.ones(6, int))
+        self.assertIsNone(bt._fit_with_multiplicity(np.arange(6), p, np.ones(2)))
+        for count in (0, 54, 57, 288):
+            stats = bt.interval_summary(np.ones(count), 400)
+            self.assertFalse(stats["ci_available"])
+            self.assertIsNone(stats["ci_hi"])
+        self.assertTrue(np.isnan(verified_interval(dict(ci_lo=1974, ci_hi=2068))).all())
+        valid = bt.interval_summary(np.arange(1, 401), 400)
+        self.assertTrue(np.isfinite(verified_interval(valid)).all())
+
+    def test_sparse_observations_and_span(self):
+        from diag_hovmoller_xcorr import compute_cross_spectral
+        from particle_processing.sweep_cache import parse_eval
+
+        t = np.linspace(0, 103, 59).round() / 50
+        result = compute_cross_spectral([np.column_stack([t, t, t, t])])
+        self.assertEqual(result["n_span_ge100"], 1)
+        self.assertEqual(result["n_obs_ge100"], 0)
+        row = parse_eval("[频] 跨度≥100帧片段 427 条 | 实测≥100帧片段 419 条")
+        self.assertEqual(row, dict(n_ge100=427, n_obs_ge100=419))
+
+    def test_harmonic_continuation_and_boundary_flags(self):
+        from final_visualize import wave_component
+
+        t = np.linspace(0, 19.98, 200)
+        y = 40 * np.cos(2 * np.pi * (.7896 * t + np.arange(100)[:, None] / 100))
+        wave, valid, carrier = wave_component(y, t)
+        np.testing.assert_array_equal(valid, (t >= .5) & (t <= t[-1] - .5))
+        self.assertAlmostEqual(carrier, .7896, places=4)
+        self.assertLess(np.sqrt(np.mean((wave[:, ~valid] - y[:, ~valid]) ** 2)), .01)
+
+    def test_cardinal_direction_search_moves_on_both_axes(self):
+        import pandas as pd
+        import fit_sustech_wave_field as field
+
+        xy = np.tile(np.array([[0, 0], [400, 0], [0, 300], [100, 200]]), (2, 1))
+        true_k = np.array([.00009, -.008])
+        events = pd.DataFrame(dict(center_frame=np.repeat([0, 1], 4),
+            u=xy[:, 0], v=xy[:, 1], phase_rad=-xy @ true_k))
+        k, coherence = field.spatial_fit(events, initial=np.array([1e-18, -.008]))
+        np.testing.assert_allclose(k, true_k, atol=1e-7)
+        self.assertGreater(coherence, .99999)
+        with patch.object(field, "minimize") as optimizer:
+            optimizer.return_value.success = False
+            with self.assertRaisesRegex(RuntimeError, "optimization failed"):
+                field.spatial_fit(events, initial=true_k)
 
 
 if __name__ == "__main__":

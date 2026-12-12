@@ -34,10 +34,12 @@ import sys
 
 try:
     from particle_processing.detection_output import save_detections
+    from particle_processing.frame_identity import stereo_frames
 except ModuleNotFoundError as exc:
     if exc.name != "particle_processing":
         raise
     from detection_output import save_detections  # direct script entry point
+    from frame_identity import stereo_frames
 
 import cv2
 import numpy as np
@@ -176,25 +178,18 @@ def detect_frame(img):
 
 
 def run_side(side, max_frames=None, out_tag="v3"):
-    import glob
     calib = np.load(CALIB)
     map1, map2 = calib[f"map1_{side}"], calib[f"map2_{side}"]
-    files = []
-    for ext in ("*.bmp", "*.png", "*.jpg"):
-        files = sorted(glob.glob(os.path.join(ROOT, f"data/{side}_images/{ext}")))
-        if files:
-            break
-    if not files:
-        sys.exit(f"[错误] data/{side}_images/ 中未找到 .bmp/.png/.jpg 图像")
-    if max_frames:
+    files = stereo_frames(ROOT)[side]
+    if max_frames is not None:
+        if max_frames <= 0 or max_frames > len(files):
+            raise ValueError("Frame limit outside the available stereo sequence")
         files = files[:max_frames]
     dets, metas = [], []
     for i, f in enumerate(files):
         img = cv2.imread(f, cv2.IMREAD_GRAYSCALE)
         if img is None:
-            dets.append([])
-            metas.append(np.zeros((0, 4)))
-            continue
+            raise OSError(f"Cannot decode image: {f}")
         rect = cv2.remap(img, map1, map2, cv2.INTER_LINEAR)  # 矫正系输出（兼容生产链）
         p, m = detect_frame(rect)
         dets.append([tuple(q) for q in p])

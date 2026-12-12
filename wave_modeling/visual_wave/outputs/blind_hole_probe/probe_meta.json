@@ -1,13 +1,17 @@
 {
-  "version": "v2_fair_2f_oracle_and_fullrate_swallow",
+  "version": "v3_crop_oracle_cluster_cv_and_partial_refresh_safe",
   "crop_sz": 256,
   "datasets": [
     "sustech",
     "forliu",
     "sjtu"
   ],
+  "last_refreshed_datasets": [
+    "forliu",
+    "sjtu"
+  ],
   "sjtu_train_stride": 4,
   "sjtu_test_stride": 3,
-  "full_run_elapsed_s": 2866.0,
-  "last_refresh_s": 107.6
+  "full_run_elapsed_s": 434.7,
+  "last_refresh_s": 181.3
 }

@@ -1,5 +1,7 @@
 """Run with python -m unittest discover -s particle_processing -p test_stereo_regressions.py."""
 import csv
+import importlib
+import json
 import os
 from pathlib import Path
 import pickle
@@ -7,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -24,6 +27,178 @@ from thin_tracks_density_sweep import paths
 
 
 class StereoRegressionTests(unittest.TestCase):
+    def test_sparse_match_exact_position_keeps_zero_cost_edge(self):
+        tracker = importlib.import_module("03b_tracker_appearance")
+        track = SimpleNamespace(x=np.array([10., 20.]))
+        for candidates in ([(10., 20.)], [(10., 20.), (11., 20.)]):
+            self.assertEqual(tracker.sparse_match([track], candidates, 5)[0], [(0, 0)])
+        self.assertEqual(tracker.sparse_match([track], [(10., 20.)], 5, lambda i, j: 0)[0], [(0, 0)])
+        self.assertEqual(tracker.sparse_match([track], [(10., 20.)], 5, lambda i, j: None)[0], [])
+
+    def test_frame_identity_mixed_extensions_gaps_duplicates_and_different_starts(self):
+        from frame_identity import stereo_frames
+        with tempfile.TemporaryDirectory() as tmp:
+            for side in ("left", "right"):
+                folder = Path(tmp, "data", side + "_images")
+                folder.mkdir(parents=True)
+                for name in ("x10.bmp", "x9.PNG", "x11.jpg"):
+                    (folder / name).touch()
+            self.assertEqual([Path(p).name for p in stereo_frames(tmp)["left"]],
+                             ["x9.PNG", "x10.bmp", "x11.jpg"])
+            (folder / "10.jpg").touch()
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                stereo_frames(tmp)
+            (folder / "10.jpg").unlink()
+            (folder / "x10.bmp").unlink()
+            with self.assertRaisesRegex(ValueError, "Missing"):
+                stereo_frames(tmp)
+            (folder / "x9.PNG").unlink()
+            with self.assertRaisesRegex(ValueError, "disagree"):
+                stereo_frames(tmp)
+
+    def test_frame_truncation_must_be_explicit(self):
+        count = importlib.import_module("03b_tracker_appearance").frame_count
+        self.assertEqual(count(10, 10, None), 10)
+        self.assertEqual(count(5, 10, 5), 5)
+        self.assertEqual(count(10, 10, 5), 5)
+        for args in ((9, 10, None), (11, 10, None), (9, 10, 10), (10, 10, 0)):
+            with self.assertRaises(ValueError):
+                count(*args)
+
+    def test_sustech_directory_ownership_and_both_reserved_outputs(self):
+        import track_sustech_markers as tr
+        for size, (source, output) in tr.RUNS.items():
+            other = tr.RUNS[30 - size][0]
+            self.assertEqual(tr.default_output(source), output)
+            with self.assertRaisesRegex(ValueError, "Reserved"):
+                tr.validate_directory(output, other, tr.CALIB)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            summary = dict(dataset=str(root / "a"), calibration=str(root / "calibration"))
+            (root / "stereo_summary.json").write_text(json.dumps(summary))
+            with self.assertRaisesRegex(ValueError, "mismatch"):
+                tr.validate_directory(root, root / "b", root / "calibration")
+            with self.assertRaisesRegex(ValueError, "mismatch"):
+                tr.validate_directory(root, root / "a", root / "another")
+
+    def test_sustech_signed_inputs_track_replacement_and_legacy(self):
+        import reconstruct_sustech_tracks as rec
+        import track_sustech_markers as tr
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            raw, calib = directory / "raw", directory / "calib"
+            calib.write_bytes(b"model")
+            raw.write_bytes(b"image")
+            ix = ({-1: raw}, {"frameCount": 1})
+            indexes = dict.fromkeys(("left", "right"), ix)
+            for side in indexes:
+                tracks = directory / f"{side}_tracks.npz"
+                tracks.write_bytes(b"tracks")
+                manifest = directory / f"{side}_tracking_summary.json"
+                info = dict(data=str(raw), calibration=str(calib), side=side, observations=1, tracks=1,
+                            frames=1, first=-1, last=-1, input_frame_count=1,
+                            input_sha256=tr.input_digest(ix, [-1]), calibration_sha256=tr.file_digest(calib),
+                            tracks_sha256=tr.file_digest(tracks))
+                manifest.write_text(json.dumps(info))
+            args = (directory, raw, calib, indexes, [-1], {})
+            with patch.object(rec, "Tracks", return_value=SimpleNamespace(frame=[-1], unique_ids=[1])):
+                rec.validated_tracks(*args)
+                for path in (raw, calib, tracks):
+                    original = path.read_bytes()
+                    path.write_bytes(b"X" * len(original))
+                    with self.assertRaises(ValueError):
+                        rec.validated_tracks(*args, allow_legacy=True)
+                    path.write_bytes(original)
+                for key in ("side", "tracks_sha256", "calibration_sha256", "input_sha256"):
+                    del info[key]
+                manifest.write_text(json.dumps(info))
+                with self.assertRaisesRegex(ValueError, "Unsigned"):
+                    rec.validated_tracks(*args)
+                self.assertFalse(rec.validated_tracks(*args, allow_legacy=True)[2]["right"]["source_verified"])
+
+    def test_sustech_existing_frozen_layout_cannot_silently_be_replaced(self):
+        import reconstruct_sustech_tracks as rec
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            source = directory / "calibration_run.json"
+            source.write_bytes(b"prior geometry")
+            layout = dict(frozen_source=str(source), frozen_source_sha256=rec.tracking.file_digest(source))
+            (directory / "stereo_summary.json").write_text(json.dumps(dict(layout=layout)))
+            rec.validate_layout_output(directory, source)
+            with self.assertRaisesRegex(ValueError, "Layout source"):
+                rec.validate_layout_output(directory, None)
+            source.write_bytes(b"different geometry")
+            with self.assertRaisesRegex(ValueError, "Layout source"):
+                rec.validate_layout_output(directory, source)
+
+    def test_pinn_cache_rejects_changed_training_settings_and_unscoped_experiment(self):
+        import torch
+        from wave_modeling import run_real_pinn as pinn
+        with tempfile.TemporaryDirectory() as tmp:
+            model, tracks = Path(tmp, "test.pt"), Path(tmp, "tracks.pkl")
+            tracks.write_bytes(b"input")
+            config = pinn.training_config()
+            ck = dict(training_config=config, learn_c=True, arch=config["arch"], c_rec=1993.,
+                      model={"log_c": torch.tensor(np.log(1993.))}, plane_centroid=np.zeros(3),
+                      pca_vt=np.eye(3), trajectory_sha256=pinn.file_sha256(tracks))
+            torch.save(ck, model)
+            self.assertTrue(pipeline.checkpoint_matches(model, tracks))
+            for target, key, value in [(ck, "learn_c", False), (config, "c_init", 1800),
+                                       (config["train"], "epochs", 1), (config["split"], "seed", 9),
+                                       (config["arch"], "num_freqs", 8), (config, "model_seed", 5)]:
+                with patch.dict(target, {key: value}):
+                    torch.save(ck, model)
+                    self.assertFalse(pipeline.checkpoint_matches(model, tracks))
+            pinn.validate_target(pinn.PKL, tmp, "", 1500, 1500)
+            pinn.validate_target(pinn.PKL, pinn.OUT, "fixed", 1500, 1500)
+            for tag, c, init in (("", 1500, 1500), ("", None, 1800), ("../run", None, 1500)):
+                with self.assertRaises(ValueError):
+                    pinn.validate_target(pinn.PKL, pinn.OUT, tag, c, init)
+
+    def test_pinn_length_strata_preserve_mixed_deduplicated_cells(self):
+        from wave_modeling.run_real_pinn import length_metrics
+        short = np.zeros((1, 4))
+        long = np.zeros((3, 4))
+        long[:, 3] = np.arange(3)
+        result = length_metrics([short, long], [3, 4, 0], threshold=3)
+        self.assertEqual(result["mixed"]["points"], 1)
+        self.assertEqual(result["short"]["points"], 0)
+        self.assertEqual(result["long"]["points"], 2)
+        self.assertAlmostEqual(result["mixed"]["sse_fraction"], .36)
+
+    def test_inspector_never_substitutes_neighbors_or_wraps_gauge(self):
+        from inspect_app import matched_observations, shift_without_wrap, supported_field
+        left = [SimpleNamespace(id=0, orig_id=42, points={1: (14., 10.)})]
+        right = [SimpleNamespace(id=3, orig_id=43, points={1: (7., 21.34)})]
+        obs, valid = matched_observations(1, [(42, 43), (42, 3)], left, right)
+        self.assertEqual(valid.tolist(), [True, False])
+        self.assertAlmostEqual(obs[0, 1, 1] - obs[0, 0, 1], 11.34)
+        self.assertTrue(np.isnan(obs[1, 1]).all())
+        self.assertFalse(matched_observations(1, [(42, 43)], left * 2, right)[1].any())
+        np.testing.assert_equal(shift_without_wrap([1, 2, 3], 1), [np.nan, 1, 2])
+        np.testing.assert_equal(shift_without_wrap([1, 2, 3], -1), [2, 3, np.nan])
+        f = dict(coverage=np.array([[True, False]]), t=np.arange(3), eta_wave=np.ones((1, 2, 3)))
+        np.testing.assert_equal(np.isfinite(supported_field(f, True)), [[[False, True, False], [False]*3]])
+
+    def test_guard_rejects_nan_and_missing_suite(self):
+        from scripts.guard import metric_errors, suite_errors, MIN_EXPECTED_TESTS
+        self.assertEqual(len(metric_errors([("speed", v, 1995, 1) for v in (np.nan, np.inf, -np.inf)])), 3)
+        self.assertFalse(suite_errors(MIN_EXPECTED_TESTS))
+        self.assertTrue(suite_errors(dict(MIN_EXPECTED_TESTS, visual_wave=0, wave_modeling=200)))
+
+    def test_guard_checks_index_even_when_worktree_was_repaired(self):
+        from scripts import guard
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(guard, "ROOT", Path(tmp)),
+              patch.dict(os.environ, env, clear=True)):
+            subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+            p = Path(tmp, "部分暂存.py")
+            p.write_bytes(b"if (" + b" " * guard.MAX_STAGED_BYTES)
+            subprocess.run(["git", "add", "--", p.name], cwd=tmp, check=True)
+            p.write_text("pass")
+            self.assertTrue(guard.check_git_hygiene(True))
+            self.assertIn(p.name, "".join(guard.check_static_errors(True)[1]))
+
     def test_writer_lock_is_reentrant_and_other_process_can_time_out(self):
         from archive_pairs import writer_lock
         from particle_processing.archive_pairs import writer_lock as package_lock
@@ -164,8 +339,9 @@ class StereoRegressionTests(unittest.TestCase):
             attrs = {name: {s: str(root / f"{name}_{s}") for s in ("left", "right")}
                      for name in ("DET_V3", "TRAJ2D", "TRAJ2D_JC")}
             attrs.update({name: str(root / name) for name in
-                          ("TRAJ_3D", "TRAJ_IDS", "CALIB", "PINN_PT", "FINAL_PNG", "FINAL_NPZ")})
+                          ("TRAJ_3D", "TRAJ_IDS", "TRAJ_DY", "CALIB", "PINN_PT", "FINAL_PNG", "FINAL_NPZ")})
             attrs["TRAJ_IDS"] = str(sidecar_path(attrs["TRAJ_3D"], "_ids"))
+            attrs["TRAJ_DY"] = str(Path(attrs["TRAJ_3D"] + "_dy.npz"))
             attrs["DET_META"] = [str(sidecar_path(path, "_meta")) for path in attrs["DET_V3"].values()]
             files = [p for value in attrs.values() for p in
                      (value.values() if isinstance(value, dict) else value if isinstance(value, list) else [value])]
@@ -175,6 +351,10 @@ class StereoRegressionTests(unittest.TestCase):
             for f in files:
                 Path(f).touch()
                 os.utime(f, (200, 200))
+            hashes = rr.dy_input_hashes(*attrs["TRAJ2D_JC"].values(), attrs["CALIB"])
+            rr.save_point_residuals(attrs["TRAJ_3D"], dict(frame=np.zeros(30), offsets=[0, 30],
+                                    dy_raw_px=np.zeros(30), dy0_px=np.zeros(30), dy_corrected_px=np.zeros(30)), hashes)
+            os.utime(attrs["TRAJ_DY"], (200, 200))
             backup = root / "before-update"
             with (patch.multiple(pipeline, ROOT=tmp, REAL_RUN=tmp, BASELINE_BAK=backup, FORCE=False, **attrs),
                   patch.object(pipeline, "checkpoint_matches", return_value=True),
@@ -188,6 +368,12 @@ class StereoRegressionTests(unittest.TestCase):
                 for path in map(Path, files):
                     if str(path) != attrs["CALIB"]:
                         self.assertEqual((backup / path.relative_to(root)).read_bytes(), path.read_bytes())
+                source = Path(attrs["TRAJ2D_JC"]["left"])
+                source.write_bytes(b"changed")
+                os.utime(source, (200, 200))
+                self.assertIn("3/6", stages())
+                source.write_bytes(b"")
+                os.utime(source, (200, 200))
                 # A replacement sidecar of the same length can be newer than the coordinates.
                 save_detections_pair(root / "other.pkl", [[(9, 9)]], [[[3, 2, 1, 1]]])
                 meta = Path(attrs["DET_META"][0])
@@ -213,6 +399,11 @@ class StereoRegressionTests(unittest.TestCase):
             model.write_bytes(b"weights")
             tracks.write_bytes(b"original")
             np.savez(field, checkpoint_sha256=file_sha256(model), trajectory_sha256=file_sha256(tracks))
+            self.assertFalse(pipeline.field_matches(field, model, tracks))
+            from wave_modeling.final_visualize import WAVE_FILTER
+            np.savez(field, checkpoint_sha256=file_sha256(model), trajectory_sha256=file_sha256(tracks),
+                     t=[0, 1, 2], eta_wave_valid_t=[False, True, False], eta_wave_filter=WAVE_FILTER,
+                     eta_wave_carrier_hz=.79)
             self.assertTrue(pipeline.field_matches(field, model, tracks))
             tracks.write_bytes(b"shifted!")
             self.assertFalse(pipeline.field_matches(field, model, tracks))
