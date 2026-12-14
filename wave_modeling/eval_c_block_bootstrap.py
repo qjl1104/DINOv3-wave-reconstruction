@@ -163,21 +163,32 @@ def _draw_counts(rng, n_seg, clus_of_seg=None):
 
 
 def _weighted_median(vals, weights):
-    """非负整数/实数权重下的加权中位数。"""
+    """Match np.median of explicitly repeated observations for integer counts."""
+    vals, weights = np.asarray(vals), np.asarray(weights, dtype=float)
+    if vals.ndim != 1 or vals.shape != weights.shape or not np.isfinite(weights).all() or np.any(weights < 0):
+        raise ValueError("Expected aligned values and nonnegative finite weights")
     m = weights > 0
     if not np.any(m):
         return None
     v, w = vals[m], weights[m]
     order = np.argsort(v)
     v, w = v[order], w[order]
-    cdf = np.cumsum(w) / w.sum()
-    return float(v[np.searchsorted(cdf, 0.5)])
+    counts = np.cumsum(w)
+    half = counts[-1] / 2
+    lo = np.searchsorted(counts, half, side="left")
+    hi = np.searchsorted(counts, half, side="right")
+    return (float(v[lo]) + float(v[hi])) / 2
 
 
 def _precompute_hilbert_slopes(frags, nvec):
     """为每条片段预计算 Hilbert 解析相位斜率 s_phi 与沿波向位移斜率 s_xi（与
     diag_hovmoller_xcorr.estimate_euler_freq 严格同口径），便于联合 bootstrap
     同步重采样 f_E(k) = (s_phi + k·s_xi)/(2π) 与波数 k。"""
+    if frags and "harmonic_velocity" in frags[0]:
+        # Harmonic fits use a joint orbit/drift fit and Doppler only. Leave
+        # Hilbert slots empty to use exactly that model in both resamplers.
+        drift = np.array([d["harmonic_velocity"] @ nvec for d in frags])
+        return np.full(len(frags), np.nan), np.full(len(frags), np.nan), drift
     from scipy.signal import hilbert
 
     n_u, n_v = float(nvec[0]), float(nvec[1])
@@ -211,7 +222,7 @@ def bootstrap_segment_joint(tau_u_L, f_L, frags, nvec, pairs, n_seg, n_rep, seed
                             clus_of_seg=None):
     """片段级（或给定 clus_of_seg 时为物理粒子级）联合 cluster bootstrap：
     同一次重采样传播波数大小与欧拉频率的统计方差。
-    条件为本记录的 f_L、相位展开与 Hilbert 位移修正的投影方向。"""
+    条件为本记录的 f_L、相位展开与轨道漂移或旧版 Hilbert 位移修正的投影方向。"""
     s_phi, s_xi, drifts = _precompute_hilbert_slopes(frags, nvec)
     valid_h = np.isfinite(s_phi) & np.isfinite(s_xi)
     valid_d = np.isfinite(drifts)

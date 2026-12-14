@@ -1,0 +1,264 @@
+{
+  "method": "synchronized interval deletion, within-record sensitivity",
+  "pkl": "wave_modeling/real_run/repair_20261214/stereo/trajectories_3d_v3nf_hung_dino.pkl",
+  "trajectory_sha256": "787fd55a043d0ad7b2173ebb5715be2787883df5c1ff12d04788e5a3b1baa3ac",
+  "target_frames": 127,
+  "full": {
+    "omitted_frames": null,
+    "n_segments": 876,
+    "n_points": 370502,
+    "slowness_unit": "particle_cluster",
+    "slowness_check": {
+      "n_contributing_groups": 434,
+      "slowness_s_mm": 0.0005051784939972488,
+      "reference_level": 0.99,
+      "radius_95_s_mm": 8.522373578562659e-07,
+      "radius_99_s_mm": 1.058632357180591e-06,
+      "resolved_95": true,
+      "resolved_99": true,
+      "jackknife_major_se_s_mm": 3.4696287410717246e-07,
+      "radius_s_mm": 1.058632357180591e-06,
+      "resolved": true
+    },
+    "n_pairs": 89077,
+    "status": "ok",
+    "c_E_mm_s": 1995.3145495979752,
+    "f_E_hz": 0.7894126568677104,
+    "f_L_hz": 0.7831552470571661,
+    "wavelength_mm": 2527.5938157808755,
+    "frequency_estimator": "doppler"
+  },
+  "deletions": [
+    {
+      "omitted_frames": [
+        0,
+        126
+      ],
+      "n_segments": 802,
+      "n_points": 322399,
+      "slowness_unit": "particle_cluster",
+      "slowness_check": {
+        "n_contributing_groups": 419,
+        "slowness_s_mm": 0.0005049939278189243,
+        "reference_level": 0.99,
+        "radius_95_s_mm": 8.953467026070562e-07,
+        "radius_99_s_mm": 1.1122572572427198e-06,
+        "resolved_95": true,
+        "resolved_99": true,
+        "jackknife_major_se_s_mm": 3.644677677013867e-07,
+        "radius_s_mm": 1.1122572572427198e-06,
+        "resolved": true
+      },
+      "n_pairs": 83719,
+      "status": "ok",
+      "c_E_mm_s": 1995.8691065337216,
+      "f_E_hz": 0.7895188341788647,
+      "f_L_hz": 0.7833291400221052,
+      "wavelength_mm": 2527.9562945569446,
+      "frequency_estimator": "doppler"
+    },
+    {
+      "omitted_frames": [
+        127,
+        253
+      ],
+      "n_segments": 1179,
+      "n_points": 323766,
+      "slowness_unit": "particle_cluster",
+      "slowness_check": {
+        "n_contributing_groups": 433,
+        "slowness_s_mm": 0.0005052455376481174,
+        "reference_level": 0.99,
+        "radius_95_s_mm": 8.74598306153598e-07,
+        "radius_99_s_mm": 1.0864134290833656e-06,
+        "resolved_95": true,
+        "resolved_99": true,
+        "jackknife_major_se_s_mm": 3.5606357895504355e-07,
+        "radius_s_mm": 1.0864134290833656e-06,
+        "resolved": true
+      },
+      "n_pairs": 149178,
+      "status": "ok",
+      "c_E_mm_s": 1995.7884365472844,
+      "f_E_hz": 0.789966073295884,
+      "f_L_hz": 0.7834142221762501,
+      "wavelength_mm": 2526.42297436963,
+      "frequency_estimator": "doppler"
+    },
+    {
+      "omitted_frames": [
+        254,
+        380
+      ],
+      "n_segments": 1167,
+      "n_points": 323627,
+      "slowness_unit": "particle_cluster",
+      "slowness_check": {
+        "n_contributing_groups": 428,
+        "slowness_s_mm": 0.0005054211238058362,
+        "reference_level": 0.99,
+        "radius_95_s_mm": 9.028748346137415e-07,
+        "radius_99_s_mm": 1.1215629652488176e-06,
+        "resolved_95": true,
+        "resolved_99": true,
+        "jackknife_major_se_s_mm": 3.6756032740477996e-07,
+        "radius_s_mm": 1.1215629652488176e-06,
+        "resolved": true
+      },
+      "n_pairs": 145690,
+      "status": "ok",
+      "c_E_mm_s": 1994.973150936654,
+      "f_E_hz": 0.7895882250483792,
+      "f_L_hz": 0.7830873689441586,
+      "wavelength_mm": 2526.5994193548404,
+      "frequency_estimator": "doppler"
+    },
+    {
+      "omitted_frames": [
+        381,
+        507
+      ],
+      "n_segments": 1162,
+      "n_points": 323850,
+      "slowness_unit": "particle_cluster",
+      "slowness_check": {
+        "n_contributing_groups": 426,
+        "slowness_s_mm": 0.0005052729305448223,
+        "reference_level": 0.99,
+        "radius_95_s_mm": 8.743017381880994e-07,
+        "radius_99_s_mm": 1.0860788711819515e-06,
+        "resolved_95": true,
+        "resolved_99": true,
+        "jackknife_major_se_s_mm": 3.559222753812159e-07,
+        "radius_s_mm": 1.0860788711819515e-06,
+        "resolved": true
+      },
+      "n_pairs": 144656,
+      "status": "ok",
+      "c_E_mm_s": 1995.190109048758,
+      "f_E_hz": 0.7892131629204161,
+      "f_L_hz": 0.7828598222337578,
+      "wavelength_mm": 2528.0750534693657,
+      "frequency_estimator": "doppler"
+    },
+    {
+      "omitted_frames": [
+        508,
+        634
+      ],
+      "n_segments": 1161,
+      "n_points": 323453,
+      "slowness_unit": "particle_cluster",
+      "slowness_check": {
+        "n_contributing_groups": 426,
+        "slowness_s_mm": 0.0005051892418803778,
+        "reference_level": 0.99,
+        "radius_95_s_mm": 8.978011166238471e-07,
+        "radius_99_s_mm": 1.1152703702836993e-06,
+        "resolved_95": true,
+        "resolved_99": true,
+        "jackknife_major_se_s_mm": 3.654887120901592e-07,
+        "radius_s_mm": 1.1152703702836993e-06,
+        "resolved": true
+      },
+      "n_pairs": 145007,
+      "status": "ok",
+      "c_E_mm_s": 1995.1670739834926,
+      "f_E_hz": 0.789017717826743,
+      "f_L_hz": 0.7828046431443709,
+      "wavelength_mm": 2528.672080367152,
+      "frequency_estimator": "doppler"
+    },
+    {
+      "omitted_frames": [
+        635,
+        761
+      ],
+      "n_segments": 1175,
+      "n_points": 323916,
+      "slowness_unit": "particle_cluster",
+      "slowness_check": {
+        "n_contributing_groups": 429,
+        "slowness_s_mm": 0.0005052519964481015,
+        "reference_level": 0.99,
+        "radius_95_s_mm": 8.812940784841668e-07,
+        "radius_99_s_mm": 1.0947501719888333e-06,
+        "resolved_95": true,
+        "resolved_99": true,
+        "jackknife_major_se_s_mm": 3.587777772095188e-07,
+        "radius_s_mm": 1.0947501719888333e-06,
+        "resolved": true
+      },
+      "n_pairs": 146029,
+      "status": "ok",
+      "c_E_mm_s": 1994.7766137450824,
+      "f_E_hz": 0.7890974866196453,
+      "f_L_hz": 0.7829397698035202,
+      "wavelength_mm": 2527.921641583671,
+      "frequency_estimator": "doppler"
+    },
+    {
+      "omitted_frames": [
+        762,
+        888
+      ],
+      "n_segments": 1177,
+      "n_points": 322941,
+      "slowness_unit": "particle_cluster",
+      "slowness_check": {
+        "n_contributing_groups": 429,
+        "slowness_s_mm": 0.0005055089075117523,
+        "reference_level": 0.99,
+        "radius_95_s_mm": 8.512099166116025e-07,
+        "radius_99_s_mm": 1.0573793984999458e-06,
+        "resolved_95": true,
+        "resolved_99": true,
+        "jackknife_major_se_s_mm": 3.4653041394070514e-07,
+        "radius_s_mm": 1.0573793984999458e-06,
+        "resolved": true
+      },
+      "n_pairs": 147028,
+      "status": "ok",
+      "c_E_mm_s": 1993.7754270021985,
+      "f_E_hz": 0.7891237205384948,
+      "f_L_hz": 0.7829608494047879,
+      "wavelength_mm": 2526.5688701407357,
+      "frequency_estimator": "doppler"
+    },
+    {
+      "omitted_frames": [
+        873,
+        999
+      ],
+      "n_segments": 771,
+      "n_points": 320591,
+      "slowness_unit": "particle_cluster",
+      "slowness_check": {
+        "n_contributing_groups": 419,
+        "slowness_s_mm": 0.0005050982636961213,
+        "reference_level": 0.99,
+        "radius_95_s_mm": 8.823541639684321e-07,
+        "radius_99_s_mm": 1.0961170901446139e-06,
+        "resolved_95": true,
+        "resolved_99": true,
+        "jackknife_major_se_s_mm": 3.591789097197747e-07,
+        "radius_s_mm": 1.0961170901446139e-06,
+        "resolved": true
+      },
+      "n_pairs": 82961,
+      "status": "ok",
+      "c_E_mm_s": 1995.8099447517936,
+      "f_E_hz": 0.7893881828219952,
+      "f_L_hz": 0.7830609425306329,
+      "wavelength_mm": 2528.2997493285798,
+      "frequency_estimator": "doppler"
+    }
+  ],
+  "n_valid": 8,
+  "n_windows": 8,
+  "speed_range_mm_s": [
+    1993.7754270021985,
+    1995.8691065337216
+  ],
+  "max_abs_change_mm_s": 1.5391225957766892
+}

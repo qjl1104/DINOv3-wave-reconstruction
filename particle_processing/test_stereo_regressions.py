@@ -18,15 +18,117 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import rematch_rectified as rr
+import stereo_continuity as continuity
 import run_full_pipeline as pipeline
 from archive_pairs import load_pair, pair_is_current, save_pair, sidecar_path
 from detection_output import load_detections_pair, save_detections, save_detections_pair
 import sweep_cache
+import thin_density_sweep as detection_sweep
 import thin_tracks_density_sweep as track_sweep
 from thin_tracks_density_sweep import paths
 
 
 class StereoRegressionTests(unittest.TestCase):
+    def test_stereo_path_preserves_real_measurements_and_accounts_for_gaps(self):
+        frame = np.array([0, 1, 2, 3, 4, 5, 9])
+        track = np.c_[frame, 4 * frame, np.zeros((len(frame), 2))].astype(float)
+        original = track.copy()
+        track[1:3, 3] = 50
+        dy = np.array([0, 0, 0, 0, -3.1, 0, 0.])
+        keep = continuity.select_observations(track, dy, np.zeros(len(frame), dtype=bool))
+        np.testing.assert_array_equal(keep, [True, False, False, True, False, True, True])
+        np.testing.assert_array_equal(track[keep], original[keep])
+        with self.assertRaisesRegex(ValueError, "sorted"):
+            continuity.select_observations(track[::-1], dy, keep)
+        with self.assertRaisesRegex(ValueError, "finite"):
+            continuity.select_observations(track, dy * np.nan, keep)
+
+    def test_stereo_path_uses_bidirectional_merge_evidence_and_rechecks_bridges(self):
+        frame = np.arange(3)
+        track = np.c_[frame, [0, 13, 26], np.zeros((3, 2))]
+        merged = continuity.suspect_merges(frame, np.array([120, 61, 121]),
+                                           np.array([False, True, False]))
+        np.testing.assert_array_equal(merged, [True, False, True])
+        # 0 -> 2 would still violate the two-frame bound, so only one sample fits.
+        np.testing.assert_array_equal(continuity.select_observations(track, np.zeros(3), merged),
+                                      [False, True, False])
+        track[:, 1] = [0, 4, 8]
+        # A footprint change is a soft clue, never a stand-alone hard rejection.
+        self.assertTrue(continuity.select_observations(track, np.zeros(3), merged).all())
+
+    def test_stereo_path_agrees_with_exhaustive_subsequence_search(self):
+        rng = np.random.default_rng(6)
+        for _ in range(12):
+            frame = np.cumsum(rng.integers(1, 4, 7))
+            track = np.c_[frame, np.cumsum(rng.normal(0, 8, (7, 3)), axis=0)]
+            dy = rng.normal(0, 2, 7)
+            merged = rng.random(7) < .3
+            weights = 1 / (1 + (2 * dy / continuity.DY_LIMIT_PX)**2 + 2 * merged)
+            best = 0.
+            for bits in range(1, 2**len(track)):
+                m = (bits & (1 << np.arange(len(track)))) != 0
+                if np.any(abs(dy[m]) > continuity.DY_LIMIT_PX):
+                    continue
+                df = np.diff(track[m], axis=0)
+                if np.all(np.linalg.norm(df[:, 1:], axis=1) <=
+                          continuity.STEP_MM * df[:, 0] + continuity.LINK_PAD_MM):
+                    best = max(best, weights[m].sum())
+            actual = continuity.select_observations(track, dy, merged)
+            self.assertAlmostEqual(weights[actual].sum(), best)
+
+    def test_stereo_filter_binds_centroids_foam_and_residuals_to_exact_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "detections.pkl"
+            det = [[(1., 1.), (4., 1.), (5., 5.)], [(1., 1.)], [(1., 1.)]]
+            meta = [np.array([[5, 1, 1, 0], [6, 1, 1, 0], [40, 1, 1, 1]]),
+                    np.array([[11, 1, 1, 0]]), np.array([[11, 1, 1, 0]])]
+            save_detections_pair(path, det, meta)
+            for xy in ((5., 5.), (1., 1.0001)):
+                with self.assertRaisesRegex(ValueError, "centroid"):
+                    continuity.detection_evidence(path, np.array([0]), np.array([xy]))
+            track = np.array([[0., 0, 0, 1], [1, 0, 0, 37], [2, 0, 0, 9]])
+            source = [SimpleNamespace(points=dict.fromkeys(range(3), (1., 1.)))]
+            pairs = [(0, 0, None)]
+            residuals = rr.point_residuals([track], pairs, source, source, np.zeros(3))
+            result, audit = continuity.filter_stereo(
+                [track], pairs, source, source, (path, path), residuals)
+            np.testing.assert_array_equal(result[0], track[[0, 2]])
+            np.testing.assert_array_equal(audit["source_suspect_merge"], [False, True, False])
+            np.testing.assert_array_equal(audit["source_keep"], [True, False, True])
+            np.testing.assert_array_equal(audit["offsets"], [0, 2])
+            np.testing.assert_array_equal(audit["frame"], [0, 2])
+            primary = Path(tmp) / "tracks.pkl"
+            save_pair(primary, "_ids", result, [(100, 200)])
+            identity = dict(match_config_json=json.dumps(dict(continuity="sjtu50_v1")))
+            rr.save_point_residuals(primary, audit, identity)
+            rr.load_point_residuals(primary, source_hashes=identity)
+            audit["source_keep"][1] = True
+            rr.save_point_residuals(primary, audit, identity)
+            with self.assertRaisesRegex(ValueError, "provenance"):
+                rr.load_point_residuals(primary, source_hashes=identity)
+
+    def test_production_rejects_plane_tolerance_detector_or_matching_ablations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, primary = Path(tmp) / "input", Path(tmp) / "out.pkl"
+            source.write_bytes(b"a")
+            sidecar_path(source, "_meta").write_bytes(b"b")
+            paths = [source] * 3
+            expected = rr.production_match_hashes(*paths, source, source)
+            args = dict(auto_plane=True, hung_only=True, plane=None, tolerance=None,
+                        detections=(source, source), descriptors=(source, source))
+            self.assertEqual(expected, rr.match_hashes(*paths, **args))
+            save_pair(primary, "_ids", [], [])
+            audit = rr.point_residuals([], [], [], [], None)
+            for variant in (dict(auto_plane=False), dict(plane=(0, 1, 300), auto_plane=False),
+                            dict(tolerance=10), dict(hung_only=False, detections=None),
+                            dict(detections=None)):
+                alternate = rr.match_hashes(*paths, **{**args, **variant})
+                rr.save_point_residuals(primary, audit, alternate)
+                with self.assertRaisesRegex(ValueError, "different"):
+                    rr.load_point_residuals(primary, source_hashes=expected)
+            sidecar_path(source, "_meta").write_bytes(b"c")
+            self.assertNotEqual(expected, rr.production_match_hashes(*paths, source, source))
+
     def test_sparse_match_exact_position_keeps_zero_cost_edge(self):
         tracker = importlib.import_module("03b_tracker_appearance")
         track = SimpleNamespace(x=np.array([10., 20.]))
@@ -376,6 +478,54 @@ class StereoRegressionTests(unittest.TestCase):
             sweep_cache.evaluate_trial({}, "data", "test", "test", ".", sys.executable,
                                        lambda *args: (False, "test error"))
 
+    def test_stage_receipt_binds_both_views_command_and_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = [root / f"x{i}" for i in range(5)]
+            for f in files:
+                f.write_bytes(b"one")
+            def stage(gate):
+                return pipeline.Stage("2/6 test", [sys.executable, "test.py", "--step-abs", gate],
+                                      files[:2], files[2:4], [files[4]])
+            production = stage("5")
+            self.assertFalse(production.current())
+            production.publish(production.recipe())
+            self.assertTrue(production.current())
+            self.assertFalse(stage("4").current())
+            for f in files:
+                stamp = f.stat().st_mtime_ns
+                f.write_bytes(b"two")
+                os.utime(f, ns=(stamp, stamp))
+                self.assertFalse(production.current(), str(f))
+                f.write_bytes(b"one")
+                os.utime(f, ns=(stamp, stamp))
+                self.assertTrue(production.current())
+            initial = production.recipe()
+            files[0].write_bytes(b"new")
+            with self.assertRaisesRegex(RuntimeError, "changed"):
+                production.publish(initial)
+            files[0].unlink()
+            self.assertFalse(production.current())
+
+    def test_overview_does_not_greenlight_downstream_of_invalid_input(self):
+        from inspect_app import production_status
+        with tempfile.TemporaryDirectory() as tmp:
+            files = [Path(tmp)/name for name in ("raw", "left", "right", "result")]
+            for p in files:
+                p.write_bytes(b"ok")
+            a = pipeline.Stage("0/6 source", ["python", "s.py"], files[:1], files[1:3], [])
+            b = pipeline.Stage("1/6 derived", ["python", "d.py"], files[1:3], files[3:], [])
+            for stage in (a, b):
+                stage.publish(stage.recipe())
+            self.assertTrue(all("待核对" in s for _, _, s in production_status([a, b], False)))
+            self.assertTrue(all("一致" in s for _, _, s in production_status([a, b], True)))
+            a.command.append("--different")
+            self.assertTrue(b.current())
+            self.assertIn("上游", list(production_status([a, b], True))[-1][2])
+            a.receipt.unlink()
+            with patch.object(a, "recipe", side_effect=AssertionError("unsigned stage rehashed its inputs")):
+                self.assertFalse(a.current())
+
     def test_pipeline_freshness_checks_calibration_and_sidecars(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -394,33 +544,50 @@ class StereoRegressionTests(unittest.TestCase):
             attrs["DET_META"] = [str(sidecar_path(path, "_meta")) for path in attrs["DET_V3"].values()]
             files = [p for value in attrs.values() for p in
                      (value.values() if isinstance(value, dict) else value if isinstance(value, list) else [value])]
+            files.append(str(root / "field_comparison.png"))
             for p in attrs["DET_V3"].values():
                 save_detections_pair(p, [[(1, 2)]], [[[1, 2, 3, 0]]])
-            save_pair(attrs["TRAJ_3D"], "_ids", [np.zeros((30, 4))], [(0, 1)])
+            save_pair(attrs["TRAJ_3D"], "_ids", [np.c_[np.arange(30), np.zeros((30, 3))]], [(0, 1)])
             for f in files:
                 Path(f).touch()
                 os.utime(f, (200, 200))
-            hashes = rr.dy_input_hashes(*attrs["TRAJ2D_JC"].values(), attrs["CALIB"])
-            rr.save_point_residuals(attrs["TRAJ_3D"], dict(frame=np.zeros(30), offsets=[0, 30],
-                                    dy_raw_px=np.zeros(30), dy0_px=np.zeros(30), dy_corrected_px=np.zeros(30)), hashes)
+            hashes = rr.production_match_hashes(*attrs["TRAJ2D_JC"].values(), attrs["CALIB"],
+                                                *attrs["DET_V3"].values())
+            audit = dict(frame=np.arange(30), offsets=[0, 30], dy_raw_px=np.zeros(30),
+                         dy0_px=np.zeros(30), dy_corrected_px=np.zeros(30),
+                         source_offsets=[0, 30], source_keep=np.ones(30, bool),
+                         source_suspect_merge=np.zeros(30, bool), source_frame=np.arange(30),
+                         source_dy_corrected_px=np.zeros(30))
+            rr.save_point_residuals(attrs["TRAJ_3D"], audit, hashes)
             os.utime(attrs["TRAJ_DY"], (200, 200))
             backup = root / "before-update"
             with (patch.multiple(pipeline, ROOT=tmp, REAL_RUN=tmp, BASELINE_BAK=backup, FORCE=False, **attrs),
                   patch.object(pipeline, "checkpoint_matches", return_value=True),
                   patch.object(pipeline, "field_matches", return_value=True)):
-                def stages():
-                    with patch.object(pipeline, "run") as run:
-                        pipeline.main()
-                        return {call.args[0].split()[0] for call in run.call_args_list}
+                pipeline.backup_baseline()
+                steps = pipeline.production_stages()
 
+                def stages():
+                    return {s.label.split()[0] for s in steps if not s.current()}
+
+                self.assertTrue({"0/6", "1/6", "2/6"} <= stages())
+                for step in steps:
+                    if step.outputs:
+                        step.publish(step.recipe())
                 self.assertEqual(stages(), {"4/6", "4b/6"})
+                raw = root / "data/right_images/001.bmp"
+                raw.write_bytes(b"new pixels")
+                os.utime(raw, (100, 100))
+                self.assertTrue({"0/6", "1/6"} <= stages())
+                raw.write_bytes(b"")
+                os.utime(raw, (100, 100))
                 for path in map(Path, files):
                     if str(path) != attrs["CALIB"]:
                         self.assertEqual((backup / path.relative_to(root)).read_bytes(), path.read_bytes())
                 source = Path(attrs["TRAJ2D_JC"]["left"])
                 source.write_bytes(b"changed")
                 os.utime(source, (200, 200))
-                self.assertIn("3/6", stages())
+                self.assertTrue({"2/6", "3/6"} <= stages())
                 source.write_bytes(b"")
                 os.utime(source, (200, 200))
                 # A replacement sidecar of the same length can be newer than the coordinates.
@@ -550,6 +717,50 @@ class StereoRegressionTests(unittest.TestCase):
             self.assertEqual(len({r["input_sha256"] for r in rows}), 1)
             self.assertEqual(rows[0]["reference_3d"], "")
             self.assertNotEqual(rows[2]["reference_sha256"], rows[4]["reference_sha256"])
+
+    def test_track_sweep_neighbours_are_restricted_to_sampled_fragments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, subset, destination = [Path(tmp, name + ".pkl") for name in ("source", "subset", "det")]
+            dets = [[(1., 1.), (4., 1.)], [(5., 1.)]]
+            meta = [np.array([[10, 1, 1, 0], [12, 1, 1, 0]]), np.array([[19, 1, 1, 0]])]
+            save_detections_pair(source, dets, meta)
+            subset.write_bytes(pickle.dumps([SimpleNamespace(points={0: (1., 1.)})]))
+            track_sweep.write_subset_detections(source, subset, destination)
+            selected, attributes = load_detections_pair(destination)
+            self.assertEqual(selected, [[(1., 1.)], []])
+            np.testing.assert_array_equal(attributes[0], meta[0][:1])
+            _, close, _ = continuity.detection_evidence(destination, np.array([0]), np.array([[1., 1.]]))
+            self.assertFalse(close.any())
+            subset.write_bytes(pickle.dumps([SimpleNamespace(points={0: (9., 1.)})]))
+            with self.assertRaisesRegex(ValueError, "Unbound"):
+                track_sweep.write_subset_detections(source, subset, destination)
+            for mode, p in (("matched-particles", 1), ("matched-particles", .1), ("segments", .1)):
+                files, paths = track_sweep.match_outputs(str(subset), p, mode, True)
+                self.assertEqual(len(files), 7)
+                self.assertTrue(set(paths.values()).isdisjoint(track_sweep.DETECTIONS.values()))
+            self.assertEqual(track_sweep.match_outputs(str(subset), 1, "segments", True)[1],
+                             track_sweep.DETECTIONS)
+
+    def test_frame_sweep_passes_trial_detections_and_caches_selection_sidecar(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trial = Path(tmp, "trial.pkl")
+            det = {s: str(Path(tmp, s + ".pkl")) for s in ("left", "right")}
+            stages = []
+
+            def run_stage(stage, cmd, cwd):
+                stages.append(cmd)
+                return True, ""
+
+            with (patch.object(detection_sweep, "paths", return_value=(det, det, det, None, str(trial))),
+                  patch.object(detection_sweep, "run_stage", side_effect=run_stage),
+                  patch.object(detection_sweep, "count_det_points", return_value=0),
+                  patch.object(detection_sweep, "append_row"), patch.object(sweep_cache, "evaluate_trial"),
+                  patch.object(sweep_cache, "record_stage") as record,
+                  patch.object(sweep_cache, "output_digest", return_value="test")):
+                detection_sweep.run_combo(.1, 1, ("a", "b", "c", "d", "e"), continuity=True)
+            self.assertEqual(stages[-1][-3:], ["--stereo-continuity", "--left-detections=" + det["left"],
+                                                "--right-detections=" + det["right"]])
+            self.assertIn(str(Path(tmp, "trial_dy.npz")), record.call_args.args[0])
 
     def test_plot_anchor_requires_same_experiment_and_current_reference(self):
         from wave_modeling.plot_thin_density_sweep import anchor_row

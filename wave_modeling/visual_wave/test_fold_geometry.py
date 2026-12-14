@@ -1,4 +1,6 @@
 """Regression tests for train-only geometry, fold feature routing and crop sharing."""
+import importlib
+import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -7,7 +9,8 @@ import numpy as np
 import pandas as pd
 import torch
 
-from .audit_forliu_predictions import classify, verify
+from .audit_forliu_predictions import classify, verify, verify_raw_partitions
+from .compare_forliu_paired import METHODS, paired_metrics
 from .datasets import ForLiuAdapter, SUSTech1123Adapter
 from .eval_forliu_blind_sparse import extract_seed_crops_blind
 from .fold_geometry import GeometryRidge, forliu_folds, sustech_fold
@@ -29,6 +32,71 @@ def _b1():
 
 
 class TrainOnlyGeometryTest(unittest.TestCase):
+    def test_paired_errors_match_by_identity_and_use_one_scoring_normal(self):
+        keys = pd.DataFrame(dict(track_id=[1, 2, 3], group_id=[10, 20, 30],
+                                 frame=[1, 1, 1], n_center=[1, 2, 5]))
+        old = SimpleNamespace(test=keys, score_normal=np.array([0., 0., 1.]))
+        new = SimpleNamespace(test=keys.iloc[[2, 1]].reset_index(drop=True), seed=42, fraction=.05,
+                              normal=old.score_normal, score_normal=np.array([.6, 0., .8]))
+        p = dict(score_truth=np.array([0., 1., 2.]), supported=np.ones(3, bool))
+        q = dict(score_truth=np.array([2., 1.]), supported=np.ones(2, bool))
+        for method, historical in METHODS.items():
+            p[historical] = p["score_truth"] + [20., 4., 2.]
+            q[method] = q["score_truth"] + [1.6, 3.2]
+        fit = dict(common_rmse_mm=dict.fromkeys(METHODS, .8*np.sqrt(10.)))
+        rows = list(paired_metrics(old, new, p, q, fit))
+        self.assertEqual([r["n"] for r in rows[:3]], [2, 1, 1])
+        self.assertEqual([r["old_mm"] for r in rows[1:3]], [4., 2.])
+        np.testing.assert_allclose([r["delta_mm"] for r in rows], 0., atol=1e-12)
+
+    def test_sparse_singletons_excluded_before_fitting_and_scoring(self):
+        ds = _b1()
+        original, = ds.sparse_splits(42, fractions=(1.,))
+        ids = [original.train.track_id.iloc[0], original.test.track_id.iloc[0]]
+        for tid in ids:
+            tr = ds.b1_tracks_raw[tid - 100000]
+            # Still a long track before the stereo visibility filter.
+            tr[np.isin(tr[:, 0], ds.b1_frs[1:]), 1] += 2000
+        old, = ds.sparse_splits(42, fractions=(1.,), legacy_singletons=True)
+        new, = ds.sparse_splits(42, fractions=(1.,))
+        self.assertEqual(old.pool_size, new.pool_size)
+        for tid, before, after in zip(ids, (old.train, old.test), (new.train, new.test)):
+            singleton = before.loc[before.track_id == tid]
+            self.assertEqual(singleton.n_center.tolist(), [1])
+            self.assertEqual(singleton.eta_dyn.tolist(), [0.])
+            self.assertNotIn(tid, set(after.track_id))
+            self.assertTrue((after.n_center >= 2).all())
+        for fold in forliu_folds(ds, new):
+            self.assertFalse(set(fold.rows.track_id).intersection(ids))
+        ds.b1_tracks_raw[ids[0] - 100000][10, 2] += 100
+        other, = ds.sparse_splits(42, fractions=(1.,))
+        np.testing.assert_array_equal(new.center, other.center)
+        np.testing.assert_array_equal(new.normal, other.normal)
+
+    def test_partition_audit_rejects_swapped_outer_and_inner_ids(self):
+        ds = _b1()
+        s, = ds.sparse_splits(42, fractions=(1.,))
+        folds = [f.audit() for f in forliu_folds(ds, s)]
+        outer = dict(seed=42, fraction=1., center=s.center, normal=s.normal, score_normal=s.score_normal,
+                     train_groups=list(s.train.group_id.unique()), test_groups=list(s.test.group_id.unique()))
+        verify_raw_partitions(ds, s, outer, folds, "b1")
+        folds[0]["valid_groups"][0] = int(s.test.group_id.iloc[0])
+        with self.assertRaisesRegex(ValueError, "valid_groups"):
+            verify_raw_partitions(ds, s, outer, folds, "b1")
+
+    def test_published_verifier_rejects_consistent_but_leaky_inner_folds(self):
+        audit = importlib.import_module("wave_modeling.validation.20261212.verify")
+        source = audit.ROOT / "forliu_blind_sparse_meta.json"
+        meta = json.loads(source.read_text(encoding="utf-8"))
+        audit.verify_forliu_folds(meta)
+        outer = meta["swallow_audit"][0]
+        a, b = outer["train_groups"][0], outer["test_groups"][0]
+        for fold in meta["fold_audit"][0]["folds"]:
+            for key in ("train_groups", "valid_groups"):
+                fold[key] = [b if x == a else x for x in fold[key]]
+        with self.assertRaisesRegex(ValueError, "inner identities"):
+            audit.verify_forliu_folds(meta)
+
     def test_held_group_cannot_change_inner_training_queries_or_heights(self):
         for sparse in (False, True):
             ds = _b1()
@@ -108,8 +176,13 @@ class CropSharingTest(unittest.TestCase):
         queries = {key: (pd.DataFrame(dict(u_L=[u], v_L=[150.], frame=[10])), None)
                    for key, u in (("a", 150.1), ("b", 150.4))}
         pack = extract_seed_crops_blind(ds, raw, masks, bg, queries, runner)
+        fast = extract_seed_crops_blind(ds, raw, masks, bg, queries, runner, paired_only=True)
+        self.assertEqual(fast["crops"], dict(requested=4, evaluated=2))
         self.assertEqual(pack["crops"], dict(requested=10, evaluated=5))
         for off in (0, 4):
+            np.testing.assert_array_equal(pack["dino"]["masked_delta", "L", "a", off]["L6"],
+                                          fast["dino"]["masked_delta", "L", "a", off]["L6"])
+            np.testing.assert_array_equal(pack["pixel"]["L", "a", off], fast["pixel"]["L", "a", off])
             self.assertNotEqual(pack["offset_oracle"]["L", "a", off][0, -2],
                                 pack["offset_oracle"]["L", "b", off][0, -2])
             np.testing.assert_array_equal(pack["pixel"]["L", "a", off], pack["pixel"]["L", "b", off])

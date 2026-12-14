@@ -74,6 +74,53 @@ def verify_visual():
                 close(math.sqrt(mse), tab["b0_rmse"], name)
 
 
+def verify_forliu_folds(meta):
+    """Bind each five-fold record to its outer training groups and held-out identities."""
+    seeds, fractions = (42, 43, 44), (.05, .10, .25, 1.)
+    expected = {(s, f) for s in seeds for f in fractions}
+    check(meta["seeds"] == list(seeds) and meta["fractions"] == list(fractions),
+          "Wrong For Liu sampling design")
+
+    def indexed(records):
+        table = {(r["seed"], r["fraction"]): r for r in records}
+        check(len(records) == len(table) and set(table) == expected,
+              "Duplicate, missing or unexpected For Liu setting")
+        return table
+
+    def identities(ids):
+        check(ids and all(type(i) is int and i >= 0 for i in ids)
+              and len(ids) == len(set(ids)), "Invalid or duplicate For Liu group ID")
+        return set(ids)
+
+    outer = indexed(meta["swallow_audit"])
+    inner = indexed(meta["fold_audit"])
+    for seed in seeds:
+        test = identities(outer[seed, 1.]["test_groups"])
+        previous = set()
+        for fraction in fractions:
+            row = outer[seed, fraction]
+            train = identities(row["train_groups"])
+            check(previous <= train and test == identities(row["test_groups"])
+                  and train.isdisjoint(test), "Non-nested or overlapping outer groups")
+            check(len(train) == row["n_train_groups"] <= row["selected_groups"]
+                  and len(test) == row["n_test_groups"]
+                  and round(fraction * row["pool_groups"]) == row["selected_groups"],
+                  "Inconsistent For Liu group counts")
+            previous = train
+            folds = inner[seed, fraction]["folds"]
+            check(len(folds) == len({f["key"] for f in folds}) == 5,
+                  "Duplicate or missing For Liu validation fold")
+            seen = set()
+            for fold in folds:
+                fit = identities(fold["train_groups"])
+                held = identities(fold["valid_groups"])
+                check(held.isdisjoint(seen) and held.isdisjoint(fit), "Overlapping inner groups")
+                check(fit | held == train and test.isdisjoint(fit | held),
+                      "For Liu inner identities differ from outer training groups")
+                seen.update(held)
+            check(seen == train, "Missing inner validation groups")
+
+
 def verify_forliu():
     groups = {}
     for row in read_rows("forliu_blind_sparse_by_seed.csv"):
@@ -94,17 +141,7 @@ def verify_forliu():
             check(len(values) == 3, str(key))
             close(sum(values)/3, row[metric], f"{metric} {key}")
     meta = json.loads((ROOT / "forliu_blind_sparse_meta.json").read_text(encoding="utf-8"))
-    check(len(meta["fold_audit"]) == 12, "Missing inner fold records")
-    for setting in meta["fold_audit"]:
-        seen = set()
-        check(len(setting["folds"]) == 5, "Missing validation fold")
-        for fold in setting["folds"]:
-            held = set(fold["valid_groups"])
-            check(held and held.isdisjoint(seen) and held.isdisjoint(fold["train_groups"]),
-                  "Overlapping training or validation clusters")
-            seen.update(held)
-        for fold in setting["folds"]:
-            check(seen == set(fold["train_groups"]) | set(fold["valid_groups"]), "Missing fold group")
+    verify_forliu_folds(meta)
 
 
 if __name__ == "__main__":

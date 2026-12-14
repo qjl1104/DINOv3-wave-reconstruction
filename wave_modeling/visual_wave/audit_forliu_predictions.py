@@ -1,7 +1,7 @@
-"""Verify v4 B1 predictions and compare methods on identical visibility strata.
+"""Verify v4/v5 B1 predictions and compare methods on identical visibility strata.
 
 Run with python -m wave_modeling.visual_wave.audit_forliu_predictions
---input-dir <finished v4 run> --output-dir <new audit directory>.
+--input-dir <finished run> --output-dir <new audit directory>.
 """
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 
 from .datasets import ForLiuAdapter
+from .fold_geometry import forliu_folds
 from .eval_forliu_blind_sparse import (
     FRACTIONS, OFFSETS, R_BLIND, SEEDS, component_extent, preload_forliu_b1,
 )
@@ -53,6 +54,8 @@ def verify(pred, setting, shared, source):
         raise ValueError("Duplicate test observations")
     for name in ("frame", "track_id", "group_id", "score_truth"):
         np.testing.assert_array_equal(pred[name], test[name].to_numpy(), err_msg=name)
+    if "n_center" in pred:
+        np.testing.assert_array_equal(pred["n_center"], test.n_center.to_numpy())
     np.testing.assert_array_equal(pred["supported"], test.frame.isin(shared).to_numpy())
     if len(source) != 11 or source.method.duplicated().any():
         raise ValueError("Incomplete B1 method table")
@@ -75,6 +78,24 @@ def stats(p, y, keep):
     return float(np.sqrt(np.mean(err ** 2))), float(1 - np.sum(err ** 2) / ss) if ss > 0 else np.nan
 
 
+def verify_raw_partitions(ds, setting, recorded, folds, prefix):
+    """Recreate both levels from raw stereo identities, not from reported group counts."""
+    if recorded["seed"] != setting.seed or recorded["fraction"] != setting.fraction:
+        raise ValueError("Incorrect outer seed or fraction")
+    for column, frame in (("train_groups", setting.train), ("test_groups", setting.test)):
+        if sorted(frame.group_id.unique()) != sorted(recorded[column]):
+            raise ValueError(f"Incorrect {column} for raw B1 partition")
+    for name in ("center", "normal", "score_normal"):
+        np.testing.assert_allclose(getattr(setting, name), recorded[name], atol=1e-10, rtol=0)
+    for fold, actual in zip(forliu_folds(ds, setting, prefix), folds, strict=True):
+        expected = fold.audit()
+        for key in ("key", "train", "valid", "train_groups", "valid_groups"):
+            if actual[key] != expected[key]:
+                raise ValueError(f"Incorrect {key} for raw B1 fold {fold.key}")
+        for key in ("center", "normal"):
+            np.testing.assert_allclose(expected[key], actual[key], atol=1e-10, rtol=0)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input-dir", type=Path, required=True)
@@ -92,11 +113,18 @@ def main():
         return path
 
     meta = json.loads(source("_meta.json").read_text(encoding="utf8"))
-    if (meta["version"] != "v4_fold_geometry" or meta["r_blind"] != R_BLIND
+    legacy = meta["version"] == "v4_fold_geometry"
+    if (meta["version"] not in ("v4_fold_geometry", "v5_min_two") or meta["r_blind"] != R_BLIND
+            or (not legacy and meta.get("min_center_observations") != 2)
             or meta["seeds"] != list(SEEDS) or meta["fractions"] != list(FRACTIONS)):
-        raise ValueError("Expected a complete v4 B1 run")
+        raise ValueError("Expected a complete v4 or v5 B1 run")
     scores = pd.read_csv(source("_by_seed.csv"))
     audit = {(row["seed"], row["fraction"]): row for row in meta["swallow_audit"]}
+    folds = {(r["seed"], r["fraction"]): r["folds"] for r in meta["fold_audit"]}
+    expected = {(s, f) for s in SEEDS for f in FRACTIONS}
+    if (set(audit) != expected or set(folds) != expected or len(meta["swallow_audit"]) != len(expected)
+            or len(meta["fold_audit"]) != len(expected)):
+        raise ValueError("Missing or duplicate B1 settings")
     ds = ForLiuAdapter(sparse_only=True)
     lookup = ds.raw_track_lookup()
     frames = sorted({fr-off for fr in ds.b1_frs for off in OFFSETS})
@@ -104,20 +132,23 @@ def main():
     del raw
     cohort_rows, metric_rows = [], []
     for seed in SEEDS:
-        settings = ds.sparse_splits(seed, fractions=FRACTIONS)
+        settings = ds.sparse_splits(seed, fractions=FRACTIONS, legacy_singletons=legacy)
         shared = set.intersection(*(set(s.train.frame.unique()) for s in settings))
         visible = [visibility(ds, s.test, lookup, masks) for s in settings]
         for frame in visible[1:]:
             pd.testing.assert_frame_equal(frame[["frame", "track_id", "group_id"]],
                                           visible[0][["frame", "track_id", "group_id"]])
-        for setting, frame in zip(settings, visible, strict=True):
+        for i, (setting, frame) in enumerate(zip(settings, visible, strict=True)):
             pct = round(100*setting.fraction)
             recorded = audit[seed, setting.fraction]
-            np.testing.assert_allclose(setting.normal, recorded["normal"], atol=1e-12, rtol=0)
+            verify_raw_partitions(ds, setting, recorded, folds[seed, setting.fraction], str(i))
             source_rows = scores[(scores.seed == seed) & (scores.sparsity_pct == pct)]
             with np.load(source(f"_predictions_{seed}_{pct}.npz"), allow_pickle=False) as archive:
                 pred = dict(archive)
+            if not legacy and "n_center" not in pred:
+                raise ValueError("Missing B1 observation counts")
             verify(pred, setting, shared, source_rows)
+            frame["n_center"] = setting.test.n_center
             frame["supported"] = pred["supported"]
             frame["in_hull"] = pred["in_hull"]
             frame["seed"], frame["sparsity_pct"] = seed, pct
@@ -132,6 +163,8 @@ def main():
                 frame[f"inside_all_densities_{n}f"] = common
                 strata = {key: statuses == key for key in ("inside", "breach", "unknown")}
                 strata["inside_all_densities"] = common
+                counts = frame.n_center.to_numpy()
+                strata.update({"one_to_three": counts <= 3, "four_plus": counts >= 4})
                 for stratum, subset in strata.items():
                     keep = pred["supported"] & subset
                     for method in source_rows.method:

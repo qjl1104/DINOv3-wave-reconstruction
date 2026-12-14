@@ -21,6 +21,7 @@ PROJECT_ROOT = PKG_DIR.parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from wave_modeling.dispersive import fit_carrier, linear_limit, uniform_times  # noqa: E402
 from wave_modeling.visual_wave.datasets import (  # noqa: E402
     SUSTech1123Adapter,
     build_physical_dense_grid,
@@ -217,51 +218,41 @@ class LockedBlindPredictor:
         return pred
 
 
-def analyze_hovmoller_physics(H: np.ndarray, s_m: np.ndarray, t_s: np.ndarray) -> dict[str, float]:
-    """Compute dominant frequency & cross-spectral phase speed/wavelength from H(T, S)."""
-    dt = float(np.median(np.diff(t_s)))
+def analyze_hovmoller_physics(H: np.ndarray, s_m: np.ndarray, t_s: np.ndarray) -> dict:
+    """Projected apparent speed only. A transect need not follow the actual wavevector."""
+    dt = uniform_times(t_s)
+    if (H.shape != (len(t_s), len(s_m)) or len(s_m) < 3 or not np.isfinite(H).all()
+            or not np.isfinite(s_m).all() or not np.all(np.diff(s_m) > 0)):
+        raise ValueError("Invalid transect")
     fs = 1.0 / dt
-    # 1. Median temporal spectrum across all spatial gauges (zero-padded 4096 + parabolic peak)
-    n_fft = 4096
-    freqs = np.fft.rfftfreq(n_fft, d=dt)
-    win = np.hanning(len(t_s))[:, None]
+    f_pk, phasor = fit_carrier(t_s, H)
     Hc = H - H.mean(axis=0, keepdims=True)
-    spec = np.abs(np.fft.rfft(Hc * win, n=n_fft, axis=0))
-    mean_spec = spec.mean(axis=1)
-    band = (freqs >= 0.5) & (freqs <= 2.5)
-    b_idx = np.flatnonzero(band)
-    k_pk = int(b_idx[np.argmax(mean_spec[b_idx])])
-    if 0 < k_pk < len(mean_spec) - 1:
-        y0, y1, y2 = mean_spec[k_pk - 1], mean_spec[k_pk], mean_spec[k_pk + 1]
-        denom = (y0 - 2.0 * y1 + y2)
-        delta = 0.5 * (y0 - y2) / denom if abs(denom) > 1e-12 else 0.0
-        f_pk = float(freqs[k_pk] + delta * (freqs[1] - freqs[0]))
-    else:
-        f_pk = float(freqs[k_pk])
-
-    # 2. Complex demodulation at f_pk -> spatial phase phi(s) -> slope dk/ds
-    # cos(k*s - w*t) = 0.5*(e^{i(ks-wt)} + e^{-i(ks-wt)}); multiplying by e^{+iwt} isolates e^{+iks}.
-    osc_pos = np.exp(+2j * np.pi * f_pk * t_s)[:, None] * win
-    Z_pos = (Hc * osc_pos).sum(axis=0)
-    phi_pos = np.unwrap(np.angle(Z_pos))
+    common = dict(interpretation="projected_apparent_only", inversion_allowed=False,
+                  spatial_mean_rms_mm=float(np.sqrt(np.mean(Hc**2))), fs_hz=fs, f_vis_hz=f_pk)
+    if f_pk is None or np.any(abs(phasor) < 1.e-10):
+        return dict(**common, status="unresolved_frequency" if f_pk is None else "unresolved_amplitude",
+                    k_rad_m=None, lambda_vis_m=None, apparent_m_s=None, phase_line_r2=None,
+                    linear_deep_limit_m_s=None, apparent_to_limit=None, exceeds_limit=None)
+    # For cos(omega*t-k*s), the conjugate phasor carries the positive k slope.
+    phi_pos = np.unwrap(np.angle(phasor.conjugate()))
     k_slope, phi0 = np.polyfit(s_m, phi_pos, 1)
     phi_pred = k_slope * s_m + phi0
     r2_phase = 1.0 - float(np.sum((phi_pos - phi_pred) ** 2) / (np.sum((phi_pos - phi_pos.mean()) ** 2) + 1e-12))
-    lam_vis = float(2.0 * np.pi / abs(k_slope)) if abs(k_slope) > 1e-6 else float("nan")
-    c_vis = float(f_pk * lam_vis) if np.isfinite(lam_vis) else float("nan")
+    lam_vis = float(2.0 * np.pi / abs(k_slope)) if abs(k_slope) > 1e-6 else None
+    c_vis = float(f_pk * lam_vis) if lam_vis is not None else None
     return {
-        "f_vis_hz": f_pk,
+        **common,
+        "status": "unresolved_gradient" if c_vis is None else "projected_apparent_only",
+        **linear_limit(f_pk, c_vis),
         "k_rad_m": float(k_slope),
         "lambda_vis_m": lam_vis,
-        "c_vis_m_s": c_vis,
+        "apparent_m_s": c_vis,
         "phase_line_r2": r2_phase,
-        "spatial_mean_rms_mm": float(np.sqrt(np.mean(Hc ** 2))),
-        "fs_hz": fs,
     }
 
 
-def audit_test_wavefield_reflection(df_te, stereo_ref: dict[str, float]) -> dict[str, float]:
-    """Audit whether the 26-36.2 s test GT wavefield exhibits decay & wall-reflection standing wave."""
+def audit_test_wavefield_reflection(df_te, stereo_ref: dict[str, float]) -> dict:
+    """Compare nested fits on the same stereo points. No physical reflection estimate."""
     free_fit = fit_training_plane_wave(df_te)
     u_m = df_te["u_mm"].to_numpy(np.float64) / 1000.0
     v_m = df_te["v_mm"].to_numpy(np.float64) / 1000.0
@@ -302,7 +293,8 @@ def audit_test_wavefield_reflection(df_te, stereo_ref: dict[str, float]) -> dict
         "orig_axis_standing_RMSE_mm": sw_rmse,
         "amp_fwd_mm": amp_fwd,
         "amp_bwd_mm": amp_bwd,
-        "reflection_ratio": float(amp_bwd / max(amp_fwd, 1e-6)),
+        "fit_amplitude_ratio_only": float(amp_bwd/amp_fwd) if amp_fwd > 1e-6 else None,
+        "inversion_allowed": False,
     }
 
 
@@ -507,13 +499,9 @@ def main():
     print(f"[检验 C: 20-36.2s 虚拟测点 Hovmoller] {len(wave_frs)} 帧 ({time.time() - t_c:.1f}s)", flush=True)
     print(f"  波浪段时序 std 中位={wave_node_std:.2f} mm (vs 静水 {still_node_std:.2f} mm -> 信噪比 {wave_node_std / max(still_node_std, 1e-6):.1f}x)",
           flush=True)
-    print(f"  全段 20-36.2s: f={phys_all['f_vis_hz']:.3f} Hz, lambda={phys_all['lambda_vis_m']:.3f} m, "
-          f"c={phys_all['c_vis_m_s']:.3f} m/s, phase_R2={phys_all['phase_line_r2']:.3f}", flush=True)
-    print(f"  未标注稀标记过渡窗 20-26.0s ({n_gap_stereo_frames}/{int(sel_gap.sum())} 帧含双目点, 共 {n_gap_stereo_pts} 点): "
-          f"f={phys_gap['f_vis_hz']:.3f} Hz, lambda={phys_gap['lambda_vis_m']:.3f} m, c={phys_gap['c_vis_m_s']:.3f} m/s", flush=True)
+    for name, row in (("全段", phys_all), ("过渡窗", phys_gap), ("测试窗", phys_te)):
+        print(f"  {name}表观量（禁用于反演）", json.dumps(row, ensure_ascii=False), flush=True)
     print("  [二维中心余量筛查，各窗独立频率支持]", json.dumps(support), flush=True)
-    print(f"  测试窗 26-36.2s: f={phys_te['f_vis_hz']:.3f} Hz, lambda={phys_te['lambda_vis_m']:.3f} m, "
-          f"c={phys_te['c_vis_m_s']:.3f} m/s, phase_R2={phys_te['phase_line_r2']:.3f}", flush=True)
 
     # 5. Check B: Two opposite-phase sparse frames full 2D dense wavefield (20 mm grid)
     sub_late = ds.df_primary[(ds.df_primary["t_s"] >= 30.8) & (ds.df_primary["t_s"] <= 34.2)]

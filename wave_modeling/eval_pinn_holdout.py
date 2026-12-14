@@ -8,7 +8,8 @@ import numpy as np
 import torch
 from scipy.interpolate import RegularGridInterpolator
 
-from .field_support import SUPPORT_MM, frame_trees, payload_digest, point_distances, support_scores
+from .field_support import (SUPPORT_MM, frame_trees, interpolation_support, payload_digest,
+                            point_distances, support_scores)
 from .pinn_v2 import PINNWaveV2
 from .run_real_pinn import (FPS, PKL, checkpoint_basis, dedup_groups, file_sha256,
                             group_means, harmonic_offset, length_metrics, prepare_data_split)
@@ -90,16 +91,26 @@ def evaluate(folder, trajectories=PKL):
                 or str(field["trajectory_sha256"]) != file_sha256(trajectories)):
             raise ValueError("Unpaired model and grid")
         axes = [field[k] for k in ("xi", "zeta", "t")]
-        # Keep the whole cohort. Report extrapolation beyond the training box separately.
-        outside = np.logical_or.reduce([(q < axis[0]) | (q > axis[-1]) for q, axis in zip(queries.T, axes)])
-        grid = RegularGridInterpolator(axes, field["eta"], bounds_error=False, fill_value=None)(queries)
+        # Preserve the legacy all-query metric as an explicit extrapolation diagnostic.
         support = field["coverage_train_t"]
+        inside, corners = interpolation_support(axes, support, queries)
+        nearby = distances < SUPPORT_MM
+        valid = nearby & corners
+        interp = RegularGridInterpolator(axes, field["eta"], bounds_error=False, fill_value=None)
+        strict = interp(queries[valid])
+        grid = interp(queries)
         historical = field["coverage"]
         coverage = dict(radius_mm=SUPPORT_MM, training_fraction=float(support.mean()),
                         old_spatial_cells=int(historical.sum()),
                         unsupported_fraction_inside_old=float((~support[historical]).mean()),
-                        outside_training_box=int(outside.sum()))
+                        outside_training_box=int((~inside).sum()),
+                        nearby_outside_box=int((nearby & ~inside).sum()),
+                        nearby_unsupported_node=int((nearby & inside & ~corners).sum()),
+                        strict_points=int(valid.sum()))
     scores = {}
+    scores["grid_supported"] = dict(
+        n=len(strict), excluded=int((~valid).sum()),
+        rmse_mm=float(np.sqrt(np.mean((strict-te[valid, 2])**2))) if len(strict) else None)
     for name, pred_y in (("direct", pred), ("grid_raw", grid), ("prediction_median_removed", centered)):
         err = pred_y - te[:, 2]
         scores[name] = dict(by_distance=support_scores(distances, err),

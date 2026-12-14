@@ -32,15 +32,16 @@
 诊断图：data/trajectories/rematch_diagnostic.png
 """
 
+import json
 import os
 import pickle
 from pathlib import Path
 import tempfile
 
 if __package__:
-    from .archive_pairs import file_sha256, writer_lock
+    from .archive_pairs import file_sha256, sidecar_path, writer_lock
 else:
-    from archive_pairs import file_sha256, writer_lock
+    from archive_pairs import file_sha256, sidecar_path, writer_lock
 
 import cv2
 import numpy as np
@@ -648,6 +649,32 @@ def dy_input_hashes(left, right, calibration):
                 calibration_sha256=file_sha256(calibration))
 
 
+def match_hashes(left, right, calibration, *, hung_only, auto_plane, plane, tolerance,
+                 detections=None, descriptors=None):
+    """Bind configured options, even when two settings happen to produce identical rows."""
+    hashes = dy_input_hashes(left, right, calibration)
+    config = dict(hung_only=hung_only, auto_plane=auto_plane, plane=plane, tolerance=tolerance,
+                  continuity="sjtu50_v1" if detections is not None else None)
+    hashes["match_config_json"] = json.dumps(config, sort_keys=True, allow_nan=False)
+    modules = ["rematch_dino_v2", "rematch_rectified", "rematch_dino_common", "archive_pairs"]
+    if detections is not None:
+        modules.extend(["stereo_continuity", "detection_output"])
+        for side, path in zip(("left", "right"), detections, strict=True):
+            hashes[side + "_detections_sha256"] = file_sha256(path)
+            hashes[side + "_meta_sha256"] = file_sha256(sidecar_path(path, "_meta"))
+    if not hung_only:
+        for side, path in zip(("left", "right"), descriptors, strict=True):
+            hashes[side + "_descriptors_sha256"] = file_sha256(path)
+    for module in modules:
+        hashes[module + "_sha256"] = file_sha256(Path(__file__).with_name(module + ".py"))
+    return hashes
+
+
+def production_match_hashes(left, right, calibration, det_left, det_right):
+    return match_hashes(left, right, calibration, hung_only=True, auto_plane=True,
+                        plane=None, tolerance=None, detections=(det_left, det_right))
+
+
 def save_point_residuals(primary, residuals, source_hashes):
     """Write an optional annotation, leaving legacy trajectory schemas intact."""
     primary = Path(primary)
@@ -682,6 +709,19 @@ def load_point_residuals(primary, *, source_hashes=None):
                     or not np.isfinite(dy).all()
                     or not np.array_equal(dy, audit["dy_raw_px"] - audit["dy0_px"])):
                 raise ValueError("Invalid vertical residual annotation")
+            if "match_config_json" in audit and json.loads(str(audit["match_config_json"]))["continuity"]:
+                keep, src_frame = audit["source_keep"], audit["source_frame"]
+                src_offsets, src_dy = audit["source_offsets"], audit["source_dy_corrected_px"]
+                if (keep.dtype != bool or keep.ndim != 1 or src_offsets.shape != offsets.shape
+                        or not np.issubdtype(src_offsets.dtype, np.integer)
+                        or src_offsets[0] != 0 or src_offsets[-1] != len(keep)
+                        or np.any(np.diff(src_offsets) < 0)
+                        or src_frame.shape != keep.shape or src_dy.shape != keep.shape
+                        or audit["source_suspect_merge"].shape != keep.shape
+                        or not np.array_equal(np.r_[0, keep.cumsum()][src_offsets], offsets)
+                        or not np.array_equal(src_frame[keep], frame)
+                        or not np.array_equal(src_dy[keep], dy)):
+                    raise ValueError("Invalid stereo continuity provenance")
     for track, start, end in zip(tracks, offsets, offsets[1:]):
         if not np.array_equal(track[:, 0], frame[start:end]):
             raise ValueError("Vertical residual frames do not match trajectory")

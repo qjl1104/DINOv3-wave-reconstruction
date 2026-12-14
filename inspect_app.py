@@ -14,6 +14,7 @@ import pickle
 import subprocess
 import sys
 import time
+from zipfile import BadZipFile
 
 import cv2
 import numpy as np
@@ -26,7 +27,7 @@ sys.path.insert(0, PP_DIR)
 import __main__  # noqa: E402
 from detection_output import load_detections_pair
 from frame_identity import file_revision, stereo_frames
-from archive_pairs import load_pair, pair_is_current, sidecar_path
+from archive_pairs import load_pair, sidecar_path
 import rematch_rectified as rr  # noqa: E402
 from wave_modeling.diag_hovmoller_xcorr import peak_freq_interp
 from wave_modeling.production_paths import OUT as REAL_RUN, PKL as TRAJ3D
@@ -50,7 +51,7 @@ FIELD_NPZ = os.path.join(REAL_RUN, "final_field.npz")
 YAN_DIR = os.path.join(ROOT, "data/reference/yan2021_gauge")
 FPS = 50.0
 F_WAVE = 0.79        # 名义欧拉规则波频率 Hz
-F_WAVE_L = 0.7833    # 实测拉格朗日遭遇主频参考值 Hz
+F_WAVE_L = 0.7833    # 12 月 9 日归档拉格朗日遭遇主频，供 2D 频谱示意
 
 st.set_page_config(page_title="波浪重建工序调试台", layout="wide")
 
@@ -106,9 +107,28 @@ def _matched_tracks(path, revision, ids_revision):
     return load_pair(path, "_ids")
 
 
+MATCH_MODULES = ("rematch_dino_v2", "rematch_rectified", "rematch_dino_common", "archive_pairs",
+                 "stereo_continuity", "detection_output")
+
+
+def _production_dependencies():
+    from run_full_pipeline import DET_V3, DET_META
+    return [DET_V3["left"], DET_V3["right"], *DET_META,
+            *(os.path.join(PP_DIR, m + ".py") for m in MATCH_MODULES)]
+
+
+def matched_residuals(path, left, right, calibration):
+    """Use the same input and configuration signature as the production driver."""
+    annotation = os.path.splitext(path)[0] + "_dy.npz"
+    extra = _production_dependencies() if path == TRAJ3D else []
+    revisions = tuple(file_revision(p) for p in (path, annotation, left, right, calibration, *extra))
+    return _bound_residuals(path, left, right, calibration, revisions, tuple(extra[:2]))
+
+
 @st.cache_data
-def _bound_residuals(path, left, right, calibration, revisions):
-    hashes = rr.dy_input_hashes(left, right, calibration)
+def _bound_residuals(path, left, right, calibration, revisions, detections):
+    hashes = (rr.production_match_hashes(left, right, calibration, *detections) if detections
+              else rr.dy_input_hashes(left, right, calibration))
     return rr.load_point_residuals(path, source_hashes=hashes)[1]
 
 
@@ -334,62 +354,59 @@ def frame_player_tick(key, values, fps):
 
 
 # ---------------------------------------------------------------- 页签实现
+def production_status(steps, verify):
+    """A local receipt is meaningful only after all its upstream sources pass."""
+    blocked = None
+    for step in steps:
+        if not step.outputs:
+            continue
+        if not all(os.path.isfile(p) for p in step.outputs):
+            status = "🔴 产物不完整"
+        elif not step.receipt.is_file():
+            status = "🟠 缺少本阶段生产签名"
+        elif blocked:
+            status = f"🟠 上游 {blocked} 未通过"
+        elif not verify:
+            status = "待核对签名"
+        elif step.current():
+            status = "🟢 与当前生产配置一致"
+        else:
+            status = "🔴 输入、代码、配置或产物校验失败"
+        if not blocked and status.startswith(("🔴", "🟠")):
+            blocked = step.label.split()[0]
+        for path in step.outputs:
+            yield step.label, path, status
+
+
 def tab_overview():
+    from run_full_pipeline import production_stages
+
     st.header("全链路总览")
-    st.markdown("""每道工序的交互检视见上方页签。本页做**产物新鲜度体检**：
-若产物的修改时间早于其输入（红色），说明该环节在输入更新后未重跑，看到的图是旧数据。""")
-
-    def pp_py(*names):
-        return [os.path.join(ROOT, "particle_processing", n + ".py") for n in names]
-
-    def wm_py(*names):
-        return [os.path.join(ROOT, "wave_modeling", n + ".py") for n in names]
-
-    from run_full_pipeline import checkpoint_matches, field_matches
-
-    chain = []
-    for side, label in (("left", "左"), ("right", "右")):
-        img_dir = os.path.join(ROOT, f"data/{side}_images")
-        det = os.path.join(ROOT, f"data/detections/detections_{side}_v3.pkl")
-        meta = os.path.splitext(det)[0] + "_meta.pkl"
-        tracks = os.path.join(ROOT, f"data/trajectories/trajectories_2d_{side}_v3nf.pkl")
-        chain.extend([
-            (f"v3 检测 ({label})", det, [img_dir, *image_files()[side], CALIB, *pp_py("02c_detection_v3_localmax", "detection_output", "archive_pairs", "frame_identity")]),
-            (f"v3 检测元数据 ({label})", meta, [det]),
-            (f"2D 轨迹 ({label})", tracks, [det, meta, CALIB, *pp_py("03b_tracker_appearance")]),
-            (f"2D 轨迹 jumpcut ({label})", TRAJ2D[side], [tracks, *pp_py("clean_tracks_jumpcut")]),
-        ])
-    traj_ids = os.path.splitext(TRAJ3D)[0] + "_ids.pkl"
-    chain += [
-        ("3D 轨迹 (v3nf_hung, 生产)", TRAJ3D, [*TRAJ2D.values(), CALIB, *pp_py("rematch_dino_v2", "rematch_rectified", "rematch_dino_common", "archive_pairs")]),
-        ("3D 粒子 ID 边车", traj_ids, [TRAJ3D]),
-        ("逐点纵向残差", os.path.splitext(TRAJ3D)[0] + "_dy.npz", [TRAJ3D, *TRAJ2D.values(), CALIB]),
-        ("PINN 模型 (learn_c=True)", PINN_PT, [TRAJ3D, traj_ids, *wm_py("pinn_v2", "run_real_pinn", "diag_hovmoller_xcorr")]),
-        ("最终场 npz", FIELD_NPZ, [PINN_PT, TRAJ3D, *wm_py("final_visualize", "diag_hovmoller_xcorr")]),
-        ("最终成果图", os.path.join(REAL_RUN, "final_result.png"), [PINN_PT, TRAJ3D, *wm_py("final_visualize", "diag_hovmoller_xcorr")]),
-        ("工序画廊 stage4", os.path.join(ROOT, "data/visualization/stage4_matches.png"), [TRAJ3D, *pp_py("stage_gallery")]),
-        ("工序画廊 stage5", os.path.join(ROOT, "data/visualization/stage5_pointcloud.png"), [TRAJ3D, PINN_PT, *pp_py("stage_gallery")]),
-    ]
+    st.markdown("本页读取默认生产目录。独立实验目录中的轨迹、权重和波场不会自动切换到本页。")
+    st.caption("运行校验会读取两侧原图指纹、生成参数、代码及输出文件，并检查上游各阶段。"
+               "缺少签名的历史文件仍可查看，生产入口将重新计算。")
+    verify = st.button("核对全部生产签名")
     rows = []
-    for name, path, deps in chain:
-        if not os.path.exists(path):
-            rows.append((name, "缺失", "-", "-"))
+    for label, path, status in production_status(production_stages(), verify):
+        name = os.path.basename(path)
+        if not os.path.isfile(path):
+            rows.append((name, "缺失", "-", status))
             continue
         mt = os.path.getmtime(path)
-        issues = [os.path.basename(d) for d in deps if not os.path.exists(d) or os.path.getmtime(d) > mt]
-        detail = ", ".join(issues[:5]) + (f" 等 {len(issues)} 项" if len(issues) > 5 else "")
-        status = "🔴 输入缺失或已更新 (" + detail + ")" if issues else "🟢 与所列输入一致"
-        for suffix in ("_meta", "_ids"):
-            if path.endswith(suffix + ".pkl") and not pair_is_current(deps[0], suffix):
-                status = "🔴 主文件与边车内容不匹配"
-        if path == PINN_PT and status.startswith("🟢") and os.path.isfile(TRAJ3D):
-            if not checkpoint_matches(PINN_PT, TRAJ3D):
-                status = "🔴 权重缺少生产训练配置或与当前轨迹不匹配"
-        if path == FIELD_NPZ and status.startswith("🟢") and os.path.isfile(PINN_PT) and os.path.isfile(TRAJ3D):
-            if not field_matches(FIELD_NPZ, PINN_PT, TRAJ3D):
-                status = "🔴 场文件的滤波版本、有效时窗或输入指纹不匹配"
-        rows.append((name, time.strftime("%m-%d %H:%M", time.localtime(mt)),
+        rows.append((label.split()[0]+" "+name, time.strftime("%m-%d %H:%M", time.localtime(mt)),
                      f"{os.path.getsize(path) / 1e6:.1f} MB", status))
+    for name in ("stage4_matches.png", "stage5_pointcloud.png"):
+        path = os.path.join(ROOT, "data/visualization", name)
+        deps = [TRAJ3D, os.path.join(PP_DIR, "stage_gallery.py")]
+        if name.startswith("stage5"):
+            deps.append(PINN_PT)
+        if os.path.isfile(path):
+            mt = os.path.getmtime(path)
+            old = any(not os.path.isfile(d) or os.path.getmtime(d) > mt for d in deps)
+            rows.append((name, time.strftime("%m-%d %H:%M", time.localtime(mt)),
+                         f"{os.path.getsize(path) / 1e6:.1f} MB", "画廊输入缺失或更新" if old else "画廊仅核对时间"))
+        else:
+            rows.append((name, "缺失", "-", "可选画廊"))
     st.table({"产物": [r[0] for r in rows], "修改时间": [r[1] for r in rows],
               "大小": [r[2] for r in rows], "状态": [r[3] for r in rows]})
 
@@ -397,6 +414,9 @@ def tab_overview():
     try:
         trajs = load_traj3d()
         n_pts = sum(len(t) for t in trajs)
+        eligible = [t for t in trajs if len(t) >= 30]
+        st.caption(f"默认轨迹 SHA-256 前 12 位为 {file_sha256(TRAJ3D)[:12]}。"
+                   f"其中至少观测 30 次的有 {len(eligible)} 段，共 {sum(map(len, eligible))} 点。")
         fr_all = np.concatenate([t[:, 0] for t in trajs if len(t)])
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("3D 轨迹段数", len(trajs))
@@ -598,8 +618,8 @@ def tab_tracks2d():
     fig.update_xaxes(title_text="f (Hz)", row=1, col=2)
     fig.update_layout(height=350, showlegend=False)
     st.plotly_chart(fig, width='stretch')
-    st.caption(f"FFT 主峰 {f_pk:.4f} Hz（拉格朗日遭遇频率参考 {F_WAVE_L} Hz，欧拉名义 {F_WAVE} Hz）。"
-               "主峰对准=轨迹跟住了同一枚标识物的波动。")
+    st.caption(f"二维像素 FFT 主峰 {f_pk:.4f} Hz（12 月 9 日遭遇频率 {F_WAVE_L} Hz，欧拉名义 {F_WAVE} Hz）。"
+               "仅作频谱诊断。峰值接近不能证明标记身份连续，三维测速另用连续频率谐波拟合。")
 
     st.markdown("Patch 抽查（沿轨迹寿命等距 8 帧，肉眼确认是否同一泡沫）")
     cols = st.columns(8)
@@ -668,8 +688,7 @@ def tab_matching():
             annotation = os.path.splitext(path)[0] + "_dy.npz"
             if os.path.exists(annotation):
                 left, right = [trajectory2d_path(s, var_2d) for s in ("left", "right")]
-                revisions = tuple(file_revision(p) for p in (path, annotation, left, right, CALIB))
-                residuals = _bound_residuals(path, left, right, CALIB, revisions)
+                residuals = matched_residuals(path, left, right, CALIB)
                 corrected = np.concatenate([dy[t[:, 0] == frame] for dy, t in zip(residuals, trajs)])
             else:
                 st.caption("旧档没有逐点纵差文件，可按 ID 回查，无法核验当时的 2D 文件指纹。")
@@ -678,8 +697,8 @@ def tab_matching():
             if hit.any():
                 pl, pr = obs[hit, 0], obs[hit, 1]
         except FileNotFoundError:
-            st.warning("源 2D 轨迹缺失")
-        except (ValueError, KeyError, OSError, EOFError) as exc:
+            st.warning("源轨迹、检测或标定文件缺失，仅展示重投影。")
+        except (ValueError, KeyError, OSError, IndexError, TypeError, EOFError, BadZipFile) as exc:
             st.warning(f"无法确认匹配来源，仅展示重投影。{exc}")
     st.caption(f"按原始粒子 ID 与帧号回查双侧观测，覆盖 {hit.sum()}/{len(hit)}（{hit.mean():.1%}）。缺测或不唯一的点不参与统计。")
 
@@ -839,15 +858,20 @@ def tab_pointcloud():
 
 
 def tab_judge():
-    st.header("⑥ 互谱相位裁判")
-    st.markdown("由轨迹对在重叠窗口内的平均位置和互谱相位估计波数与方向。结合漂移，Hilbert 和 Doppler 分别给出欧拉频率 "
-                "`0.7898 Hz` 和 `0.7896 Hz`，两者满足同一关系 `c_E = c_L + U`。用训练段互谱初始化，在同批轨迹上拟合平面波得 "
-                "`0.7895 Hz`。外部浪高仪主频为 `0.78994 Hz`。三阶深水 Stokes 理论相速为 **1997 mm/s**，"
-                "线性深水理论 **1977 mm/s**（当前生产基线 `c_E = 1996 mm/s`，与三阶 Stokes 在标定尺度系统误差 ~0.4% 内吻合）。")
+    st.header("⑥ 规则波相位测速")
+    st.markdown("在实测时刻连续拟合谐波，联合估计水平轨道运动与线性漂移。"
+                "由公共频率下的相位差和重叠中点的轨道中心间距估计波数与方向，再按 `c_E = c_L + U` 换算到欧拉系。"
+                "频率、相位展开或逐簇删除后的慢度分辨率未通过检查时，不报告相速。"
+                "99% 是慢度筛查的参考水平，另列 95% 判定供比较。置信区间需单独重采样。"
+                "外部浪高仪主频 `0.78994 Hz` 仅供统计对照。")
 
-    st.subheader("泡沫影响与版本演进对比（eval_tracks 同一杆秤）")
+    st.subheader("历史结果与当前磁盘产物")
     # 生产行计数与 PINN R² 直接由当前磁盘产物现算，避免与磁盘脱节
-    _prod = load_traj3d("v3nf_hung")
+    try:
+        _prod = load_traj3d("v3nf_hung")
+    except FileNotFoundError:
+        st.warning("生产 3D 轨迹尚未生成。")
+        return
     _n30 = sum(1 for x in _prod if len(x) >= 30)
     _npts = sum(len(x) for x in _prod if len(x) >= 30)
     _n100 = sum(1 for x in _prod if len(x) >= 100)
@@ -896,8 +920,9 @@ def tab_judge():
     if previous and previous[0] == eval_key:
         st.code(previous[1])
 
-    for img_name, cap in [("diag_hovmoller.png", "Hovmöller 分箱占用 + PINN 场对比（应见对角传播条纹）"),
-                          ("diag_xcorr.png", "互谱相位法测 c（两遍及 bootstrap CI）")]:
+    st.caption("下列图片来自生产目录的独立诊断，可能早于本次重算。所选数据集的相速以 eval_tracks 实跑输出为准。")
+    for img_name, cap in [("diag_hovmoller.png", "Hovmöller 分箱占用与 PINN 场对比"),
+                          ("diag_xcorr.png", "轨迹、展开时滞与频率分布")]:
         p = os.path.join(REAL_RUN, img_name)
         if os.path.exists(p):
             st.image(p, caption=cap, width='stretch')
@@ -1013,7 +1038,7 @@ def tab_reference():
         "造波理论值": ["40.0", "0.79", "2.51157", "2.5017"],
         "浪高仪 50s(严)": ["40.09988", "0.78994", "2.51119", "-"],
         "严志勇双目 2959 帧": ["40.45338 ± 0.53", "0.782175", "2.46206 ± 0.03", "-"],
-        "本项目目标": ["≈40（12 月 9 日定稿中心 39.2）", "0.79（实测欧拉 0.7898）", "-", "≈2.53（三阶 Stokes）"],
+        "本项目目标": ["≈40（12 月 9 日定稿中心 39.2）", "0.79（12 月 9 日定稿 0.7898）", "-", "≈2.53（三阶 Stokes）"],
     })
     st.caption("来源：yan2021_reference_values.json。误差基准（严 vs 浪高仪）：波幅 0.88% / 波数 1.96% / 频率 0.98%。")
 
@@ -1022,7 +1047,7 @@ def tab_reference():
 def main():
     st.title("🌊 波浪重建全链路工序调试台")
     tabs = st.tabs(["总览", "①预处理/矫正", "②检测", "③2D跟踪", "④跨相机匹配",
-                    "⑤3D点云", "⑥互谱裁判", "⑦PINN重建", "⑧基准对比"])
+                    "⑤3D点云", "⑥相位测速", "⑦PINN重建", "⑧基准对比"])
     with tabs[0]:
         tab_overview()
     with tabs[1]:

@@ -307,7 +307,12 @@ def render_fig2_forliu(extractor: StreamingDinoExtractor) -> Path:
     sx, sy = nw / ds.w0, nh / ds.h0
 
     # Same group split as Scenario B (seed=42, nominal 25% test and 10% training groups)
-    setting = next(s for s in ds.sparse_splits(42) if s.fraction == 0.10)
+    # Older published tables include singletons. Do not mix their scores with
+    # the new two-observation geometry in the same figure.
+    legacy = "min_center_observations" not in sp_df
+    if not legacy and not sp_df.min_center_observations.eq(2).all():
+        raise BenchmarkInputError("Inconsistent ForLiu centering conventions.")
+    setting = next(s for s in ds.sparse_splits(42, legacy_singletons=legacy) if s.fraction == 0.10)
     df_tr10, df_te = setting.train, setting.test
 
     # Select the supported frame closest to the window midpoint, without reading test heights.
@@ -515,10 +520,11 @@ def sjtu_cache_paths(directory: Path) -> tuple[Path, Path]:
     return cache, checkpoint
 
 
-def render_fig3_sjtu(extractor: StreamingDinoExtractor, pkl_path: Path = DEFAULT_SJTU_PKL) -> Path:
+def render_fig3_sjtu(extractor: StreamingDinoExtractor, pkl_path: Path = DEFAULT_SJTU_PKL, *, legacy_temporal_targets=False) -> Path:
     t0 = time.time()
     print("\n[Fig 3] Rendering SJTU 80%->20% temporal extrapolation vs PINN figure...", flush=True)
-    ds = SJTURegularAdapter(pkl_path=pkl_path, train_frac=0.8, train_frame_step=5, test_frame_step=2)
+    ds = SJTURegularAdapter(pkl_path=pkl_path, train_frac=0.8, train_frame_step=5, test_frame_step=2,
+                            legacy_temporal_targets=legacy_temporal_targets)
     nh, nw = compute_aligned_size(ds.h0, ds.w0, SJTU_RIGHT_MASK.scale)
     sx, sy = nw / ds.w0, nh / ds.h0
 
@@ -589,40 +595,36 @@ def render_fig3_sjtu(extractor: StreamingDinoExtractor, pkl_path: Path = DEFAULT
     ext = [grid_spec.u_axis_mm[0], grid_spec.u_axis_mm[-1], grid_spec.v_axis_mm[0], grid_spec.v_axis_mm[-1]]
     vmax = 48.0
 
-    # Virtual center wave gauge time series over last 20% (t = 16.0 - 19.9s)
+    # Median of the available stereo targets in a central disk. Empty frames
+    # remain gaps and are never interpolated into a gauge record.
     uc, vc = float(np.median(u_te)), float(np.median(v_te))
     rad = np.hypot(u_te - uc, v_te - vc)
     in_gauge = rad <= 160.0
     ts_rows = []
     for fr in np.sort(np.unique(fr_te)):
         mg = in_gauge & (fr_te == fr)
-        if mg.sum() >= 3:
-            ts_rows.append((
-                fr / 50.0,
-                float(np.median(y_te[mg])),
-                float(np.median(p_mlp[mg])),
-                float(np.median(p_causal[mg])),
-                float(np.median(p_pinn[mg])),
-                float(np.median(p_msk[mg])),
-            ))
+        series = (y_te, p_mlp, p_causal, p_pinn, p_msk)
+        values = [float(np.median(a[mg])) for a in series] if mg.sum() >= 3 else [np.nan]*len(series)
+        ts_rows.append((fr / 50.0, *values))
     ts_arr = np.asarray(ts_rows)
 
     m_pinn = compute_metrics(p_pinn, y_te)
     m_pix = compute_metrics(p_pix, y_te)
     m_msk = compute_metrics(p_msk, y_te)
     m_causal = compute_metrics(p_causal, y_te)
+    m_ridge = compute_metrics(p_ridge, y_te)
     m_mlp = compute_metrics(p_mlp, y_te)
     m_wt = compute_metrics(p_wt, y_te)
 
-    fig = plt.figure(figsize=(15.4, 8.7))
-    gs = fig.add_gridspec(2, 6, height_ratios=[1.12, 1.0], hspace=0.38, wspace=0.38)
+    fig = plt.figure(figsize=(16.2, 8.7))
+    gs = fig.add_gridspec(2, 6, height_ratios=[1.12, 1.0], hspace=0.38, wspace=0.53)
 
     # (a) Right view dynamic Delta-BG
     ax0 = fig.add_subplot(gs[0, 0:2])
     rgb_r = np.stack([rep_delta_r, rep_delta_r, rep_delta_r], axis=-1)
     rgb_r[rep_mask_r] = np.array([215, 190, 125], dtype=np.uint8)
     ax0.imshow(rgb_r)
-    ax0.set_title(f"(a) SJTU Right-View Delta-BG (t={rep_t:.2f}s)\nFoam Mask ({rep_mask_r.mean():.1%}) -> Neutral Gray")
+    ax0.set_title(f"(a) Right view at {rep_t:.2f} s\nBackground difference · mask in gold ({rep_mask_r.mean():.1%})")
     ax0.set_xticks([])
     ax0.set_yticks([])
 
@@ -630,11 +632,11 @@ def render_fig3_sjtu(extractor: StreamingDinoExtractor, pkl_path: Path = DEFAULT
     ax1 = fig.add_subplot(gs[0, 2:4])
     im1 = ax1.imshow(field_2d, origin="lower", cmap="RdBu_r", vmin=-vmax, vmax=vmax, extent=ext, aspect="auto")
     ax1.scatter(u_te[m_rep], v_te[m_rep], c=y_te[m_rep], cmap="RdBu_r", vmin=-vmax, vmax=vmax,
-                s=22, edgecolors="k", linewidths=0.55, zorder=5, label=f"Stereo 3D GT ({int(m_rep.sum())} pts)")
+                s=22, edgecolors="k", linewidths=0.55, zorder=5, label=f"Stereo targets ({int(m_rep.sum())} points)")
     r_rep_dino = compute_metrics(p_mlp[m_rep], y_te[m_rep])["RMSE"]
     ax1.set_xlim(ext[0], ext[1])
     ax1.set_ylim(ext[2], ext[3])
-    ax1.set_title(f"(b) DINOv3 Visual Recon (t={rep_t:.2f}s)\nFrame RMSE={r_rep_dino:.2f}mm (vs GT Circles)")
+    ax1.set_title(f"(b) DINOv3 with test images\nMarker query RMSE {r_rep_dino:.2f} mm")
     ax1.set_xlabel("u (mm)")
     ax1.set_ylabel("v (mm)")
     ax1.legend(loc="lower right", fontsize=7.4, framealpha=0.88)
@@ -642,14 +644,14 @@ def render_fig3_sjtu(extractor: StreamingDinoExtractor, pkl_path: Path = DEFAULT
     # (c) PINN blind coordinate extrapolation on exact same future frame (phase-collapsed)
     ax2 = fig.add_subplot(gs[0, 4:6])
     ax2.scatter(u_te[m_rep], v_te[m_rep], c=p_pinn[m_rep], cmap="RdBu_r", vmin=-vmax, vmax=vmax,
-                s=34, edgecolors="none", label="PINN Blind Pred")
+                s=34, edgecolors="none", label="PINN prediction")
     ax2.scatter(u_te[m_rep][::4], v_te[m_rep][::4], c=y_te[m_rep][::4], cmap="RdBu_r", vmin=-vmax, vmax=vmax,
-                s=40, edgecolors="k", linewidths=0.9, label="Stereo GT (every 4th)")
+                s=40, edgecolors="k", linewidths=0.9, label="Every fourth stereo target")
     r_rep_pinn = compute_metrics(p_pinn[m_rep], y_te[m_rep])["RMSE"]
     ax2.set_xlim(ext[0], ext[1])
     ax2.set_ylim(ext[2], ext[3])
     ax2.set_yticklabels([])
-    ax2.set_title(f"(c) PINNWaveV2 Blind Extrap (t={rep_t:.2f}s)\nNo Future Images (Frame RMSE={r_rep_pinn:.1f}mm)")
+    ax2.set_title(f"(c) PINN without test images\nMarker query RMSE {r_rep_pinn:.1f} mm")
     ax2.set_xlabel("u (mm)")
     ax2.legend(loc="lower right", fontsize=7.4, framealpha=0.88)
     cb12 = fig.colorbar(im1, ax=[ax1, ax2], fraction=0.024, pad=0.02)
@@ -657,16 +659,18 @@ def render_fig3_sjtu(extractor: StreamingDinoExtractor, pkl_path: Path = DEFAULT
 
     # (d) Virtual center-gauge time series across guard-banded last 20% (fr 804-994)
     ax3 = fig.add_subplot(gs[1, 0:4])
-    ax3.plot(ts_arr[:, 0], ts_arr[:, 1], "k-", lw=2.2, label="Stereo 3D GT (center virtual gauge)")
-    ax3.plot(ts_arr[:, 0], ts_arr[:, 2], "#d62728", lw=1.7, label=f"DINOv3 ResMLP (3f: {m_mlp['RMSE']:.2f}mm, $R^2$={m_mlp['R2']:.3f})")
-    ax3.plot(ts_arr[:, 0], ts_arr[:, 3], "#ff7f0e", ls="--", lw=1.4, label=f"DINOv3 Ridge (2f_causal: {m_causal['RMSE']:.2f}mm, $R^2$={m_causal['R2']:.3f})")
-    ax3.plot(ts_arr[:, 0], ts_arr[:, 4], "#9467bd", ls="-.", lw=1.6, label=f"PINN Blind Extrap ({m_pinn['RMSE']:.2f}mm, $R^2$={m_pinn['R2']:.2f})")
-    ax3.plot(ts_arr[:, 0], ts_arr[:, 5], "#7f7f7f", ls=":", lw=1.3, label=f"MASK_ONLY 3f ({m_msk['RMSE']:.2f}mm, leak ceil)")
+    ax3.plot(ts_arr[:, 0], ts_arr[:, 1], "k-", lw=2.2, label="Stereo targets")
+    ax3.plot(ts_arr[:, 0], ts_arr[:, 2], "#d62728", lw=1.7, label="DINOv3 ResMLP · 3 frames")
+    ax3.plot(ts_arr[:, 0], ts_arr[:, 3], "#ff7f0e", ls="--", lw=1.4, label="DINOv3 Ridge · 2 frames")
+    ax3.plot(ts_arr[:, 0], ts_arr[:, 4], "#9467bd", ls="-.", lw=1.6, label="PINN extrapolation")
+    ax3.plot(ts_arr[:, 0], ts_arr[:, 5], "#7f7f7f", ls=":", lw=1.3, label="Mask only · 3 frames")
     ax3.axvline(rep_t, color="#1f77b4", ls=":", lw=1.2, alpha=0.8)
-    ax3.set_ylim(-50, 72)
-    ax3.set_xlabel(f"t (s)  [Guard-Banded Unseen Last 20% Window: fr {fr_te.min()}-{fr_te.max()}]")
-    ax3.set_ylabel(r"Center Surface $\eta$ (mm)")
-    ax3.set_title("(d) Unseen Last-20% Time Series: Visual Reconstruction vs. Blind PINN Extrapolation")
+    lower = min(-50., 10. * np.floor(np.nanmin(ts_arr[:, 1:], initial=-50.) / 10.))
+    upper = max(72., 10. * np.ceil(np.nanmax(ts_arr[:, 1:], initial=50.) / 10.) + 22.)
+    ax3.set_ylim(lower, upper)
+    ax3.set_xlabel(f"Time (s) · frames {fr_te.min()}–{fr_te.max()}")
+    ax3.set_ylabel("Relative elevation (mm)")
+    ax3.set_title("(d) Median within 160 mm of the center · at least three markers per frame")
     ax3.grid(alpha=0.3)
     ax3.legend(loc="upper right", ncol=2, fontsize=7.2, framealpha=0.92)
 
@@ -674,29 +678,33 @@ def render_fig3_sjtu(extractor: StreamingDinoExtractor, pkl_path: Path = DEFAULT
     ax4 = fig.add_subplot(gs[1, 4:6])
     bars = [
         ("PINN\n(Blind)", m_pinn["RMSE"], m_pinn["R2"], "#9467bd"),
-        ("Archive\nTestWT" if archived else "TestWT\n(Perm)", m_wt["RMSE"], m_wt["R2"], "#bdbdbd"),
         ("Pixel\nDelta", m_pix["RMSE"], m_pix["R2"], "#2ca02c"),
-        ("MASK\nONLY 3f", m_msk["RMSE"], m_msk["R2"], "#7f7f7f"),
-        ("DINO\nCausal 2f", m_causal["RMSE"], m_causal["R2"], "#ff7f0e"),
-        ("DINO\nResMLP", m_mlp["RMSE"], m_mlp["R2"], "#d62728"),
+        ("Mask\nonly 3f", m_msk["RMSE"], m_msk["R2"], "#7f7f7f"),
+        ("Ridge 3f\narchive" if archived else "Ridge 3f\nshuffled", m_wt["RMSE"], m_wt["R2"], "#bdbdbd"),
+        ("Ridge 3f\naligned", m_ridge["RMSE"], m_ridge["R2"], "#1f77b4"),
+        ("Ridge 2f\ncausal", m_causal["RMSE"], m_causal["R2"], "#ff7f0e"),
+        ("ResMLP\n3 frames", m_mlp["RMSE"], m_mlp["R2"], "#d62728"),
     ]
     xs = np.arange(len(bars))
     rmses = [b[1] for b in bars]
     cols = [b[3] for b in bars]
     ax4.bar(xs, rmses, color=cols, width=0.62, edgecolor="k", linewidth=0.6)
     for i, (_, rm, r2, _) in enumerate(bars):
-        ax4.text(i, rm + 1.0, f"{rm:.1f}\n({r2:+.2f})", ha="center", va="bottom", fontsize=7.2, fontweight="bold")
+        ax4.text(i, rm + 1.0, f"{rm:.2f}\n({r2:+.2f})", ha="center", va="bottom", fontsize=7.2, fontweight="bold")
     ax4.set_xticks(xs)
     ax4.set_xticklabels([b[0] for b in bars], fontsize=7.4)
     ax4.set_ylim(0, max(rmses) * 1.24)
     ax4.set_ylabel("Last 20% RMSE (mm)")
-    ax4.set_title(f"(e) Guard-Banded Eval (N={len(y_te):,})\nTop: RMSE (mm) & ($R^2$)")
+    ax4.set_title(f"(e) All {len(y_te):,} marker queries\nRMSE in mm and $R^2$ in parentheses")
     ax4.grid(axis="y", alpha=0.3)
 
+    reference = "Legacy pooled offsets" if legacy_temporal_targets else "Training-period offsets only"
     fig.suptitle(
-        "SJTU Regular Wave (Guard-Banded Last 20%): Right-View Reconstruction vs. Blind PINN Extrapolation",
+        f"SJTU regular wave  ·  Final 20% of the recording  ·  {reference}",
         fontsize=12.1, fontweight="bold", y=0.985,
     )
+    fig.text(.5, .018, "The image models see the marked scene during testing. Marker geometry can supply height cues. "
+             "Scores refer to stereo targets at marker locations.", ha="center", fontsize=9)
     out_path = OUT_DIR / "fig3_sjtu_temporal_extrap.png"
     fig.savefig(out_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
@@ -708,7 +716,7 @@ def render_fig3_sjtu(extractor: StreamingDinoExtractor, pkl_path: Path = DEFAULT
 # Figure 4: Three-Dataset Anti-Leakage Benchmark Ladder
 # =====================================================================
 
-def render_fig4_overview(pkl_path: Path = DEFAULT_SJTU_PKL) -> Path:
+def render_fig4_overview(pkl_path: Path = DEFAULT_SJTU_PKL, *, legacy_temporal_targets=False) -> Path:
     t0 = time.time()
     print("\n[Fig 4] Rendering three-dataset anti-leakage overview figure...", flush=True)
     run_command = (f'.venv_fs/Scripts/python.exe -m wave_modeling.visual_wave.run_benchmarks '
@@ -759,7 +767,8 @@ def render_fig4_overview(pkl_path: Path = DEFAULT_SJTU_PKL) -> Path:
     # Panel 3: SJTU Right View (Guard-Banded 80% -> 20% vs Blind PINN)
     abl_path = OUT_DIR / "decoder_ablation.csv"
     abl = pd.read_csv(abl_path) if abl_path.exists() else pd.DataFrame(columns=["dataset", "decoder"])
-    ds = SJTURegularAdapter(pkl_path=pkl_path, train_frac=0.8, train_frame_step=5, test_frame_step=2)
+    ds = SJTURegularAdapter(pkl_path=pkl_path, train_frac=0.8, train_frame_step=5, test_frame_step=2,
+                            legacy_temporal_targets=legacy_temporal_targets)
     sj_ablation = abl[(abl["dataset"] == "SJTU_Temporal80_20") & (abl["decoder"] == "D2b_PCAResMLP_Huber")]
     sj_summary = df[df["dataset"] == "SJTU_Temporal80_20"]
     full_rows = pd.concat([sj_summary, sj_ablation], ignore_index=True)
@@ -838,6 +847,8 @@ def main() -> None:
     parser.add_argument("--figures", type=int, choices=(1, 2, 3, 4), nargs="+",
                         help="Specific figures required. By default render each available figure.")
     parser.add_argument("--sjtu-pkl", type=Path, default=DEFAULT_SJTU_PKL)
+    parser.add_argument("--legacy-temporal-targets", action="store_true",
+                        help="For replaying archived mixed-origin predictions only")
     parser.add_argument("--out-dir", type=Path, help="Override the trajectory-specific output directory.")
     args = parser.parse_args()
     OUT_DIR = benchmark_output_dir(args.sjtu_pkl, args.out_dir)
@@ -871,9 +882,9 @@ def main() -> None:
     for number in figures:
         try:
             if number == 4:
-                render_fig4_overview(args.sjtu_pkl)
+                render_fig4_overview(args.sjtu_pkl, legacy_temporal_targets=args.legacy_temporal_targets)
             elif number == 3:
-                render_fig3_sjtu(extractor, args.sjtu_pkl)
+                render_fig3_sjtu(extractor, args.sjtu_pkl, legacy_temporal_targets=args.legacy_temporal_targets)
             else:
                 render[number](extractor)
         except BenchmarkInputError as exc:

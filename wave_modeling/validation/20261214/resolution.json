@@ -1,0 +1,253 @@
+{
+  "phase_sha256": "45492184fa072784f7671f2f56e58b29faba0776039f215fef8532f3eb3bf25e",
+  "script_sha256": "488d42cc40bc24d6c64ce651b82474a7e9cb27dcd44f8e3bce2e77cae2602405",
+  "fps": 50.0,
+  "amplitude_mm": 40.0,
+  "spacing_mm": 500.0,
+  "direction": [
+    0.8,
+    0.6
+  ],
+  "cases": [
+    {
+      "frames": 110,
+      "hz": 0.79,
+      "wavelength_mm": 3164.5569620253164,
+      "side": 3,
+      "sigma_mm": 1.0,
+      "ar1": 0.0,
+      "missing": 0.0,
+      "first_seed": 0,
+      "trial_count": 100,
+      "held_out": false,
+      "95": {
+        "false_positive": 1,
+        "detected": 100
+      },
+      "99": {
+        "false_positive": 0,
+        "detected": 100
+      }
+    },
+    {
+      "frames": 1000,
+      "hz": 0.79,
+      "wavelength_mm": 3164.5569620253164,
+      "side": 3,
+      "sigma_mm": 1.0,
+      "ar1": 0.0,
+      "missing": 0.0,
+      "first_seed": 0,
+      "trial_count": 100,
+      "held_out": false,
+      "95": {
+        "false_positive": 3,
+        "detected": 100
+      },
+      "99": {
+        "false_positive": 1,
+        "detected": 100
+      }
+    },
+    {
+      "frames": 110,
+      "hz": 0.79,
+      "wavelength_mm": 3164.5569620253164,
+      "side": 3,
+      "sigma_mm": 1.0,
+      "ar1": 0.0,
+      "missing": 0.0,
+      "first_seed": 10000,
+      "trial_count": 100,
+      "held_out": false,
+      "95": {
+        "false_positive": 2,
+        "detected": 100
+      },
+      "99": {
+        "false_positive": 0,
+        "detected": 100
+      }
+    },
+    {
+      "frames": 1000,
+      "hz": 0.79,
+      "wavelength_mm": 3164.5569620253164,
+      "side": 3,
+      "sigma_mm": 1.0,
+      "ar1": 0.0,
+      "missing": 0.0,
+      "first_seed": 11000,
+      "trial_count": 100,
+      "held_out": false,
+      "95": {
+        "false_positive": 4,
+        "detected": 100
+      },
+      "99": {
+        "false_positive": 1,
+        "detected": 100
+      }
+    },
+    {
+      "frames": 120,
+      "hz": 0.67,
+      "wavelength_mm": 3200.0,
+      "side": 3,
+      "sigma_mm": 2.0,
+      "ar1": 0.65,
+      "missing": 0.15,
+      "first_seed": 12000,
+      "trial_count": 100,
+      "held_out": false,
+      "95": {
+        "false_positive": 1,
+        "detected": 100
+      },
+      "99": {
+        "false_positive": 1,
+        "detected": 100
+      }
+    },
+    {
+      "frames": 166,
+      "hz": 1.04,
+      "wavelength_mm": 2350.0,
+      "side": 4,
+      "sigma_mm": 3.0,
+      "ar1": 0.4,
+      "missing": 0.25,
+      "first_seed": 13000,
+      "trial_count": 100,
+      "held_out": false,
+      "95": {
+        "false_positive": 2,
+        "detected": 100
+      },
+      "99": {
+        "false_positive": 1,
+        "detected": 100
+      }
+    },
+    {
+      "frames": 110,
+      "hz": 0.84,
+      "wavelength_mm": 2600.0,
+      "side": 2,
+      "sigma_mm": 2.0,
+      "ar1": 0.4,
+      "missing": 0.05,
+      "first_seed": 14000,
+      "trial_count": 100,
+      "held_out": false,
+      "95": {
+        "false_positive": 3,
+        "detected": 100
+      },
+      "99": {
+        "false_positive": 1,
+        "detected": 54
+      }
+    },
+    {
+      "frames": 110,
+      "hz": 0.79,
+      "wavelength_mm": 3164.5569620253164,
+      "side": 3,
+      "sigma_mm": 1.0,
+      "ar1": 0.0,
+      "missing": 0.0,
+      "first_seed": 20000,
+      "trial_count": 100,
+      "held_out": true,
+      "95": {
+        "false_positive": 0,
+        "detected": 100
+      },
+      "99": {
+        "false_positive": 0,
+        "detected": 100
+      }
+    },
+    {
+      "frames": 1000,
+      "hz": 0.79,
+      "wavelength_mm": 3164.5569620253164,
+      "side": 3,
+      "sigma_mm": 1.0,
+      "ar1": 0.0,
+      "missing": 0.0,
+      "first_seed": 21000,
+      "trial_count": 100,
+      "held_out": true,
+      "95": {
+        "false_positive": 2,
+        "detected": 100
+      },
+      "99": {
+        "false_positive": 0,
+        "detected": 100
+      }
+    },
+    {
+      "frames": 120,
+      "hz": 0.67,
+      "wavelength_mm": 3200.0,
+      "side": 3,
+      "sigma_mm": 2.0,
+      "ar1": 0.65,
+      "missing": 0.15,
+      "first_seed": 22000,
+      "trial_count": 100,
+      "held_out": true,
+      "95": {
+        "false_positive": 0,
+        "detected": 100
+      },
+      "99": {
+        "false_positive": 0,
+        "detected": 100
+      }
+    },
+    {
+      "frames": 166,
+      "hz": 1.04,
+      "wavelength_mm": 2350.0,
+      "side": 4,
+      "sigma_mm": 3.0,
+      "ar1": 0.4,
+      "missing": 0.25,
+      "first_seed": 23000,
+      "trial_count": 100,
+      "held_out": true,
+      "95": {
+        "false_positive": 1,
+        "detected": 100
+      },
+      "99": {
+        "false_positive": 0,
+        "detected": 100
+      }
+    },
+    {
+      "frames": 110,
+      "hz": 0.84,
+      "wavelength_mm": 2600.0,
+      "side": 2,
+      "sigma_mm": 2.0,
+      "ar1": 0.4,
+      "missing": 0.05,
+      "first_seed": 24000,
+      "trial_count": 100,
+      "held_out": true,
+      "95": {
+        "false_positive": 3,
+        "detected": 100
+      },
+      "99": {
+        "false_positive": 0,
+        "detected": 48
+      }
+    }
+  ]
+}

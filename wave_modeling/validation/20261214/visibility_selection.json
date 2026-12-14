@@ -1,0 +1,312 @@
+{
+  "source_sha256": "af67af2b2a92dcf9356f051fbe3bd2a1466ef1c8eebd36f72745ad16a2278253",
+  "selected_ids_sha256": "569afeebfe35ed4b62979e920cb325f1806cedbd01e1399c20ef32ca0f682643",
+  "selection_sidecar_sha256": "1496dd49e3da5430889b23952bd97e802a1ed852f184b3f7e0f7e2d87bd9fa1a",
+  "fingerprints": {
+    "trajectory_sha256": "85be568ff9064f2fd5ecb2d9ffd32f879642643692e114e847d7e724563234c5",
+    "left_sha256": "54a123ceef7f17d2a819d6329499c3f4baa2e6613df7286b11cc30547f08d747",
+    "right_sha256": "f741d14625d87e93892ad4f3276196d80e9b58ef32efa1c23d3da9258309ae36",
+    "calibration_sha256": "bca2887ef026f37d64d3f383a2ba328765cbf6b3d90666edc47e74b3a67e0982",
+    "left_detections_sha256": "687bbd960fc713fb02b3ff64db6281ce4d0ef96757a6941f5772330a314a684f",
+    "left_meta_sha256": "755dbe827ac1e7a8d79e22cf2f97beafca92e488464dd580720e3a93c6427fab",
+    "right_detections_sha256": "c66d2b217a8157a4bb83227c88ee1701b08c53427e882ef8a852bef7f60a5470",
+    "right_meta_sha256": "387665070686c583c693f6f8a71f480223957d84109e7861d1a5ee04eefb13ef",
+    "rematch_dino_v2_sha256": "ff1848e53375cefe92025818eaf53293a375ec9345a0ab64c54924545851b64e",
+    "rematch_rectified_sha256": "0986edf0a07cf8df36d3c8bf1e6df37d5d6a9713c466ace082acfc57cc4c71f5",
+    "rematch_dino_common_sha256": "82c82bdf2ec2fb9e30fcb5b3737009ea460cc4dab4d033a1143c73247e67ab96",
+    "archive_pairs_sha256": "6b8fecb39aa9316b41ca4e7eabf42e068204d6baa8925063a5763ab354c8cf82",
+    "stereo_continuity_sha256": "cb4e882bdcdcdf40064923fcfd25fb61054a586cf16e2643087e85b4afea5f7a",
+    "detection_output_sha256": "5ccf341b1295a13542d644304e10e00a606532fbcb06115ccb5d97d384ebce16"
+  },
+  "original_segments": 733,
+  "source_points": 52303,
+  "retained": 51845,
+  "rejected": 458,
+  "rejected_epipolar": 204,
+  "rejected_path": 254,
+  "suspect_merge": 33,
+  "rejected_suspect_merge": 16,
+  "empty_segments": 0,
+  "diagnostics": "Selection-conditioned motion consistency, no external truth",
+  "selection_rule": {
+    "step_mm_per_frame": 6.0,
+    "link_padding_mm": 6.0,
+    "vertical_residual_limit_px": 3.0
+  },
+  "minimum_20": {
+    "original": {
+      "segments": 733,
+      "points": 52303,
+      "frames": 1000,
+      "adjacent": 12970,
+      "over15": 95,
+      "over30": 30,
+      "step_percentile_50_95_99_max_mm": [
+        4.015154629573694,
+        5.30009824951191,
+        11.127782518256872,
+        61.16055957408156
+      ],
+      "gaps": 38600,
+      "longest_missing_frames": 37,
+      "midpoint_count": 3233,
+      "midpoint_rms_mm": 2.5849069296183536
+    },
+    "common_before": {
+      "segments": 712,
+      "points": 51834,
+      "frames": 1000,
+      "adjacent": 12851,
+      "over15": 85,
+      "over30": 26,
+      "step_percentile_50_95_99_max_mm": [
+        4.014538801672247,
+        5.285130123205644,
+        10.505310915227524,
+        61.16055957408156
+      ],
+      "gaps": 38271,
+      "longest_missing_frames": 37,
+      "midpoint_count": 3199,
+      "midpoint_rms_mm": 2.4374944623880532
+    },
+    "common_after": {
+      "segments": 712,
+      "points": 51506,
+      "frames": 1000,
+      "adjacent": 12688,
+      "over15": 0,
+      "over30": 0,
+      "step_percentile_50_95_99_max_mm": [
+        4.008310662528061,
+        5.096826712165872,
+        7.195994883535728,
+        11.950038195408096
+      ],
+      "gaps": 38106,
+      "longest_missing_frames": 61,
+      "midpoint_count": 3147,
+      "midpoint_rms_mm": 0.863209654365787
+    },
+    "after_on_original_ids": {
+      "segments": 733,
+      "points": 51845,
+      "frames": 1000,
+      "adjacent": 12778,
+      "over15": 0,
+      "over30": 0,
+      "step_percentile_50_95_99_max_mm": [
+        4.008594597767566,
+        5.103242223523085,
+        7.197236767757452,
+        11.950038195408096
+      ],
+      "gaps": 38334,
+      "longest_missing_frames": 61,
+      "midpoint_count": 3171,
+      "midpoint_rms_mm": 0.8629665403499583
+    }
+  },
+  "minimum_30": {
+    "original": {
+      "segments": 549,
+      "points": 47832,
+      "frames": 1000,
+      "adjacent": 11858,
+      "over15": 74,
+      "over30": 24,
+      "step_percentile_50_95_99_max_mm": [
+        4.012128592496622,
+        5.20000806689344,
+        9.693519463154786,
+        61.16055957408156
+      ],
+      "gaps": 35425,
+      "longest_missing_frames": 37,
+      "midpoint_count": 2935,
+      "midpoint_rms_mm": 2.4629876410621594
+    },
+    "common_before": {
+      "segments": 536,
+      "points": 47402,
+      "frames": 1000,
+      "adjacent": 11750,
+      "over15": 64,
+      "over30": 21,
+      "step_percentile_50_95_99_max_mm": [
+        4.011083119528917,
+        5.162196781832125,
+        9.169959489018389,
+        61.16055957408156
+      ],
+      "gaps": 35116,
+      "longest_missing_frames": 37,
+      "midpoint_count": 2911,
+      "midpoint_rms_mm": 2.4092962648992615
+    },
+    "common_after": {
+      "segments": 536,
+      "points": 47217,
+      "frames": 1000,
+      "adjacent": 11647,
+      "over15": 0,
+      "over30": 0,
+      "step_percentile_50_95_99_max_mm": [
+        4.0067651007461915,
+        5.026574120341582,
+        6.946542459416261,
+        11.950038195408096
+      ],
+      "gaps": 35034,
+      "longest_missing_frames": 61,
+      "midpoint_count": 2873,
+      "midpoint_rms_mm": 0.8159932080710801
+    },
+    "after_on_original_ids": {
+      "segments": 549,
+      "points": 47559,
+      "frames": 1000,
+      "adjacent": 11726,
+      "over15": 0,
+      "over30": 0,
+      "step_percentile_50_95_99_max_mm": [
+        4.006852475357444,
+        5.040684378211046,
+        6.994219893274262,
+        11.950038195408096
+      ],
+      "gaps": 35284,
+      "longest_missing_frames": 61,
+      "midpoint_count": 2891,
+      "midpoint_rms_mm": 0.8408286328496624
+    }
+  },
+  "minimum_200": {
+    "original": {
+      "segments": 52,
+      "points": 12648,
+      "frames": 1000,
+      "adjacent": 3108,
+      "over15": 1,
+      "over30": 0,
+      "step_percentile_50_95_99_max_mm": [
+        4.020126820604359,
+        4.9443073560308655,
+        6.8030720872368695,
+        19.787150731817356
+      ],
+      "gaps": 9488,
+      "longest_missing_frames": 31,
+      "midpoint_count": 753,
+      "midpoint_rms_mm": 0.7406020786423505
+    },
+    "common_before": {
+      "segments": 52,
+      "points": 12648,
+      "frames": 1000,
+      "adjacent": 3108,
+      "over15": 1,
+      "over30": 0,
+      "step_percentile_50_95_99_max_mm": [
+        4.020126820604359,
+        4.9443073560308655,
+        6.8030720872368695,
+        19.787150731817356
+      ],
+      "gaps": 9488,
+      "longest_missing_frames": 31,
+      "midpoint_count": 753,
+      "midpoint_rms_mm": 0.7406020786423505
+    },
+    "common_after": {
+      "segments": 52,
+      "points": 12643,
+      "frames": 1000,
+      "adjacent": 3107,
+      "over15": 0,
+      "over30": 0,
+      "step_percentile_50_95_99_max_mm": [
+        4.02009160874646,
+        4.941882275076903,
+        6.776483905172376,
+        9.858830239190985
+      ],
+      "gaps": 9484,
+      "longest_missing_frames": 31,
+      "midpoint_count": 753,
+      "midpoint_rms_mm": 0.7406020786423505
+    },
+    "after_on_original_ids": {
+      "segments": 52,
+      "points": 12643,
+      "frames": 1000,
+      "adjacent": 3107,
+      "over15": 0,
+      "over30": 0,
+      "step_percentile_50_95_99_max_mm": [
+        4.02009160874646,
+        4.941882275076903,
+        6.776483905172376,
+        9.858830239190985
+      ],
+      "gaps": 9484,
+      "longest_missing_frames": 31,
+      "midpoint_count": 753,
+      "midpoint_rms_mm": 0.7406020786423505
+    }
+  },
+  "method_status": {
+    "original": {
+      "status": "unidentifiable",
+      "reason": "near-pair phase requires a cycle shift",
+      "method": "reference_20261209",
+      "slowness_check": null,
+      "n_pairs": 76320,
+      "n_segments": 549
+    },
+    "new_estimator_only": {
+      "status": "unidentifiable",
+      "reason": "no resolved narrowband frequency",
+      "method": "harmonic_doppler",
+      "slowness_check": null,
+      "n_pairs": 0,
+      "n_segments": 549
+    },
+    "new_stereo_and_estimator": {
+      "status": "unidentifiable",
+      "reason": "no resolved narrowband frequency",
+      "method": "harmonic_doppler",
+      "slowness_check": null,
+      "n_pairs": 0,
+      "n_segments": 536
+    }
+  },
+  "sampling": {
+    "per_camera_bernoulli": 0.5,
+    "seed": 1,
+    "nominal_joint": 0.25,
+    "effective_observation_gate": 0.5,
+    "before": {
+      "segments_at_least_75_frame_span_30_points": 549,
+      "median_observed": 0.25747863247863245,
+      "max_observed": 0.3826086956521739,
+      "at_least_half_observed": 0
+    },
+    "after": {
+      "segments_at_least_75_frame_span_30_points": 536,
+      "median_observed": 0.2569962930089281,
+      "max_observed": 0.3739130434782609,
+      "at_least_half_observed": 0
+    }
+  },
+  "same_as_archive": {
+    "detections_left_v3_thin50_s1.pkl": true,
+    "detections_left_v3_thin50_s1_meta.pkl": true,
+    "detections_right_v3_thin50_s1.pkl": true,
+    "detections_right_v3_thin50_s1_meta.pkl": true,
+    "trajectories_2d_left_v3nf_thin50_s1.pkl": true,
+    "trajectories_2d_left_v3nf_thin50_s1_jumpcut.pkl": true,
+    "trajectories_2d_right_v3nf_thin50_s1.pkl": true,
+    "trajectories_2d_right_v3nf_thin50_s1_jumpcut.pkl": true
+  }
+}

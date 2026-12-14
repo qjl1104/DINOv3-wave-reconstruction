@@ -49,11 +49,15 @@ def group_split(df):
 
 def plane(xyz):
     center = xyz.mean(axis=0)
+    if len(xyz) < 3 or np.linalg.matrix_rank(xyz-center) < 2:
+        raise UnresolvedPropagation("unresolved_plane", "Observations cannot span the reference plane")
     _, _, V = np.linalg.svd(xyz - center, full_matrices=False)
     normal = V[-1]
     if np.dot(normal, -center) < 0:
         normal = -normal
     u = np.array([1.0, 0.0, 0.0]) - normal[0] * normal
+    if np.linalg.norm(u) < 1.e-8:
+        raise UnresolvedPropagation("unresolved_plane", "Camera X does not define an in-plane axis")
     u /= np.linalg.norm(u)
     return center, np.array([u, np.cross(normal, u), normal])
 
@@ -108,16 +112,92 @@ def local_harmonics(train, freq, frame_first, frame_last, width=150, stride=25):
     )
 
 
+class UnresolvedPropagation(ValueError):
+    """Expected insufficiency of the observations, distinct from corrupt inputs."""
+    def __init__(self, status, reason, **diagnostics):
+        super().__init__(reason)
+        self.status = status
+        self.diagnostics = diagnostics
+
+
+# Same singular-value ratio as the SJTU two-dimensional phase-gradient check.
+MAX_SPATIAL_CONDITION = 30.
+
+
+def _simultaneous(events):
+    # Synthetic callers may provide one row per station and no ID column.
+    return [g for _, g in events.groupby("center_frame")
+            if (g["group"].nunique() if "group" in g else len(g)) >= 3]
+
+
+def spatial_geometry(events):
+    """Remove the free phase origin per window before testing the 2D aperture."""
+    groups = _simultaneous(events)
+    if len(groups) < 2:
+        raise UnresolvedPropagation("insufficient_windows", "Too few simultaneous training groups",
+                                    usable_windows=len(groups), required_windows=2)
+    blocks = []
+    for g in groups:
+        # Multiple fragments from one linked identity do not add directions.
+        xy = (g.groupby("group")[["u", "v"]].mean() if "group" in g else g[["u", "v"]]).to_numpy()
+        blocks.append((xy-xy.mean(axis=0))/np.sqrt(len(xy)))
+    design = np.vstack(blocks)
+    if not np.isfinite(design).all():
+        raise ValueError("Non-finite spatial coordinates")
+    sv = np.linalg.svd(design, compute_uv=False)
+    rank = int(np.linalg.matrix_rank(design))
+    condition = float(sv[0]/sv[1]) if rank == 2 else None
+    result = dict(rank=rank, condition=condition, limit=MAX_SPATIAL_CONDITION,
+                  usable_windows=len(groups), station_windows=len(design))
+    if rank < 2 or condition > MAX_SPATIAL_CONDITION:
+        raise UnresolvedPropagation("unresolved_geometry", "Unresolved two-dimensional spatial geometry",
+                                    **result)
+    return result
+
+
+def check_deletions(events):
+    """Check every group actually used in the phase fit, including its removal."""
+    report = spatial_geometry(events)
+    ids = np.unique(np.concatenate([g["group"].to_numpy() for g in _simultaneous(events)]))
+    if len(ids) < 5:
+        raise UnresolvedPropagation("insufficient_groups", "Need five independent contributing groups",
+                                    contributing_groups=len(ids))
+    conditions = {}
+    for held in ids:
+        try:
+            sub = spatial_geometry(events[events.group != held])
+        except UnresolvedPropagation as exc:
+            exc.diagnostics["omitted_group"] = int(held)
+            raise
+        conditions[int(held)] = sub["condition"]
+    report.update(contributing_groups=len(ids), worst_deletion_condition=max(conditions.values()))
+    return report, conditions
+
+
+def phase_speed_mm_s(k, frequency):
+    norm = np.linalg.norm(k)
+    if not np.isfinite(norm) or norm <= 1.e-10:
+        raise UnresolvedPropagation("unresolved_gradient", "No finite nonzero phase gradient")
+    return float(2*np.pi*frequency/norm)
+
+
 def intervals(windows):
     env = (
         windows.groupby("center_frame")
         .amplitude_mm.agg(["median", "count"])
         .reset_index()
     )
+    if "group" in windows:
+        counts = windows.groupby("center_frame")["group"].nunique()
+        env["count"] = env.center_frame.map(counts)
     use = env[env["count"] >= 3]
+    if use.empty:
+        raise UnresolvedPropagation("insufficient_windows", "No window with three simultaneous groups",
+                                    usable_windows=0, total_windows=len(env),
+                                    max_groups=int(env["count"].max()) if len(env) else 0)
     reference = float(np.percentile(use["median"], 75))
     if not np.isfinite(reference) or reference < 1.0:
-        raise ValueError("Insufficient training harmonic amplitude.")
+        raise UnresolvedPropagation("unresolved_amplitude", "Insufficient training harmonic amplitude.")
     plateau = use[use["median"] >= 0.85 * reference].center_frame.to_numpy()
     chunks = np.split(plateau, np.flatnonzero(np.diff(plateau) > 25) + 1)
     stable = max(chunks, key=len)
@@ -125,9 +205,8 @@ def intervals(windows):
         (use.center_frame < stable[0]) & (use["median"] <= 0.15 * reference)
     ].center_frame
     if quiet.empty or len(stable) < 5:
-        raise ValueError(
-            "Insufficient quiet/active windows for a reference plane and propagation fit."
-        )
+        raise UnresolvedPropagation("insufficient_windows", "Insufficient quiet/active windows",
+                                    quiet_windows=len(quiet), plateau_windows=len(stable))
     return (
         env,
         int(np.floor(quiet.max())),
@@ -137,11 +216,8 @@ def intervals(windows):
 
 
 def spatial_fit(events, initial=None):
-    groups = [g for _, g in events.groupby("center_frame") if len(g) >= 3]
-    if len(groups) < 2:
-        raise ValueError(
-            "Too few simultaneous training groups for a spatial phase gradient."
-        )
+    spatial_geometry(events)
+    groups = _simultaneous(events)
     uv = [g[["u", "v"]].to_numpy() for g in groups]
     phase = [g.phase_rad.to_numpy() for g in groups]
 
@@ -609,16 +685,38 @@ def summarize_plot(result, windows, test, output):
 
 
 def fit_field(raw, output, epochs):
-    df = (
-        pd.read_csv(io.BytesIO(raw))
-        .sort_values(["segment_id", "frame"])
-        .reset_index(drop=True)
-    )
+    try:
+        return _fit_field(raw, output, epochs)
+    except UnresolvedPropagation as exc:
+        result = dict(status=exc.status, reason=str(exc), diagnostics=exc.diagnostics,
+                      points_sha256=hashlib.sha256(raw).hexdigest(), propagation_supported=False,
+                      phase_speed_mm_s=None, heading_deg_from_u_toward_v=None, pinn_epochs=0,
+                      inversion_allowed=False, holdout_scores={})
+        print(json.dumps(result, allow_nan=False), flush=True)
+        return result
+
+
+def _fit_field(raw, output, epochs):
+    if not raw.strip():
+        raise UnresolvedPropagation("insufficient_windows", "No stereo observations", usable_windows=0)
+    df = pd.read_csv(io.BytesIO(raw))
+    if df.empty:
+        raise UnresolvedPropagation("insufficient_windows", "No stereo observations", usable_windows=0)
+    ids = ["segment_id", "frame", "left_track_id", "right_track_id"]
+    if (not set(ids+XYZ).issubset(df) or not np.isfinite(df[ids+XYZ].to_numpy(dtype=float)).all()
+            or not np.equal(df[ids], np.floor(df[ids])).all().all()
+            or df.duplicated(["segment_id", "frame"]).any()):
+        raise ValueError("Expected one finite stereo observation per segment and frame, with integer IDs")
+    df = df.sort_values(["segment_id", "frame"]).reset_index(drop=True)
     first, last = int(df.frame.min()), int(df.frame.max())
     df["sample_group"], hold = group_split(df)
+    if df.groupby("segment_id").sample_group.nunique().gt(1).any():
+        raise ValueError("A segment cannot straddle independent stereo groups")
     is_train = ~df.sample_group.isin(hold)
     df["t"] = (df.frame - first) / FPS
     xyz = df[XYZ].to_numpy()
+    if df.loc[is_train, "sample_group"].nunique() < 3:
+        raise UnresolvedPropagation("insufficient_groups", "Need at least three independent training groups")
     center, basis = plane(xyz[is_train])
     df[["u", "v", "eta"]] = (xyz - center) @ basis.T
     prelim = local_harmonics(df[is_train], F_SET, first, last)
@@ -629,8 +727,8 @@ def fit_field(raw, output, epochs):
         .median()
         .to_numpy()
     )
-    if len(quiet_points) < 4:
-        raise ValueError("Insufficient independent quiet-water points")
+    if df.loc[is_train & (df.frame <= quiet), "sample_group"].nunique() < 4:
+        raise UnresolvedPropagation("unresolved_plane", "Insufficient independent quiet-water points")
     center, basis = plane(quiet_points)
     df[["u", "v", "eta"]] = (xyz - center) @ basis.T
     train, test = df[is_train].copy(), df[~is_train].copy()
@@ -638,18 +736,20 @@ def fit_field(raw, output, epochs):
     envelope, quiet, stable, ref = intervals(windows)
     envelope.to_csv(output / "training_amplitude_envelope.csv", index=False)
     events = local_harmonics(train, F_SET, *stable, width=100, stride=100)
-    k0, coh = spatial_fit(events)
+    k0, _ = spatial_fit(events)
     k, f = mode_refine(train, stable, k0)
-    c = float(2 * np.pi * f / np.linalg.norm(k))
+    c = phase_speed_mm_s(k, f)
     events = local_harmonics(train, f, *stable, width=100, stride=100)
+    geometry, deletions = check_deletions(events)
     kphase, coh = spatial_fit(events)
+    phase_speed_mm_s(kphase, f)
     splits = []
-    for held in np.unique(events.group):
+    for held in deletions:
         local, s = spatial_fit(events[events.group != held])
         splits.append(
             (
                 int(held),
-                float(2 * np.pi * f / np.linalg.norm(local)),
+                phase_speed_mm_s(local, f),
                 float(np.degrees(np.arctan2(local[1], local[0]))),
                 float(s),
             )
@@ -668,6 +768,9 @@ def fit_field(raw, output, epochs):
         f"jackknife speed {jack[:,1].min():.1f}..{jack[:,1].max():.1f}, heading {heading:.1f}, support={support}",
         flush=True,
     )
+    if not support:
+        raise UnresolvedPropagation("unstable_phase", "Coherence or group-deletion stability failed",
+                                    geometry=geometry, coherence=float(coh))
     uv = test[["u", "v"]].to_numpy()
     tt = test.t.to_numpy()
     coeff = empirical_coefficients(train, k, f, first, last)
@@ -695,6 +798,9 @@ def fit_field(raw, output, epochs):
             ]
         }
     result = {
+        "status": "ok",
+        "spatial_geometry": geometry,
+        "inversion_allowed": False,
         "frame_range": [first, last],
         "fps": FPS,
         "time_zero": f"first input frame {first}",
@@ -743,10 +849,11 @@ def fit_field(raw, output, epochs):
     pd.DataFrame(
         splits, columns=["omitted_group", "speed_mm_s", "direction_deg", "coherence"]
     ).to_csv(output / "training_spatial_jackknife.csv", index=False)
-    if "pinn_mm" in predictions and scores["pinn_mm"]["in_hull"].get("r2", -1) > 0.5:
+    if "pinn_mm" in predictions and (scores["pinn_mm"]["in_hull"].get("r2") or 0) > 0.5:
         save_field(train, first, last, stable, pred, output)
         surface_plot(df, result, output)
-    summarize_plot(result, windows, test, output)
+    if test.frame.between(*stable).any():
+        summarize_plot(result, windows, test, output)
     print(json.dumps(scores, indent=2), flush=True)
     return result
 
@@ -770,7 +877,7 @@ def run_field(points, output, epochs):
         result["points_path"] = str(points.resolve())
         result["artifacts_sha256"] = {p.name: file_sha256(p) for p in sorted(stage.iterdir())}
         report = stage / "field_results.json"
-        report.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf8")
+        report.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf8")
         with writer_lock(output):
             if file_sha256(points) != result["points_sha256"]:
                 raise ValueError("Points changed during fitting. No output published.")

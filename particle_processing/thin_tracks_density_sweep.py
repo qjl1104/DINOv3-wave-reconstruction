@@ -7,6 +7,9 @@ matched-particles mode one shared draw retains all fragments on both sides
 of a reference ID cluster, with q=p. Only source IDs linked by accepted
 reference stereo matches are eligible. Neither experiment measures image area.
 Cached stages and completed rows bind the selected archives, code and outputs by SHA-256.
+The default retains the archived geometry-only estimator. --stereo-continuity
+uses the SJTU 50 Hz filter with neighbours restricted to selected tracks. Only
+the unthinned segments reference (p=1) uses the entire detection archive.
 """
 
 import argparse
@@ -20,10 +23,12 @@ import numpy as np
 
 if __package__:
     from . import sweep_cache as cache
-    from .archive_pairs import file_sha256, writer_lock
+    from .archive_pairs import file_sha256, sidecar_path, writer_lock
+    from .detection_output import load_detections_pair, save_detections_pair
 else:
     import sweep_cache as cache
-    from archive_pairs import file_sha256, writer_lock
+    from archive_pairs import file_sha256, sidecar_path, writer_lock
+    from detection_output import load_detections_pair, save_detections_pair
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -32,6 +37,8 @@ ENV = dict(os.environ, PYTHONIOENCODING="utf-8")
 
 CANON_TRAJ = {s: os.path.join(ROOT, "data", "trajectories",
                               f"trajectories_2d_{s}_v3nf_jumpcut.pkl")
+              for s in ("left", "right")}
+DETECTIONS = {s: os.path.join(ROOT, "data", "detections", f"detections_{s}_v3.pkl")
               for s in ("left", "right")}
 REFERENCE_3D = os.path.join(ROOT, "data", "trajectories", "trajectories_3d_v3nf_hung_dino.pkl")
 THIN_DIR = os.path.join(ROOT, "data", "trajectories", "thin_traj")
@@ -46,7 +53,7 @@ LOG_PATH = os.path.join(ROOT, "wave_modeling", "real_run",
 ALL_COMBOS = [(1.0, [1]), (0.5, [1, 2, 3]), (0.25, [1, 2, 3]), (0.1, [1, 2, 3, 4, 5]),
               (0.05, [1, 2, 3]), (0.01, [1, 2, 3])]
 
-CSV_FIELDS = ["p", "q", "seed", "n_traj_left", "n_traj_right",
+CSV_FIELDS = ["p", "q", "seed", "stereo_continuity", "n_traj_left", "n_traj_right",
               "n_3d_seg", "n_3d_pts", "eta_std_mm", "peak_rate_pct", "n_ge100",
               "n_obs_ge100", *cache.BOOT_FIELDS, "c_mm_s", "ci_lo", "ci_hi", "status", "elapsed_s", "note", "mode", "reference_3d",
               "reference_sha256", "input_sha256", "output_sha256"]
@@ -127,14 +134,18 @@ def match_dependencies():
                 os.path.join(ROOT, "camera_calibration", "params", "stereo_calib_params_from_matlab_full.npz")]
 
 
-def provenance(mode):
+def provenance(mode, continuity=False):
     sources = list(CANON_TRAJ.values()) + [__file__, os.path.join(HERE, "sweep_cache.py"),
                                             os.path.join(HERE, "archive_pairs.py")]
     if mode == "matched-particles":
         sources += [REFERENCE_3D, os.path.splitext(REFERENCE_3D)[0] + "_ids.pkl",
                     os.path.join(ROOT, "wave_modeling", "eval_c_block_bootstrap.py")]
     cohort = cache.digest(mode, cache.input_digest(sources))
-    match = cache.digest(cohort, cache.input_digest(match_dependencies()))
+    deps = match_dependencies()
+    if continuity:
+        deps.extend([*DETECTIONS.values(), *(sidecar_path(d, "_meta") for d in DETECTIONS.values()),
+                     os.path.join(HERE, "stereo_continuity.py"), os.path.join(HERE, "detection_output.py")])
+    match = cache.digest(cohort, continuity, cache.input_digest(deps))
     scoring = cache.digest(match, cache.input_digest(cache.METRIC_FILES))
     return cohort, match, scoring
 
@@ -167,12 +178,48 @@ def append_row(row):
     print(f"[CSV] p={row['p']} s={row['seed']} status={row['status']}", flush=True)
 
 
-def run_combo(p, seed, mode, membership, fingerprints, reference_hash=""):
+def write_subset_detections(source, subset, destination):
+    """Carry through only the selected tracks' own centroid metadata.
+
+    This experiment subsamples after tracking. The centroid area still comes
+    from the original image, as does the track, but removed tracks cannot
+    re-enter the stereo selector as neighbouring detections.
+    """
+    points, metadata = load_detections_pair(source)
+    selected = [set() for _ in points]
+    with open(subset, "rb") as stream:
+        for track in pickle.load(stream):
+            for frame, xy in track.points.items():
+                if not 0 <= frame < len(points) or tuple(xy) in selected[frame]:
+                    raise ValueError("Non-unique observation or frame outside detection sequence")
+                selected[frame].add(tuple(xy))
+    for i, (xy, meta, keep) in enumerate(zip(points, metadata, selected)):
+        rows = [j for j, pt in enumerate(xy) if tuple(pt) in keep and meta[j][3] < 1]
+        points[i] = [xy[j] for j in rows]
+        metadata[i] = np.asarray(meta)[rows]
+        if len(rows) != len(keep) or {tuple(pt) for pt in points[i]} != keep:
+            raise ValueError(f"Unbound centroid in selected tracks, frame {i}")
+    save_detections_pair(destination, points, metadata)
+
+
+def match_outputs(t3d, p, mode, continuity):
+    outputs = cache.match_products(t3d, continuity)
+    detections = None
+    if continuity:
+        if p == 1 and mode == "segments":
+            detections = DETECTIONS
+        else:
+            detections = {s: os.path.splitext(t3d)[0] + f"_{s}_detections.pkl" for s in DETECTIONS}
+            outputs.extend([*detections.values(), *(sidecar_path(d, "_meta") for d in detections.values())])
+    return outputs, detections
+
+
+def run_combo(p, seed, mode, membership, fingerprints, reference_hash="", continuity=False):
     tag = tag_of(p, seed, mode)
     label = f"轨迹抽稀 p={p} seed={seed}"
     traj, _, t3d = paths(p, seed, mode)
     row = {"p": p, "q": float(format(p * p, ".15g")) if mode == "segments" else p, "seed": seed,
-           "status": "ok", "note": ""}
+           "status": "ok", "note": "", "stereo_continuity": continuity}
     cohort, match, scoring = fingerprints
     row.update(mode=mode, reference_3d=REFERENCE_3D if reference_hash else "",
                reference_sha256=reference_hash, input_sha256=scoring)
@@ -220,20 +267,26 @@ def run_combo(p, seed, mode, membership, fingerprints, reference_hash=""):
                 row[f"n_traj_{s}"] = len(pickle.load(f))
 
     # [2] 匈牙利一对一匹配（3 参 --hung-only，不依赖 DINO 描述子）
-    ids = os.path.splitext(t3d)[0] + "_ids.pkl"
+    outputs, detections = match_outputs(t3d, p, mode, continuity)
     match_key = cache.digest(match, p, seed)
-    if not cache.stage_cached([t3d, ids], match_key):
+    if not cache.stage_cached(outputs, match_key):
+        extra = []
+        if continuity:
+            if not (p == 1 and mode == "segments"):
+                for side, path in detections.items():
+                    write_subset_detections(DETECTIONS[side], in_traj[side], path)
+            extra = cache.continuity_flags(detections)
         ok, _ = run_stage(f"{tag}/match",
                           [PY, "rematch_dino_v2.py",
                            in_traj["left"], in_traj["right"],
-                           t3d, "--hung-only"], HERE)
+                           t3d, "--hung-only", *extra], HERE)
         if not ok:
             return fail("match")
-        cache.record_stage([t3d, ids], match_key)
+        cache.record_stage(outputs, match_key)
     else:
         print(f"[{tag}/match] 已缓存且未过期，跳过", flush=True)
 
-    row["output_sha256"] = cache.output_digest([t3d, ids])
+    row["output_sha256"] = cache.output_digest(outputs)
     if p == 1 and mode == "segments":
         # Compare arrays (including frames and order), independently of estimator
         # revisions or changes to the canonical track count.
@@ -262,6 +315,9 @@ def main():
     ap.add_argument("--reference-3d", default=REFERENCE_3D,
                     help="Reference for the p=1 segment check or (with its _ids sidecar) the shared particle cohort")
     ap.add_argument("--output-dir", help="Put scan archives, CSV, log and figures in this directory")
+    ap.add_argument("--stereo-continuity", action="store_true",
+                    help="Use the 50 Hz SJTU selector with retained neighbours only. "
+                         "For segments p=1 use a filtered --reference-3d.")
     args = ap.parse_args()
     if args.p is not None and not 0 <= args.p <= 1:
         ap.error("--p must be finite and in [0, 1]")
@@ -283,7 +339,7 @@ def main():
 
     os.makedirs(THIN_DIR, exist_ok=True)
     load_canonical()
-    fingerprints = provenance(args.mode)
+    fingerprints = provenance(args.mode, args.stereo_continuity)
     membership = read_cluster_membership() if args.mode == "matched-particles" else None
     if args.p is not None:
         seeds = args.seeds or dict(ALL_COMBOS).get(args.p, [1])
@@ -298,7 +354,7 @@ def main():
         # Subsampled independent fragments never read a reference 3D reconstruction.
         check_hash = reference_hash if p == 1 or args.mode == "matched-particles" else ""
         subset, _, t3d = paths(p, seed, args.mode)
-        outputs = [t3d, os.path.splitext(t3d)[0] + "_ids.pkl"]
+        outputs, _ = match_outputs(t3d, p, args.mode, args.stereo_continuity)
         with writer_lock(CSV_PATH):
             row = cache.completed_rows(CSV_PATH, fingerprints[2]).get((p, seed))
             subsets_current = p == 1 and args.mode == "segments" or all(
@@ -310,12 +366,13 @@ def main():
                 print(f"[p={p} s={seed}] 当前配置和产物已缓存", flush=True)
                 continue
             try:
-                if not run_combo(p, seed, args.mode, membership, fingerprints, check_hash):
+                if not run_combo(p, seed, args.mode, membership, fingerprints, check_hash, args.stereo_continuity):
                     failed = True
             except Exception as exc:
                 failed = True
                 append_row({"p": p, "q": p*p if args.mode == "segments" else p, "seed": seed,
-                            "mode": args.mode, "reference_3d": REFERENCE_3D if check_hash else "",
+                            "mode": args.mode, "stereo_continuity": args.stereo_continuity,
+                            "reference_3d": REFERENCE_3D if check_hash else "",
                             "reference_sha256": check_hash, "input_sha256": fingerprints[2],
                             "status": "failed@exception", "note": repr(exc)[:350], "elapsed_s": 0})
     if failed:

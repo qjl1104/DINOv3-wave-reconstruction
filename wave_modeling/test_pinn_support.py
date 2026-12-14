@@ -6,7 +6,8 @@ import numpy as np
 
 from particle_processing.archive_pairs import save_pair
 from wave_modeling.eval_pinn_holdout import centered_prediction, truncation_experiment
-from wave_modeling.field_support import frame_trees, grid_distances, point_distances, support_scores
+from wave_modeling.field_support import (frame_trees, grid_distances, interpolation_support,
+                                        point_distances, support_scores)
 from wave_modeling.run_real_pinn import (
     OUT, PKL, adjust_short_tracks, checkpoint_basis, file_sha256, harmonic_offset,
     prepare_data_split, split_by_cluster, split_trajectories, validate_target,
@@ -14,6 +15,20 @@ from wave_modeling.run_real_pinn import (
 
 
 class HoldoutTests(unittest.TestCase):
+    def test_interpolation_requires_all_positive_weight_nodes(self):
+        axes = [[0, 1, 3], [0, 2], [0, .1]]
+        mask = np.ones((3, 2, 2), bool)
+        mask[1, 1, 1] = False
+        q = [[1, 2, 0], [1, 2, .01], [3, 2, .1], [2, 1, .1], [3.01, 0, .1],
+             [1, 2, .1], [0, 0, 0], [1, 0, .1], [1, 0, -.001]]
+        inside, valid = interpolation_support(axes, mask, q)
+        np.testing.assert_equal(inside, [1, 1, 1, 1, 0, 1, 1, 1, 0])
+        np.testing.assert_equal(valid, [1, 0, 1, 0, 0, 0, 1, 1, 0])
+        with self.assertRaises(ValueError):
+            interpolation_support(axes, mask, [[0, 0, np.nan]])
+        with self.assertRaises(ValueError):
+            interpolation_support([axes[0], [0, 0], axes[2]], mask, q)
+
     def test_transitive_link_through_excluded_short_segment(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "tracks.pkl"

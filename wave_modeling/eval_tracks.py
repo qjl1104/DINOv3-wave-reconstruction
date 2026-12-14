@@ -123,17 +123,19 @@ def evaluate(pkl_path, label):
     if len(pk_f):
         frac = np.mean(np.abs(pk_f - F_WAVE) < 0.1)
         print(f"[频] 跨度≥100帧片段 {len(pk_f)} 条 | 实测≥100帧片段 {n_obs} 条 | 主峰 0.79±0.1Hz 比例 {frac:.0%} | "
-              f"拉格朗日 f_L 中位 {np.median(pk_f):.4f} Hz")
+              f"原始 Hann 频谱峰中位 {np.median(pk_f):.4f} Hz（仅诊断）")
 
     # 相位测速（重叠窗口内平均位置 + 欧拉/拉格朗日参考系分离）
     cs_out = compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP,
                                     cluster_ids=clusters)
     pairs = cs_out["pairs"]
+    print(f"[频] 测速方法 {cs_out['frequency_method']}，测频片段 {len(cs_out['pk_bp'])} 条")
     f_L = cs_out["f_L"]
     check = cs_out.get("slowness_check")
     if check:
         print(f"[慢度] {cs_out['slowness_unit']} 有效单元 {check['n_contributing_groups']}，"
-              f"模长 {check['slowness_s_mm']:.6g}，逐单元删除筛查半径 {check['radius_s_mm']:.6g} s/mm")
+              f"模长 {check['slowness_s_mm']:.6g}，逐单元删除 {check['reference_level']:.0%} "
+              f"筛查半径 {check['radius_s_mm']:.6g} s/mm（95% 对照通过={check['resolved_95']}）")
     print(f"[相] 有效片段对 {len(pairs['I'])} 个（窗口内位置，f_L={f_L:.4f}Hz 幅值≥4mm）")
     if cs_out["ok"]:
         c_E, c_L, lam, n2 = cs_out["c_E"], cs_out["c_L"], cs_out["lam"], cs_out["n"]

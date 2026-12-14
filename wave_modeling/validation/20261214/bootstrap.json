@@ -1,0 +1,12 @@
+{
+  "boot_valid": 400,
+  "boot_requested": 400,
+  "boot_success_rate": 1.0,
+  "ci_available": true,
+  "ci_lo": 1993.4760779532626,
+  "ci_hi": 1997.6757407550117,
+  "loco_valid": 833,
+  "loco_requested": 833,
+  "loco_min": 1994.7946309408176,
+  "loco_max": 1995.6892471379924
+}

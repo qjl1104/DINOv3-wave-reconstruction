@@ -19,14 +19,18 @@
   [6] 最终可视化（final_visualize.py）
       → wave_modeling/real_run/final_result.png + final_field.npz
 
-各阶段按 mtime 判断：输入比产物新才重跑，否则跳过。
+缓存用双侧输入、代码、参数和输出签名校验，缺签重算。
 首次运行新版驱动时，已有的生产检测、2D/3D 轨迹、权重和波场一并备份到
 real_run/_before_pipeline_update/，保留它们相对于项目根目录的路径。
 
-用法：.venv_fs/Scripts/python.exe run_full_pipeline.py [--force]
+用法：.venv_fs/Scripts/python.exe run_full_pipeline.py [--force] [--output-dir DIR]
 """
 
 import argparse
+from dataclasses import dataclass
+import hashlib
+import json
+from typing import Callable
 import os
 import shutil
 import subprocess
@@ -35,8 +39,8 @@ import tempfile
 import time
 from pathlib import Path
 
-from particle_processing.archive_pairs import pair_is_current, writer_lock
-from particle_processing.frame_identity import stereo_frames
+from particle_processing.archive_pairs import file_sha256, pair_is_current, sidecar_path, writer_lock
+from particle_processing.frame_identity import frame_hashes, stereo_frames
 from wave_modeling.production_paths import OUT as REAL_RUN, PKL as TRAJ_3D
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -58,27 +62,104 @@ BASELINE_BAK = os.path.join(REAL_RUN, "_before_pipeline_update")
 FORCE = False
 
 
-def newest_mtime(paths):
-    return max(os.path.getmtime(p) for p in paths if os.path.exists(p)) if any(
-        os.path.exists(p) for p in paths) else 0
+def _files(paths):
+    return {str(Path(p).resolve()): file_sha256(p) for p in paths}
 
 
-def stale(outputs, inputs):
-    """产物缺失或比输入旧 → 需要重跑。"""
-    if FORCE:
+def _receipt_path(outputs):
+    return Path(str(outputs[0]) + ".pipeline.json")
+
+
+def stale(outputs, inputs, recipe=None):
+    """Only a signed stage with the exact expected inputs and outputs is reusable."""
+    outputs, inputs = list(outputs), list(inputs)
+    if FORCE or not outputs or not all(Path(p).is_file() for p in outputs + inputs):
         return True
-    if not all(os.path.exists(o) for o in outputs):
+    try:
+        if inputs and min(os.path.getmtime(p) for p in outputs) < max(os.path.getmtime(p) for p in inputs):
+            return True
+        receipt = json.loads(_receipt_path(outputs).read_text(encoding="utf-8"))
+        # Caller must specify the production recipe. A file timestamp alone cannot attest it.
+        return (recipe is None or not isinstance(receipt, dict) or receipt.get("recipe") != recipe
+                or receipt.get("outputs") != _files(outputs))
+    except (OSError, ValueError):
         return True
-    return min(os.path.getmtime(o) for o in outputs) < newest_mtime(inputs)
 
 
-def residuals_match():
+@dataclass
+class Stage:
+    label: str
+    command: list
+    inputs: list
+    outputs: list
+    code: list
+    images: bool = False
+    validate: Callable[[], bool] | None = None
+    cwd: str | None = None
+
+    def recipe(self):
+        result = dict(version=1, argv=list(map(str, self.command[1:])),
+                      code=_files(self.code), inputs=_files(self.inputs))
+        if self.images:
+            result["frames"] = {}
+            for side, names in stereo_frames(ROOT).items():
+                hashes = frame_hashes(names)
+                # Use the ordered filenames as well as pixels. A retimed or
+                # renumbered acquisition must not reuse an earlier stage.
+                items = [(Path(p).name, h) for p, h in zip(names, hashes, strict=True)]
+                result["frames"][side] = dict(
+                    count=len(items), first=items[0][0], last=items[-1][0],
+                    sha256=hashlib.sha256(json.dumps(items).encode()).hexdigest())
+        return result
+
+    def current(self):
+        if not self.outputs or FORCE or not self.receipt.is_file():
+            return False
+        try:
+            return not stale(self.outputs, self.inputs, self.recipe()) and (
+                self.validate is None or self.validate())
+        except (OSError, ValueError):
+            return False
+
+    @property
+    def receipt(self):
+        return _receipt_path(self.outputs)
+
+    def publish(self, before):
+        """Commit a receipt only after both sides succeed and all sources are rechecked."""
+        if self.validate is not None and not self.validate():
+            raise RuntimeError(f"{self.label}: invalid stage output")
+        outputs = _files(self.outputs)
+        if self.recipe() != before:
+            raise RuntimeError(f"{self.label}: inputs changed during execution")
+        path = self.receipt
+        with tempfile.TemporaryDirectory(dir=path.parent) as td:
+            tmp = Path(td) / "receipt.json"
+            tmp.write_text(json.dumps(dict(recipe=before, outputs=outputs), indent=2,
+                                      allow_nan=False) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+
+    def execute(self):
+        if not self.outputs:
+            run(self.label, self.command, cwd=self.cwd)
+            return
+        if self.current():
+            print(f"[阶段 {self.label}] 输入、代码、参数及产物签名一致，跳过", flush=True)
+            return
+        before = self.recipe()
+        self.receipt.unlink(missing_ok=True)
+        run(self.label, self.command, cwd=self.cwd)
+        self.publish(before)
+
+
+def residuals_match(primary=None, clean=None, det=None):
+    primary, clean, det = primary or TRAJ_3D, clean or TRAJ2D_JC, det or DET_V3
     from zipfile import BadZipFile
-    from particle_processing.rematch_rectified import dy_input_hashes, load_point_residuals
+    from particle_processing.rematch_rectified import production_match_hashes, load_point_residuals
 
     try:
-        hashes = dy_input_hashes(TRAJ2D_JC["left"], TRAJ2D_JC["right"], CALIB)
-        load_point_residuals(TRAJ_3D, source_hashes=hashes)
+        hashes = production_match_hashes(clean["left"], clean["right"], CALIB, det["left"], det["right"])
+        load_point_residuals(primary, source_hashes=hashes)
     except (OSError, ValueError, KeyError, IndexError, TypeError, EOFError, BadZipFile) as exc:
         print(f"[阶段 3/6] 逐点纵差需重新生成，{exc}")
         return False
@@ -273,96 +354,104 @@ def backup_baseline():
     print(f"[备份] 已保存 {len(existing)} 个生产文件至 {destination}")
 
 
-def main():
+def production_stages(output_dir=None):
+    """Build the same processing plan for default or isolated output paths."""
+    isolated = output_dir is not None
+    if isolated:
+        output_dir = Path(output_dir).resolve()
+        def paths(folder, records):
+            return {s: str(output_dir / "data" / folder / Path(p).name) for s, p in records.items()}
+        det = paths("detections", DET_V3)
+        tracks = paths("trajectories", TRAJ2D)
+        clean = paths("trajectories", TRAJ2D_JC)
+        primary = str(output_dir / "data/trajectories" / Path(TRAJ_3D).name)
+        ids = str(sidecar_path(primary, "_ids"))
+        annotation = str(Path(primary).with_suffix("")) + "_dy.npz"
+        model = str(output_dir / "pinn_real.pt")
+        png, field = (str(output_dir / name) for name in ("final_result.png", "final_field.npz"))
+        folder = str(output_dir)
+    else:
+        det, tracks, clean = DET_V3, TRAJ2D, TRAJ2D_JC
+        primary, ids, annotation = TRAJ_3D, TRAJ_IDS, TRAJ_DY
+        model, png, field, folder = PINN_PT, FINAL_PNG, FINAL_NPZ, REAL_RUN
+
+    code_root = Path(__file__).resolve().parent
+    def pp(*names):
+        return [code_root / "particle_processing" / (name + ".py") for name in names]
+
+    def wm(*names):
+        return [code_root / "wave_modeling" / (name + ".py") for name in names]
+
+    cameras = ("left", "right")
+    det_files = [det[s] for s in cameras] + [str(sidecar_path(det[s], "_meta")) for s in cameras]
+    both = [tracks[s] for s in cameras]
+    cuts = [clean[s] for s in cameras]
+    common = pp("archive_pairs", "frame_identity", "detection_output")
+    training = wm("pinn_v2", "run_real_pinn", "diag_hovmoller_xcorr", "eval_c_block_bootstrap",
+                  "production_paths") + pp("archive_pairs")
+    detect = [PY, "particle_processing/02c_detection_v3_localmax.py", "both", "--tag=v3"]
+    if isolated:
+        detect += ["--output-root", folder]
+    return [
+        Stage("0/6 v3 检测", detect, [CALIB], det_files,
+              common + pp("02c_detection_v3_localmax"), images=True,
+              validate=lambda: all(pair_is_current(det[s], "_meta") for s in cameras)),
+        Stage("1/6 物理外观跟踪",
+              [PY, "particle_processing/03b_tracker_appearance.py", det["left"], det["right"], *both,
+               "--no-foam", "--max-age", "8", "--gate-near", "5", "--gate-far", "50", "--ncc-thr", "0.55"],
+              det_files + [CALIB], both, common + pp("03b_tracker_appearance", "rematch_rectified"), images=True),
+        Stage("2/6 跳切清洗",
+              [PY, "particle_processing/clean_tracks_jumpcut.py", "--src", *both, "--dst", *cuts,
+               "--step-abs", "5", "--step-per-frame", "2.5"],
+              both, cuts, pp("clean_tracks_jumpcut", "rematch_rectified")),
+        Stage("3/6 双目匹配及连续性筛选",
+              [PY, "rematch_dino_v2.py", *cuts, primary, "--hung-only", "--stereo-continuity",
+               f'--left-detections={det["left"]}', f'--right-detections={det["right"]}'],
+              [*cuts, *det_files, CALIB], [primary, ids, annotation],
+              common + pp("rematch_dino_v2", "rematch_rectified", "rematch_dino_common", "stereo_continuity"),
+              validate=lambda: pair_is_current(primary, "_ids") and residuals_match(primary, clean, det),
+              cwd=os.path.join(ROOT, "particle_processing")),
+        Stage("4/6 相位测速", [PY, "wave_modeling/eval_tracks.py", primary, "生产链 v3+物理修复"], [], [], []),
+        Stage("4b/6 欧拉平面波留出基线", [PY, "wave_modeling/eval_planewave_baseline.py", primary], [], [], []),
+        Stage("5/6 方向先验 PINN", [PY, "wave_modeling/run_real_pinn.py", primary, "--output-dir", folder],
+              [primary, ids], [model, os.path.join(folder, "field_comparison.png")], training,
+              validate=lambda: checkpoint_matches(model, primary)),
+        Stage("6/6 最终可视化", [PY, "wave_modeling/final_visualize.py", primary,
+              "--checkpoint", model, "--output-dir", folder], [model, primary, ids], [png, field],
+              training + wm("final_visualize", "field_support"),
+              validate=lambda: field_matches(field, model, primary)),
+    ]
+
+
+def main(output_dir=None):
     t_start = time.time()
-
-    if not os.path.exists(CALIB):
-        sys.exit(f"[错误] 缺少标定文件: {CALIB}（请先运行 camera_calibration/calibrate_matlab_full.py）")
-    def pp(name):
-        return os.path.join(ROOT, "particle_processing", name + ".py")
-
-    def wm(name):
-        return os.path.join(ROOT, "wave_modeling", name + ".py")
-
-    imgs = stereo_frames(ROOT)
-    for side in imgs:
-        imgs[side].append(os.path.join(ROOT, f"data/{side}_images"))
-
-    backup_baseline()
-    # [0] v3 检测
-    detection_files = list(DET_V3.values()) + DET_META
-    detection_inputs = sum(imgs.values(), []) + [CALIB, pp("02c_detection_v3_localmax"), pp("detection_output"), pp("archive_pairs"), pp("frame_identity")]
-    if stale(detection_files, detection_inputs) or any(
-        not pair_is_current(det, "_meta") for det in DET_V3.values()
-    ):
-        run("0/6 v3 检测（双侧）",
-            [PY, "particle_processing/02c_detection_v3_localmax.py", "both"])
-    else:
-        print("[阶段 0/6] v3 检测已缓存且未过期，跳过")
-
-    # [1] 物理外观跟踪（--no-foam：剔除天然水沫检测点）
-    if stale(TRAJ2D.values(), detection_files + [CALIB, pp("03b_tracker_appearance")]):
-        run("1/6 物理外观跟踪（泡沫过滤）",
-            [PY, "particle_processing/03b_tracker_appearance.py",
-             DET_V3["left"], DET_V3["right"], TRAJ2D["left"], TRAJ2D["right"],
-             "--no-foam"])
-    else:
-        print("[阶段 1/6] 2D 轨迹已缓存且未过期，跳过")
-
-    # [2] 物理跳切清洗
-    if stale(TRAJ2D_JC.values(), list(TRAJ2D.values()) + [pp("clean_tracks_jumpcut")]):
-        run("2/6 跳切清洗",
-            [PY, "particle_processing/clean_tracks_jumpcut.py",
-             "--src", TRAJ2D["left"], TRAJ2D["right"],
-             "--dst", TRAJ2D_JC["left"], TRAJ2D_JC["right"]])
-    else:
-        print("[阶段 2/6] 跳切清洗已缓存且未过期，跳过")
-
-    # [3] 跨相机几何匹配（匈牙利一对一，不依赖 DINO 描述子；DINO 消融对比见 rematch_dino_v2.py 不加 --hung-only）
-    match_inputs = list(TRAJ2D_JC.values()) + [CALIB, pp("rematch_dino_v2"), pp("rematch_rectified"), pp("rematch_dino_common"), pp("archive_pairs")]
-    if (stale([TRAJ_3D, TRAJ_IDS, TRAJ_DY], match_inputs)
-            or not pair_is_current(TRAJ_3D, "_ids") or not residuals_match()):
-        run("3/6 跨相机匹配（零先验自动视差平面 + 极线漂移校正 + 匈牙利 1-to-1）",
-            [PY, "rematch_dino_v2.py", TRAJ2D_JC["left"], TRAJ2D_JC["right"],
-             TRAJ_3D, "--hung-only"],
-            cwd=os.path.join(ROOT, "particle_processing"))
-    else:
-        print("[阶段 3/6] 3D 轨迹已缓存且未过期，跳过")
-
-    # [4] 相干性与基线评估（每次必跑，是裁判）
-    run("4/6 相干性评估（欧拉/拉格朗日参考系）",
-        [PY, "wave_modeling/eval_tracks.py", TRAJ_3D, "生产链 v3+物理修复"])
-    run("4b/6 欧拉平面波留出基线",
-        [PY, "wave_modeling/eval_planewave_baseline.py", TRAJ_3D])
-
-    # [5] PINN（默认 learn_c=True 自主反演相速）
-    pinn_inputs = [TRAJ_3D, TRAJ_IDS, wm("pinn_v2"), wm("run_real_pinn"),
-                   wm("diag_hovmoller_xcorr"), wm("eval_c_block_bootstrap")]
-    if stale([PINN_PT], pinn_inputs) or not checkpoint_matches(PINN_PT, TRAJ_3D):
-        run("5/6 方向先验 PINN（learn_c=True）",
-            [PY, "wave_modeling/run_real_pinn.py", TRAJ_3D])
-        if not checkpoint_matches(PINN_PT, TRAJ_3D):
-            sys.exit("新 PINN 未通过完整性检查")
-    else:
-        print("[阶段 5/6] PINN 已缓存且未过期，跳过")
-
-    # [6] 最终可视化
-    field_inputs = [PINN_PT, TRAJ_3D, TRAJ_IDS, wm("final_visualize"), wm("field_support"),
-                    wm("diag_hovmoller_xcorr")]
-    if stale([FINAL_PNG, FINAL_NPZ], field_inputs) or not field_matches(FINAL_NPZ, PINN_PT, TRAJ_3D):
-        run("6/6 最终可视化",
-            [PY, "wave_modeling/final_visualize.py", TRAJ_3D])
-        if not field_matches(FINAL_NPZ, PINN_PT, TRAJ_3D):
-            sys.exit("新波场未通过完整性检查")
-    else:
-        print("[阶段 6/6] 最终可视化已缓存且未过期，跳过")
-
-    print(f"\n全链路完成，总用时 {(time.time() - t_start) / 60:.1f} 分钟。"
-          f"成果：{FINAL_PNG}, {FINAL_NPZ}")
+    if not os.path.isfile(CALIB):
+        sys.exit(f"[错误] 缺少标定文件: {CALIB}")
+    stereo_frames(ROOT)
+    folder = Path(REAL_RUN if output_dir is None else output_dir).resolve()
+    with writer_lock(folder):
+        if output_dir is None:
+            backup_baseline()
+        else:
+            # Do not adopt an existing experiment or a frozen snapshot.
+            folder.mkdir(exist_ok=True, parents=True)
+            marker = folder / ".sjtu-pipeline"
+            if not marker.exists():
+                if any(folder.iterdir()):
+                    raise ValueError("Choose a new output directory or a previous isolated pipeline run")
+                marker.write_text("sjtu-v1", encoding="utf-8")
+            elif marker.read_text(encoding="utf-8") != "sjtu-v1":
+                raise ValueError("Unknown pipeline output directory")
+        steps = production_stages(output_dir)
+        for step in steps:
+            step.execute()
+    print(f"全链路完成，总用时 {(time.time() - t_start) / 60:.1f} 分钟。成果 {steps[-1].outputs}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--force", action="store_true", help="重跑全部阶段")
-    FORCE = parser.parse_args().force
-    main()
+    parser.add_argument("--output-dir", type=Path, help="独立运行目录，原图和标定仍来自本项目")
+    args = parser.parse_args()
+    FORCE = args.force
+    main(args.output_dir)

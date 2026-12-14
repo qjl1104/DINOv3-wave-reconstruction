@@ -7,7 +7,7 @@ import pandas as pd
 import torch
 
 from .blind_hole_core import GroupCVRidgeDecoder, make_group_folds, map_sustech_clusters
-from .datasets import fit_mean_plane, plane_tangent_basis
+from .datasets import eligible_b1_rows, fit_mean_plane, plane_tangent_basis
 from .decoders import _standardize_fit, _standardize_apply, _solve_ridge_torch
 
 
@@ -77,7 +77,8 @@ def forliu_folds(ds, setting=None, prefix="b1"):
         ids = np.random.default_rng(setting.seed).permutation(np.sort(raw.group_id.unique()))
         pool = ids[int(0.25 * len(ids)):]
         selected = pool[:setting.selected_groups]
-        if len(pool) != setting.pool_size or not set(setting.train.group_id).issubset(selected):
+        if (len(pool) != setting.pool_size or not set(setting.train.group_id).issubset(selected)
+                or not set(setting.test.group_id).issubset(ids[:len(ids) - len(pool)])):
             raise ValueError("Outer B1 groups do not match raw sampling identities")
         raw = raw.loc[raw.group_id.isin(selected)]
         xyz = raw[xyz_cols].to_numpy()
@@ -85,7 +86,9 @@ def forliu_folds(ds, setting=None, prefix="b1"):
         for project in (ds.project_left, ds.project_right):
             u, v = project(xyz).T
             keep &= (20 <= u) & (u < ds.w0 - 20) & (20 <= v) & (v < ds.h0 - 20)
-        raw = raw.loc[keep]
+        raw = eligible_b1_rows(raw.loc[keep], setting.min_observations)
+        if set(raw.group_id) != set(setting.train.group_id):
+            raise ValueError("Inner and outer B1 training groups differ after visibility checks")
         means = raw.groupby("track_id")[xyz_cols].transform("mean").to_numpy()
     else:
         means = np.stack([t[:, 1:4].mean(axis=0) for t in ds.b1_tracks_raw])[raw.track_id - 100000]
@@ -150,7 +153,7 @@ class GeometryRidge(GroupCVRidgeDecoder):
         held = []
         for fold in folds:
             x = torch.as_tensor(features(fold), dtype=torch.float32, device=self.device)
-            z = torch.as_tensor(fold.rows.eta_dyn.to_numpy(), dtype=torch.float32, device=self.device)
+            z = torch.as_tensor(fold.rows.eta_dyn.to_numpy(copy=True), dtype=torch.float32, device=self.device)
             if len(x) != len(z):
                 raise ValueError("Feature and fold row counts differ")
             tr = torch.as_tensor(fold.train, device=self.device)
@@ -178,6 +181,8 @@ class GeometryRidge(GroupCVRidgeDecoder):
             raise ValueError("Missing or invalid fold validation errors")
         best = self.alphas[np.argmin(scores)]
         X = torch.as_tensor(X, dtype=torch.float32, device=self.device)
+        if isinstance(y, np.ndarray) and not y.flags.writeable:
+            y = y.copy()
         y = torch.as_tensor(y, dtype=torch.float32, device=self.device)
         a, mu, sd, active = _standardize_fit(X)
         mean = y.mean()

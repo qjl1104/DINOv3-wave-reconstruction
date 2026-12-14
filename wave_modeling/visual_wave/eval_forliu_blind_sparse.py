@@ -120,6 +120,8 @@ def extract_seed_crops_blind(
     bgs: dict[str, tuple[np.ndarray, float]],
     query_splits: dict[str, tuple[pd.DataFrame, dict[int, int] | None]],
     runner: CropDinoRunner,
+    *,
+    paired_only: bool = False,
 ) -> dict:
     """GPU-accelerated blind-holed (R=64 px) L6+L12 DINO, MaskOnly, Pixel, and 2f Offset_oracle."""
     hole_px, px_regions, tok_in_np, tok_out_np = make_hole_and_ring_masks(R_BLIND)
@@ -127,6 +129,8 @@ def extract_seed_crops_blind(
     tok_in_t = torch.from_numpy(tok_in_np).to(runner.ext.device)
     tok_out_t = torch.from_numpy(tok_out_np).to(runner.ext.device)
     pix_gpu = GPUPixelStatsExtractor(px_regions, runner.ext.device)
+    # The paired repair study uses only actual-time masked delta crops t, t-4.
+    offsets = OFFSETS[:2] if paired_only else OFFSETS
 
     evaluated = 0
     requested = 0
@@ -140,9 +144,9 @@ def extract_seed_crops_blind(
         for sname, (df_s, _) in query_splits.items():
             n = len(df_s)
             res_rmf[(side, sname)] = np.zeros(n, dtype=np.float32)
-            for off in OFFSETS:
+            for off in offsets:
                 res_pix[(side, sname, off)] = np.empty((n, 30), dtype=np.float32)
-                if off in (0, 4):
+                if not paired_only and off in (0, 4):
                     res_off[(side, sname, off)] = np.full((n, 3 * K_NN + 2), 1e4, dtype=np.float64)
                     res_dino[("mask_only", side, sname, off)] = {
                         lay: np.empty((n, 2 * C), dtype=np.float16) for lay in runner.layers
@@ -160,7 +164,7 @@ def extract_seed_crops_blind(
             vs = df_s[f"v_{side}"].to_numpy(np.float64)
             for ri in range(len(df_s)):
                 bfr = int(perm[frs[ri]]) if perm is not None else int(frs[ri])
-                for off in OFFSETS:
+                for off in offsets:
                     frame_jobs.setdefault(bfr - off, []).append((sname, off, ri, float(us[ri]), float(vs[ri])))
 
         buf_meta_md: list[list[tuple[str, int, int]]] = []
@@ -215,7 +219,7 @@ def extract_seed_crops_blind(
                 c_mask[hole_px] = 0
                 mask_jobs = []
                 for sname, off, ri, u_raw, v_raw in jobs:
-                    if off in (0, 4):
+                    if not paired_only and off in (0, 4):
                         mask_jobs.append((sname, off, ri))
                         res_off[(side, sname, off)][ri] = extract_crop_offset_oracle_row(
                             c_mask, u_raw, v_raw, ds.w0, ds.h0, k_nn=K_NN
@@ -370,7 +374,7 @@ def main():
     ds = ForLiuAdapter(sparse_only=True)
 
     needed_frs = sorted({fr - off for fr in ds.b1_frs for off in OFFSETS if fr - off >= 0})
-    print(f"[预载] 缓存 {len(needed_frs)} 对 For Liu B1 原片与原生掩膜 (R_blind={R_BLIND} px, v4 含 WT 与 Pixel 融合)...", flush=True)
+    print(f"[预载] 缓存 {len(needed_frs)} 对 For Liu B1 原片与原生掩膜 (R_blind={R_BLIND} px, v5 每段至少两次观测)...", flush=True)
     raw_cache, mask_cache = preload_forliu_b1(ds, needed_frs)
     bgs = {s: fit_bg_from_cache(raw_cache, mask_cache, s, ds.b1_frs) for s in ds.sides}
     print(f"  完成 ({time.time() - t0:.1f}s) | BG d_scale L={bgs['L'][1]:.2f}, R={bgs['R'][1]:.2f}", flush=True)
@@ -516,6 +520,7 @@ def main():
                 ("5b_GaussianBlend (Anchor+BlindDINO)", pred_gb_dino, pred_gb_dino_wt),
             ]
             predictions = dict(frame=df_te.frame.to_numpy(), track_id=df_te.track_id.to_numpy(),
+                               n_center=df_te.n_center.to_numpy(),
                                group_id=df_te.group_id.to_numpy(), score_truth=y_te,
                                supported=supported, in_hull=in_hull)
             for ml, raw_pp, raw_wt in eval_list:
@@ -596,7 +601,7 @@ def main():
         "5b_GaussianBlend (Anchor+BlindDINO)",
     ]
     summary_rows = []
-    print(f"\n{'=' * 104}\n[方案 B v4 3-Seed 汇总] For Liu B1 标签抽稀边界测试 (R_blind={R_BLIND} px, 全场未标注粒子仍在场)\n{'=' * 104}", flush=True)
+    print(f"\n{'=' * 104}\n[方案 B v5 3-Seed 汇总] For Liu B1 标签抽稀边界测试 (R_blind={R_BLIND} px, 全场未标注粒子仍在场)\n{'=' * 104}", flush=True)
     for sp in [5.0, 10.0, 25.0, 100.0]:
         print(f"  === Label Sparsity {sp:.0f}% ===", flush=True)
         pix_ref = df_seed[(df_seed["sparsity_pct"] == sp) & (df_seed["method"] == "3_Pixel_Delta (R=64, 2f)")].set_index("seed")
@@ -662,7 +667,8 @@ def main():
     pd.DataFrame(summary_rows).to_csv(OUT_DIR / "forliu_blind_sparse_summary.csv", index=False)
     (OUT_DIR / "forliu_blind_sparse_meta.json").write_text(
         json.dumps({
-            "version": "v4_fold_geometry",
+            "version": "v5_min_two",
+            "min_center_observations": 2,
             "crop_batch_size": BATCH_SIZE,
             "inner_validation": "5-fold known groups, training-only plane, projected queries and local heights.",
             "background": "Shared unlabelled B1 images (same-window interpolation).",
@@ -676,7 +682,7 @@ def main():
         }, indent=2),
         encoding="utf-8",
     )
-    print(f"\n[完成] 方案 B v4 总耗时 {time.time() - t0:.1f}s -> {OUT_DIR / 'forliu_blind_sparse_summary.csv'}", flush=True)
+    print(f"\n[完成] 方案 B v5 总耗时 {time.time() - t0:.1f}s -> {OUT_DIR / 'forliu_blind_sparse_summary.csv'}", flush=True)
 
 
 if __name__ == "__main__":

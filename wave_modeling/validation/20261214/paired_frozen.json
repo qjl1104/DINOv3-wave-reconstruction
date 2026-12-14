@@ -1,0 +1,93 @@
+{
+  "original_split": {
+    "mode": "cluster",
+    "ids_sha256": "2a58b747f0779045fc3afcf341f2554c8d1ba67bc030a92ad1ca4cd5e58a316d",
+    "train_segments": 814,
+    "test_segments": 193,
+    "train_clusters": 750,
+    "test_clusters": 187,
+    "shared_clusters": 0,
+    "shared_test_segments": 0
+  },
+  "test_points": 72488,
+  "target_sha256": "5567a6a6dc7a1e517b493be48a74b8da61bc4714c7967062ffbf86fee4137187",
+  "frozen_training_geometry": [
+    "pca",
+    "rotation",
+    "bounds"
+  ],
+  "baseline_sha256": "af1b8d2d1f292347cd4a365b393d3a6222c363c748c72e826c28bd23ff5a6225",
+  "filtered_sha256": "787fd55a043d0ad7b2173ebb5715be2787883df5c1ff12d04788e5a3b1baa3ac",
+  "baseline_training_points": 304468,
+  "filtered_training_points": 301530,
+  "retained_training_clusters": 742,
+  "before": {
+    "c_mm_s": 1992.24755859375,
+    "rmse_mm": 4.44617805778595,
+    "length": {
+      "threshold_observations": 63,
+      "short_segments": 106,
+      "long_segments": 87,
+      "short": {
+        "points": 4075,
+        "rmse_mm": 15.927040341014957,
+        "sse_fraction": 0.7213697949711769
+      },
+      "long": {
+        "points": 68413,
+        "rmse_mm": 2.4158206510928077,
+        "sse_fraction": 0.278630205028823
+      },
+      "mixed": {
+        "points": 0,
+        "rmse_mm": null,
+        "sse_fraction": 0.0
+      }
+    },
+    "centered_rmse_mm": 1.8975403219396931,
+    "pde": {
+      "points": 30000,
+      "relative_rms": 0.005155681232000206
+    }
+  },
+  "after": {
+    "c_mm_s": 1992.5953369140625,
+    "rmse_mm": 4.4394543096104995,
+    "length": {
+      "threshold_observations": 63,
+      "short_segments": 106,
+      "long_segments": 87,
+      "short": {
+        "points": 4075,
+        "rmse_mm": 15.899504141323082,
+        "sse_fraction": 0.7210567964807639
+      },
+      "long": {
+        "points": 68413,
+        "rmse_mm": 2.4135217884931666,
+        "sse_fraction": 0.27894320351923607
+      },
+      "mixed": {
+        "points": 0,
+        "rmse_mm": null,
+        "sse_fraction": 0.0
+      }
+    },
+    "centered_rmse_mm": 1.8914880179669145,
+    "pde": {
+      "points": 30000,
+      "relative_rms": 0.006736092417952298
+    }
+  },
+  "paired_ci95": {
+    "test_clusters": 187,
+    "replicates": 2000,
+    "after_minus_before_mm": [
+      -0.03239946583082849,
+      0.01722874935279527
+    ]
+  },
+  "reference_checkpoint_sha256": "1c053c63df17a198985a2a8124707e45e375449d3b3a3f1951824149881de71f",
+  "paired_points_sha256": "4fcd300b7a0ca1a8ded02d0cd7df8b703430bb341b13623af68e0f31125f59fb",
+  "paired_model_sha256": "4894aa49941e9ba443818eeb59f0b4c5aa87615fd2e9096930f33a0f86c29808"
+}

@@ -9,8 +9,11 @@ v2 轨迹 × DINOv3 辅助匹配（canonical 链上的 DINO 增强实验）。
 
 用法：../.venv_fs/Scripts/python.exe rematch_dino_v2.py
 输出：../data/trajectories/trajectories_3d_v2_dino.pkl + 统计打印
+SJTU 50 Hz 逐点连续性筛选：traj_l traj_r out_pkl --hung-only --stereo-continuity
+  --left-detections=左v3检测.pkl --right-detections=右v3检测.pkl
 """
 
+import argparse
 import os
 import pickle
 import sys
@@ -49,34 +52,53 @@ def main():
     #   5 参：rematch_dino_v2.py traj_l traj_r desc_l desc_r out_pkl [--hung-only] [--no-auto-plane | --fixed-plane=a,b,c]
     #   3 参（仅 --hung-only）：rematch_dino_v2.py traj_l traj_r out_pkl --hung-only
     # --hung-only: 只做几何匈牙利一对一匹配（生产口径），不读取也不依赖 DINO 描述子
-    pos = [a for a in sys.argv[1:] if not a.startswith("--")]
-    hung_only = "--hung-only" in sys.argv
-    if "--no-auto-plane" in sys.argv:
-        rr.DISP_PLANE = None
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("paths", nargs="*")
+    parser.add_argument("--hung-only", action="store_true")
+    parser.add_argument("--no-auto-plane", action="store_true")
+    parser.add_argument("--fixed-plane")
+    parser.add_argument("--plane-tol", type=float)
+    parser.add_argument("--stereo-continuity", action="store_true")
+    parser.add_argument("--left-detections")
+    parser.add_argument("--right-detections")
+    args = parser.parse_intermixed_args()
+    pos, hung_only = args.paths, args.hung_only
+    if len(pos) not in ((0, 3, 5) if hung_only else (0, 5)):
+        parser.error("Expected both stereo paths and an output, with descriptor paths in DINO mode")
+    rr.DISP_PLANE = None
+    rr.DISP_PLANE_AUTO = not args.no_auto_plane
+    rr.DISP_PLANE_TOL = args.plane_tol
+    if args.fixed_plane is not None:
+        vals = [float(x) for x in args.fixed_plane.split(",")]
+        if len(vals) != 3 or not np.isfinite(vals).all():
+            parser.error("--fixed-plane 需要 3 个逗号分隔的有限系数 a,b,c")
+        rr.DISP_PLANE = tuple(vals)
         rr.DISP_PLANE_AUTO = False
-    for a in sys.argv[1:]:
-        if a.startswith("--fixed-plane="):
-            vals = [float(x) for x in a.split("=", 1)[1].split(",")]
-            if len(vals) != 3:
-                raise ValueError("--fixed-plane 需要 3 个逗号分隔系数 a,b,c")
-            rr.DISP_PLANE = tuple(vals)
-            rr.DISP_PLANE_AUTO = False
-        elif a.startswith("--plane-tol="):
-            rr.DISP_PLANE_TOL = float(a.split("=", 1)[1])
+    if args.plane_tol is not None and (args.plane_tol <= 0 or not np.isfinite(args.plane_tol)):
+        parser.error("--plane-tol must be finite and positive")
+    detections = None
+    if args.stereo_continuity:
+        if not (hung_only and args.left_detections and args.right_detections):
+            parser.error("--stereo-continuity requires --hung-only and both detection files")
+        detections = (args.left_detections, args.right_detections)
+    elif args.left_detections or args.right_detections:
+        parser.error("Detection paths require --stereo-continuity")
     if hung_only and len(pos) == 3:
         traj_l, traj_r, out_pkl = pos[0], pos[1], pos[2]
         desc_l = desc_r = None
-    elif not hung_only and len(pos) not in (0, 5):
-        raise ValueError(
-            f"非 --hung-only 模式需要 0 或 5 个位置参数 (traj_l traj_r desc_l desc_r out_pkl)，收到 {len(pos)} 个: {pos}"
-        )
     else:
         traj_l = pos[0] if len(pos) > 0 else rr.TRAJ_L
         traj_r = pos[1] if len(pos) > 1 else rr.TRAJ_R
         desc_l = pos[2] if len(pos) > 2 else os.path.join(ROOT, "DINOv3/desc_v2tracks_left.pkl")
         desc_r = pos[3] if len(pos) > 3 else os.path.join(ROOT, "DINOv3/desc_v2tracks_right.pkl")
         out_pkl = pos[4] if len(pos) > 4 else OUT_PKL
-    hashes = rr.dy_input_hashes(traj_l, traj_r, CALIB)
+    def inputs():
+        return rr.match_hashes(traj_l, traj_r, CALIB, hung_only=hung_only,
+                               auto_plane=rr.DISP_PLANE_AUTO, plane=rr.DISP_PLANE,
+                               tolerance=rr.DISP_PLANE_TOL, detections=detections,
+                               descriptors=(desc_l, desc_r))
+
+    hashes = inputs()
     with open(traj_l, "rb") as f:
         raw_left = pickle.load(f)
     with open(traj_r, "rb") as f:
@@ -144,7 +166,10 @@ def main():
     ids_pkl = sidecar_path(out_pkl, "_ids")
     accepted = [pair for pair, ok in zip(pairs, keep_mask) if ok]
     residuals = rr.point_residuals(kept, accepted, raw_left, raw_right, rr.LAST_DY0_CURVE)
-    if hashes != rr.dy_input_hashes(traj_l, traj_r, CALIB):
+    if detections is not None:
+        from stereo_continuity import filter_stereo
+        kept, residuals = filter_stereo(kept, accepted, raw_left, raw_right, detections, residuals)
+    if hashes != inputs():
         raise RuntimeError("Stereo inputs changed during matching")
     with writer_lock(out_pkl):
         save_pair(out_pkl, "_ids", kept, ids)

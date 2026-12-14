@@ -283,7 +283,6 @@ def render_fig2_dense_wavefield(output_dir, STUDY_DIR) -> Path:
     ci_te = cluster_bootstrap_metrics(te_true, te_pred, te_clus, n_boot=2000, seed=2026)
     diag_te = compute_extended_diagnostics(ds.df_primary, te_true, te_pred, ds.sides, ds.w0, ds.h0)
     ref = summary["stereo_train_ref"]
-    te_audit = summary.get("test_gt_wavefield_audit", {})
     w20_36 = summary["wave_20_36s"]
     p_all = w20_36["all_20_36s"]
     p_gap = w20_36.get("unlabeled_sparse_gap_20_26s", w20_36.get("empty_gap_20_26s", {}))
@@ -393,10 +392,10 @@ def render_fig2_dense_wavefield(output_dir, STUDY_DIR) -> Path:
     Hc = H_wave - H_wave.mean(axis=0, keepdims=True)
     im_h = ax_d1.pcolormesh(wave_t, s_mm, Hc.T, cmap="RdBu_r", vmin=-25, vmax=25, shading="auto")
     ax_d1.axvline(26.0, color="black", ls="--", lw=1.2)
-    ax_d1.text(23.0, s_mm[-1] - 25, "20-26 s\n(traveling)", ha="center", va="top",
+    ax_d1.text(23.0, s_mm[-1] - 25, "20-26 s\n(transition)", ha="center", va="top",
                fontsize=7.0, fontweight="bold",
                bbox=dict(boxstyle="round,pad=0.18", fc="white", alpha=0.88))
-    ax_d1.text(31.1, s_mm[-1] - 25, "26-36 s\n(reflected)", ha="center", va="top",
+    ax_d1.text(31.1, s_mm[-1] - 25, "26-36 s\n(test)", ha="center", va="top",
                fontsize=7.0, fontweight="bold", color="#b71c1c",
                bbox=dict(boxstyle="round,pad=0.18", fc="white", alpha=0.88))
     ax_d1.set_xlabel("Time (s)")
@@ -418,8 +417,7 @@ def render_fig2_dense_wavefield(output_dir, STUDY_DIR) -> Path:
     ax_d2.axvline(ref["f_hz"], color="#d62728", ls="--", lw=1.5, label=f"Train stereo ({ref['f_hz']:.2f} Hz)")
     ax_d2.set_xlabel("Frequency (Hz)")
     ax_d2.set_ylabel("Norm. Amplitude")
-    ax_d2.set_title("(d2) Spectrum & Reflection Audit", fontsize=9.4)
-    refl_r = te_audit.get("reflection_ratio", float("nan"))
+    ax_d2.set_title("(d2) Spectrum and spatial support", fontsize=9.4)
     support = zt_sub.get("frequency_support", {})
     zt_line = ""
     if support:
@@ -429,9 +427,9 @@ def render_fig2_dense_wavefield(output_dir, STUDY_DIR) -> Path:
     ax_d2.text(
         0.97, 0.64,
         f"Train 14-20s stereo:\n  f={ref['f_hz']:.2f}Hz, lam={ref['lambda_m']:.2f}m\n"
-        f"Sparse Gap 20-26s:\n  f={p_gap['f_vis_hz']:.2f}Hz, lam={p_gap['lambda_vis_m']:.2f}m\n"
+        f"Sparse Gap 20-26s:\n  f={p_gap['f_vis_hz']:.2f}Hz\n"
         f"{zt_line}"
-        f"Test 26-36s stereo:\n  refl={refl_r:.0%} (standing)",
+        "Reflection unresolved",
         transform=ax_d2.transAxes, ha="right", va="top", fontsize=6.6,
         bbox=dict(boxstyle="round,pad=0.24", fc="white", ec="#cccccc", alpha=0.93),
     )

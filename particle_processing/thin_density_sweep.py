@@ -12,6 +12,7 @@
     在没有足够互谱对的档位记录已有数据量，CI 留空）
 
 按输入、代码和产物内容校验缓存。CSV 区分成功、零段、有效对不足及执行错误。
+默认复现旧几何口径。--stereo-continuity 启用 SJTU 50 Hz 点级筛选，邻域只取本轮抽稀检测。
 
 产物路径（全部为新路径，绝不触碰 canonical）：
   data/detections/thin/detections_{side}_v3_thin{pct}_s{seed}.pkl(+_meta)
@@ -60,7 +61,7 @@ LOG_PATH = os.path.join(ROOT, "wave_modeling", "real_run", "thin_density_sweep_s
 ALL_COMBOS = [(0.5, [1]), (0.25, [1]), (0.1, [1]),
               (0.05, [1, 2, 3]), (0.01, [1, 2, 3])]
 
-CSV_FIELDS = ["p", "seed", "n_det_left", "n_det_right",
+CSV_FIELDS = ["p", "seed", "stereo_continuity", "n_det_left", "n_det_right",
               "n_traj2d_left", "n_traj2d_right",
               "n_3d_seg", "n_3d_pts", "eta_std_mm", "peak_rate_pct", "n_ge100",
               "n_obs_ge100", *cache.BOOT_FIELDS, "c_mm_s", "ci_lo", "ci_hi", "status", "elapsed_s", "note", "input_sha256", "output_sha256"]
@@ -81,7 +82,7 @@ def paths(p, seed):
     return det, t2d, t2djc, desc, t3d
 
 
-def provenance():
+def provenance(continuity=False):
     dets = [os.path.join(DET_DIR, f"detections_{s}_v3{suffix}.pkl")
             for s in ("left", "right") for suffix in ("", "_meta")]
     common = [__file__, os.path.join(HERE, "sweep_cache.py"), os.path.join(HERE, "archive_pairs.py")]
@@ -93,8 +94,11 @@ def provenance():
     track_inputs = [calib, os.path.join(HERE, "03b_tracker_appearance.py"), os.path.join(HERE, "frame_identity.py")]
     track = cache.digest(thin, revisions, cache.input_digest(track_inputs))
     jumpcut = cache.digest(track, cache.input_digest([os.path.join(HERE, "clean_tracks_jumpcut.py")]))
-    match = cache.digest(jumpcut, cache.input_digest([os.path.join(HERE, name + ".py") for name in
-                               ("rematch_rectified", "rematch_dino_common", "rematch_dino_v2")]))
+    modules = ["rematch_rectified", "rematch_dino_common", "rematch_dino_v2"]
+    if continuity:
+        modules.append("stereo_continuity")
+    match = cache.digest(jumpcut, continuity, cache.input_digest(
+        [os.path.join(HERE, name + ".py") for name in modules]))
     return thin, track, jumpcut, match, cache.digest(match, cache.input_digest(cache.METRIC_FILES))
 
 
@@ -157,12 +161,13 @@ def append_row(row):
     print(f"[CSV] p={row['p']} s={row['seed']} status={row['status']}", flush=True)
 
 
-def run_combo(p, seed, fingerprints):
+def run_combo(p, seed, fingerprints, continuity=False):
     tag = f"thin{pct(p)}_s{seed}"
     label = f"抽稀 p={p} seed={seed}"
     det, t2d, t2djc, desc, t3d = paths(p, seed)
     thin_key, track_key, jumpcut_key, match_key = [cache.digest(key, p, seed) for key in fingerprints[:4]]
-    row = {"p": p, "seed": seed, "status": "ok", "note": "", "input_sha256": fingerprints[-1]}
+    row = {"p": p, "seed": seed, "status": "ok", "note": "", "input_sha256": fingerprints[-1],
+           "stereo_continuity": continuity}
     t_combo = time.time()
 
     def fail(stage, note=""):
@@ -215,18 +220,19 @@ def run_combo(p, seed, fingerprints):
         print(f"[{tag}/jumpcut] 已缓存且未过期，跳过", flush=True)
 
     # [4] 匈牙利一对一匹配（--hung-only 生产口径不依赖 DINO 描述子）
-    ids = os.path.splitext(t3d)[0] + "_ids.pkl"
-    if not cache.stage_cached([t3d, ids], match_key):
+    products = cache.match_products(t3d, continuity)
+    if not cache.stage_cached(products, match_key):
+        extra = cache.continuity_flags(det) if continuity else []
         ok, _ = run_stage(f"{tag}/match",
                           [PY, "rematch_dino_v2.py",
-                           t2djc["left"], t2djc["right"], t3d, "--hung-only"], HERE)
+                           t2djc["left"], t2djc["right"], t3d, "--hung-only", *extra], HERE)
         if not ok:
             return fail("match")
-        cache.record_stage([t3d, ids], match_key)
+        cache.record_stage(products, match_key)
     else:
         print(f"[{tag}/match] 已缓存且未过期，跳过", flush=True)
 
-    row["output_sha256"] = cache.output_digest([t3d, ids])
+    row["output_sha256"] = cache.output_digest(products)
     try:
         cache.evaluate_trial(row, t3d, tag, label, os.path.dirname(CSV_PATH), PY, run_stage)
     except (RuntimeError, ValueError) as exc:
@@ -245,6 +251,8 @@ def main():
     ap.add_argument("--seeds", type=int, nargs="*", default=None,
                     help="只跑这些 seed")
     ap.add_argument("--output-dir", help="保存本次检测、轨迹、指标及日志的目录")
+    ap.add_argument("--stereo-continuity", action="store_true",
+                    help="仅使用本次抽稀检测进行 SJTU 50 Hz 逐点连续性筛选，默认使用旧几何口径")
     args = ap.parse_args()
     if args.p is not None and not 0 <= args.p <= 1:
         ap.error("--p must be finite and in [0, 1]")
@@ -256,7 +264,7 @@ def main():
         LOG_PATH = os.path.join(THIN_TRAJ_DIR, os.path.basename(LOG_PATH))
     os.makedirs(THIN_TRAJ_DIR, exist_ok=True)
     os.makedirs(os.path.dirname(CSV_PATH), exist_ok=True)
-    fingerprints = provenance()
+    fingerprints = provenance(args.stereo_continuity)
     plan = ALL_COMBOS if args.p is None else [(args.p, dict(ALL_COMBOS).get(args.p, [1]))]
     combos = [(p, seed) for p, seeds in plan for seed in (args.seeds or seeds)]
     print(f"计划档位：{[(p, s) for p, s in combos]}", flush=True)
@@ -264,7 +272,7 @@ def main():
     failed = False
     for p, seed in combos:
         dets, tracks, cuts, _, t3d = paths(p, seed)
-        products = [t3d, os.path.splitext(t3d)[0] + "_ids.pkl"]
+        products = cache.match_products(t3d, args.stereo_continuity)
         detection_files = list(dets.values()) + [os.path.splitext(pkl)[0] + "_meta.pkl" for pkl in dets.values()]
         intermediates = [detection_files, list(tracks.values()), list(cuts.values())]
         with writer_lock(CSV_PATH):
@@ -275,11 +283,12 @@ def main():
                 print(f"[p={p} s={seed}] 当前配置和产物已缓存", flush=True)
                 continue
             try:
-                if not run_combo(p, seed, fingerprints):
+                if not run_combo(p, seed, fingerprints, args.stereo_continuity):
                     failed = True
             except Exception as exc:
                 failed = True
                 append_row({"p": p, "seed": seed, "status": "failed@exception",
+                            "stereo_continuity": args.stereo_continuity,
                             "input_sha256": fingerprints[-1], "note": repr(exc)[:350], "elapsed_s": 0})
     if failed:
         raise SystemExit(1)

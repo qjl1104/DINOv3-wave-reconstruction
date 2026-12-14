@@ -1,5 +1,6 @@
 """Distances from requested locations to training observations at the nearest frame."""
 import hashlib
+import itertools
 import json
 
 import numpy as np
@@ -50,6 +51,36 @@ def point_distances(trees, points, fps):
         if f in trees:
             dist[idx] = trees[f].query(points[idx, :2])[0]
     return dist
+
+
+def interpolation_support(axes, mask, queries):
+    """Require every nonzero trilinear coefficient to use a supported node.
+
+    On a grid face, a node on the opposite face has exactly zero weight.
+    Never clip or renormalize a query outside the box into supported data.
+    """
+    q = np.asarray(queries, dtype=float)
+    mask = np.asarray(mask)
+    if (len(axes) != 3 or q.ndim != 2 or q.shape[1] != 3 or not np.isfinite(q).all()
+            or mask.dtype != bool or mask.shape != tuple(map(len, axes))):
+        raise ValueError("Expected a boolean 3D grid and finite (N,3) queries")
+    inside = np.ones(len(q), dtype=bool)
+    indices, weights = [], []
+    for grid, values in zip(axes, q.T):
+        grid = np.asarray(grid, dtype=float)
+        if (grid.ndim != 1 or len(grid) < 2 or not np.isfinite(grid).all()
+                or np.any(np.diff(grid) <= 0)):
+            raise ValueError("Grid coordinates must be finite and strictly increasing")
+        inside &= (grid[0] <= values) & (values <= grid[-1])
+        i = (np.searchsorted(grid, values, side="right") - 1).clip(0, len(grid)-2)
+        indices.append((i, i+1))
+        weights.append((values < grid[i+1], values > grid[i]))
+    valid = inside.copy()
+    for sides in itertools.product((0, 1), repeat=3):
+        node = tuple(pair[s] for pair, s in zip(indices, sides))
+        active = np.logical_and.reduce([pair[s] for pair, s in zip(weights, sides)])
+        valid &= ~active | mask[node]
+    return inside, valid
 
 
 def support_scores(distance, errors):

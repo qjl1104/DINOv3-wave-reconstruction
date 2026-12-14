@@ -13,11 +13,8 @@ _debias/_dedup，只读调用）。三个实验共用同一份训练/评估代�
 - (a) 去泄漏片段留出：同一划分（同 seed 同片段），方向/c 先验改为
   【只用 train 片段】估计。与 control 之差即方向先验泄漏的贡献。
 - (b) 时间外推：按帧号排序，前 80% 时段的点训练、后 20% 时段预测。
-  预处理（PCA 平面、MAD 阈值、归一化 bounds）仍只在 train 时段拟合；
-  方向/c 先验只用 train 时段；debias 用各轨迹【train 段】的中位数
-  （偏移是时间常数，可由 train 段估计；若用 test 段自身中位数则把
-  test 均值信息透给评估，属轻微泄漏——train 段为空的轨迹才回退
-  自身中位数并计数报告）。
+  PCA、MAD、归一化和方向先验只用训练期。主分数只含用训练期中位数归零的轨迹。
+  新出现轨迹的事后相对高度、混合单元和历史汇总单列。
 
 模型/训练超参与原版完全一致：PINNWaveV2(sigmas=(0.5,0.3,8.0) 旋转系)、
 c 固定不参与训练、epochs=2500、lambda_phys=1.0、n_colloc=2048、
@@ -36,6 +33,8 @@ R² = 1 − MSE/Var(η_test)（>0 才比均值基线强）；RMSE = sqrt(MSE)（
 """
 
 import argparse
+import json
+from pathlib import Path
 import os
 import sys
 import time
@@ -52,17 +51,31 @@ FPS = rrp.FPS
 
 
 # ----------------------------------------------------------------------
-# 共用训练/评估（与 run_real_pinn.main() 的训练段逐行对应）
+# 固定波速的历史对照。生产入口另有自主反演波速的模型。
 # ----------------------------------------------------------------------
+def prediction_score(prediction, measured):
+    """Population R² against the sample mean. Never estimate an offset from predictions."""
+    pred, y = (np.asarray(v, dtype=float).reshape(-1) for v in (prediction, measured))
+    if pred.shape != y.shape or not np.isfinite(pred).all() or not np.isfinite(y).all():
+        raise ValueError("Invalid forecast comparison")
+    if not len(y):
+        return dict(n_te=0, r2=None, rmse=None)
+    mse, var, pred_std = float(np.mean((pred-y)**2)), float(y.var()), float(pred.std())
+    return dict(n_te=len(y), mse=mse, rmse=float(np.sqrt(mse)), r2=1.-mse/var if var else None,
+                eta_te_std=float(np.sqrt(var)), pred_std=pred_std, pred_mean=float(pred.mean()),
+                corr=float(np.corrcoef(pred, y)[0, 1]) if var and pred_std else None)
+
+
 def train_eval(pts_tr, pts_te, md, epochs=2500, device=DEVICE, seed=0,
-               log_every=500):
+               log_every=500, *, target_group=None, prediction_path=None):
     """md = measure_direction 的返回 (c, n_dir) 或 None。
     返回 dict(r2, rmse, ...)。"""
     c_meas, n_dir = (None, None) if md is None else md
     rotated = n_dir is not None
     R = np.eye(2)
     pts_tr = pts_tr.copy()
-    pts_te = pts_te.copy()
+    test = pts_te
+    pts_te = test.copy()
     if rotated:
         R = np.array([[n_dir[0], n_dir[1]], [-n_dir[1], n_dir[0]]])
         pts_tr[:, :2] = pts_tr[:, :2] @ R.T
@@ -74,7 +87,6 @@ def train_eval(pts_tr, pts_te, md, epochs=2500, device=DEVICE, seed=0,
     xyt = torch.tensor(pts_tr[:, [0, 1, 3]], dtype=torch.float32)
     eta_t = torch.tensor(pts_tr[:, 2:3], dtype=torch.float32)
     xyt_te = torch.tensor(pts_te[:, [0, 1, 3]], dtype=torch.float32)
-    eta_te = torch.tensor(pts_te[:, 2:3], dtype=torch.float32)
 
     sigmas = (0.5, 0.3, 8.0) if rotated else (0.5, 0.5, 8.0)
     torch.manual_seed(seed)   # 固定网络初始化，保证 control/(a) 同初始权重
@@ -84,19 +96,27 @@ def train_eval(pts_tr, pts_te, md, epochs=2500, device=DEVICE, seed=0,
                        device=device, seed=seed)
 
     model.eval()
+
+    # Predict exactly once. The legacy pooled score and all strata reuse the same rows.
     with torch.no_grad():
-        pred_te = torch.cat([model.predict(xyt_te[i:i + 4096].to(device))
-                             for i in range(0, len(xyt_te), 4096)]).cpu()
-    mse = torch.mean((pred_te - eta_te) ** 2).item()
-    var = eta_te.var().item()
-    corr = float(torch.corrcoef(
-        torch.cat([pred_te, eta_te], dim=1).T)[0, 1])
-    return {"r2": 1.0 - mse / var, "rmse": float(np.sqrt(mse)), "mse": mse,
-            "eta_te_std": float(eta_te.std().item()),
-            "pred_mean": float(pred_te.mean()), "pred_std": float(pred_te.std()),
-            "corr": corr, "c_prior": float(c_prior),
-            "n_dir": None if n_dir is None else tuple(float(x) for x in n_dir),
-            "rotated": rotated, "n_tr": len(pts_tr), "n_te": len(pts_te)}
+        pred = torch.cat([model.predict(x.to(device)) for x in xyt_te.split(4096)]).cpu().numpy().ravel()
+    primary = slice(None) if target_group is None else target_group == "training_median"
+    result = prediction_score(pred[primary], test[primary, 2])
+    if result["r2"] is None:
+        raise ValueError("Primary holdout needs nonconstant observed heights")
+    result.update(c_prior=float(c_prior), n_dir=None if n_dir is None else tuple(map(float, n_dir)),
+                  rotated=rotated, n_tr=len(pts_tr))
+    if target_group is not None:
+        result["diagnostic_scores"] = {"legacy_pooled": prediction_score(pred, test[:, 2])}
+        for name in ("posthoc_relative", "mixed"):
+            use = target_group == name
+            result["diagnostic_scores"][name] = prediction_score(pred[use], test[use, 2])
+        if prediction_path is not None:
+            prediction_path.parent.mkdir(parents=True, exist_ok=True)
+            with prediction_path.open("xb") as stream:
+                np.savez_compressed(stream, test=test, pred=pred, target_group=target_group)
+            result["predictions_sha256"] = rrp.file_sha256(prediction_path)
+    return result
 
 
 # ----------------------------------------------------------------------
@@ -119,84 +139,87 @@ def exp_segment_holdout(pkl, epochs, leak_direction):
 # (b)：时间外推——前 80% 时段训练，后 20% 时段预测
 # ----------------------------------------------------------------------
 def prepare_temporal_split(pkl, train_frac=0.8, min_len=20, verbose=True):
-    """按帧号切分时段。预处理（PCA/MAD/bounds）只拟合 train 时段；
-    debias 用各轨迹 train 段中位数（时间常数偏移，不用 test 段信息）。
-    返回 dict(series_tr, dedup_tr, dedup_te, f_split, n_fallback)。"""
+    """Use only training medians for the primary evaluation.
+
+    Condition on the existing reconstruction and segment selection. Cells
+    sharing a historical and a new track are isolated after deduplication.
+    Preserve the old pooled target only for explicitly named diagnostics.
+    """
+    if not 0 < train_frac < 1:
+        raise ValueError("train_frac must be in (0, 1)")
     trajs = rrp.load_trajectories(pkl, min_len)
+    if not trajs:
+        raise ValueError("No eligible segments")
     f_min = min(t[:, 0].min() for t in trajs)
     f_max = max(t[:, 0].max() for t in trajs)
     f_split = f_min + train_frac * (f_max - f_min)
+    early = [t[t[:, 0] <= f_split] for t in trajs]
+    tr_nonempty = [part for part in early if len(part) >= 2]
+    if not tr_nonempty or sum(map(len, tr_nonempty)) < 3:
+        raise ValueError("No usable training history")
+    series, c0, _, vt = rrp.pca_plane_coords(tr_nonempty)
+    _, eta_med, thr = rrp._mad_filter(series)
 
-    tr_parts, te_parts = [], []
-    for t in trajs:
-        m = t[:, 0] <= f_split
-        tr_parts.append(t[m])
-        te_parts.append(t[~m])
-    tr_nonempty = [p for p in tr_parts if len(p) >= 2]
+    def project(part):
+        if len(part) < 2:
+            return np.empty((0, 4))
+        xyz = part[:, 1:4] - c0
+        pts = np.c_[xyz @ vt[0], xyz @ vt[1], xyz @ vt[2], part[:, 0] / FPS]
+        return pts[np.abs(pts[:, 2] - eta_med) < thr]
 
-    # PCA 平面只在 train 时段拟合（c0/vt 为基底），MAD 阈值同样 train 拟合。
-    # test 时段不单独变换——下方逐轨迹循环用同一基底/MAD 引用重算，以便把
-    # 同一轨迹的 train/test 两段配对（debias 需要）。
-    series_tr_all, c0, n, vt = rrp.pca_plane_coords(tr_nonempty)
-    series_tr_all, eta_med, thr = rrp._mad_filter(series_tr_all)
-
-    # debias：逐轨迹用【train 段】中位数；train 段为空的轨迹回退 test 段
-    # 自身中位数（计数报告）。
-    e_u, e_v, n_vec = vt[0], vt[1], vt[2]
-    series_tr, series_te = [], []
-    n_fallback = 0
-    for tr_p, te_p in zip(tr_parts, te_parts):
-        s_tr = s_te = None
-        if len(tr_p) >= 2:
-            d = tr_p[:, 1:4] - c0
-            s_tr = np.c_[d @ e_u, d @ e_v, d @ n_vec, tr_p[:, 0] / FPS]
-            s_tr = s_tr[np.abs(s_tr[:, 2] - eta_med) < thr]
-        if len(te_p) >= 2:
-            d = te_p[:, 1:4] - c0
-            s_te = np.c_[d @ e_u, d @ e_v, d @ n_vec, te_p[:, 0] / FPS]
-            s_te = s_te[np.abs(s_te[:, 2] - eta_med) < thr]
-        if s_tr is None and s_te is None:
+    series_tr, series_te, relative = [], [], []
+    for tr_p, track in zip(early, trajs):
+        tr = project(tr_p)
+        te = project(track[track[:, 0] > f_split])
+        if len(tr):
+            offset = np.median(tr[:, 2])
+            tr[:, 2] -= offset
+            series_tr.append(tr)
+        if not len(te):
             continue
-        if s_tr is not None and len(s_tr):
-            med = np.median(s_tr[:, 2])
-        else:                                   # train 段缺失 → 回退
-            med = np.median(s_te[:, 2])
-            n_fallback += 1
-        if s_tr is not None and len(s_tr):
-            s_tr[:, 2] -= med
-            series_tr.append(s_tr)
-        if s_te is not None and len(s_te):
-            s_te[:, 2] -= med
-            series_te.append(s_te)
-
-    dedup_tr, dedup_te = rrp._dedup(series_tr), rrp._dedup(series_te)
+        if not len(tr):
+            if len(te) < 2:
+                continue  # centering a singleton would manufacture a zero label
+            offset = np.median(te[:, 2])
+        te[:, 2] -= offset
+        series_te.append(te)
+        relative.append(not len(tr))
+    if not series_tr or not series_te:
+        raise ValueError("No measurements remaining in one of the temporal partitions")
+    dedup_tr = rrp._dedup(series_tr)
+    all_te = np.vstack(series_te)
+    groups = rrp.dedup_groups(all_te)
+    pooled = rrp.group_means(all_te, groups)
+    posthoc = np.repeat(relative, list(map(len, series_te)))
+    count = np.bincount(groups, weights=posthoc)
+    known = count == 0
+    unknown = count == np.bincount(groups)
+    mixed = ~(known | unknown)
+    target_group = np.where(known, "training_median", np.where(unknown, "posthoc_relative", "mixed"))
+    counts = dict(history_segments=len(relative)-sum(relative), relative_segments=sum(relative),
+                  history_points=int((~posthoc).sum()), relative_points=int(posthoc.sum()),
+                  history_cells=int(known.sum()), relative_cells=int(unknown.sum()),
+                  mixed_cells=int(mixed.sum()), all_cells=len(pooled))
     if verbose:
-        print(f"[时间划分] 帧 {f_min:.0f}–{f_max:.0f}，切于 {f_split:.0f} "
-              f"(t={f_split / FPS:.2f}s，前 {train_frac:.0%} 时段) | "
-              f"train {len(series_tr)} 段 {len(dedup_tr)} 点 / "
-              f"test {len(series_te)} 段 {len(dedup_te)} 点 | "
-              f"train η std = {dedup_tr[:, 2].std():.2f} mm, "
-              f"test η std = {dedup_te[:, 2].std():.2f} mm | "
-              f"debias 回退自身中位数的轨迹 {n_fallback} 条")
-    return {"series_tr": series_tr, "dedup_tr": dedup_tr, "dedup_te": dedup_te,
-            "f_split": f_split, "n_fallback": n_fallback}
+        print(f"[时间划分] 分界 {f_split:.2f} 帧，训练 {len(dedup_tr)} 点，"
+              f"测试分组 {json.dumps(counts)}")
+    return dict(series_tr=series_tr, dedup_tr=dedup_tr, dedup_te=pooled[known],
+                dedup_te_relative=pooled[unknown], dedup_te_mixed=pooled[mixed], dedup_te_all=pooled,
+                target_group=target_group, f_split=f_split, n_fallback=sum(relative),
+                temporal_counts=counts, c0=c0, vt=vt)
 
 
-def exp_temporal_extrapolation(pkl, epochs, train_frac=0.8):
-    print(f"\n{'=' * 72}\n[实验] (b) 时间外推：前 {train_frac:.0%} 时段 → "
-          f"后 {1 - train_frac:.0%} 时段 | 方向先验仅 train\n{'=' * 72}",
-          flush=True)
+def exp_temporal_extrapolation(pkl, epochs, train_frac=0.8, prediction_path=None):
     d = prepare_temporal_split(pkl, train_frac=train_frac)
-    md = rrp.measure_direction(d["series_tr"])   # 仅 train 时段
-    res = train_eval(d["dedup_tr"], d["dedup_te"], md, epochs=epochs)
-    res["f_split"] = d["f_split"]
-    res["n_fallback"] = d["n_fallback"]
-    # 外推失败形态诊断：pred std≈η std 且 corr≈0 → 相位去相关（幅度对、
-    # 相位错）；pred std 远大于 η std → 幅度发散
-    print(f"[(b) 预测诊断] pred mean={res['pred_mean']:+.2f} mm, "
-          f"pred std={res['pred_std']:.2f} mm（真值 std="
-          f"{res['eta_te_std']:.2f}）, corr(pred,true)={res['corr']:+.3f}",
-          flush=True)
+    if not len(d["dedup_te"]):
+        raise ValueError("No held-out cell has an exclusively training-period reference")
+    md = rrp.measure_direction(d["series_tr"])
+    res = train_eval(d["dedup_tr"], d["dedup_te_all"], md, epochs=epochs,
+                     target_group=d["target_group"], prediction_path=prediction_path)
+    res.update(f_split=d["f_split"], n_fallback=d["n_fallback"],
+               temporal_counts=d["temporal_counts"], primary_target="training_median_only")
+    print("[外推] 仅历史零位为主分数，测试期去中心和旧混合口径另列")
+    print(json.dumps(res, allow_nan=False), flush=True)
     return res
 
 
@@ -211,7 +234,14 @@ def main():
                          "b=时间外推")
     ap.add_argument("--epochs", type=int, default=2500)
     ap.add_argument("--train-frac", type=float, default=0.8)
+    ap.add_argument("--output", type=Path,
+                    help="New score JSON. Temporal runs also save NAME_points.npz for independent verification.")
     args = ap.parse_args()
+    prediction_path = (args.output.with_name(args.output.stem+"_points.npz")
+                       if args.output and args.exp in ("all", "b") else None)
+    if (args.output and args.output.exists()) or (prediction_path and prediction_path.exists()):
+        ap.error("Choose a new output file")
+    source = rrp.file_sha256(args.pkl)
     print(f"[输入] {args.pkl} | device={DEVICE} | epochs={args.epochs}",
           flush=True)
 
@@ -232,8 +262,7 @@ def main():
               f"({time.time() - t1:.0f}s)", flush=True)
     if args.exp in ("all", "b"):
         t2 = time.time()
-        results["b"] = exp_temporal_extrapolation(args.pkl, args.epochs,
-                                                  args.train_frac)
+        results["b"] = exp_temporal_extrapolation(args.pkl, args.epochs, args.train_frac, prediction_path)
         print(f"[(b)] R²={results['b']['r2']:.4f} "
               f"RMSE={results['b']['rmse']:.2f}mm "
               f"({time.time() - t2:.0f}s)", flush=True)
@@ -267,6 +296,14 @@ def main():
     if "b" in results:
         print(f"[外推] (b) R²={results['b']['r2']:.4f}：>0 才优于均值基线；"
               f"与 (a) 的差距 = 插值技能 → 外推技能的落差")
+    if args.output:
+        if rrp.file_sha256(args.pkl) != source:
+            raise ValueError("Trajectory file changed during evaluation")
+        args.output.parent.mkdir(exist_ok=True, parents=True)
+        payload = dict(trajectory_sha256=source, epochs=args.epochs, train_frac=args.train_frac,
+                       scores=results)
+        with args.output.open("x", encoding="utf-8") as stream:
+            json.dump(payload, stream, allow_nan=False, indent=2)
     print(f"[总耗时] {time.time() - t0:.0f}s")
 
 

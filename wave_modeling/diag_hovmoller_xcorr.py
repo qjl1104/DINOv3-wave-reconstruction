@@ -9,15 +9,10 @@ Hovmöller 复核 + 轨迹互相关独立测量相速度（不依赖 PINN）。
 A. 打印分箱占用率统计，用粗分箱（250mm × 0.5s）重画数据 Hovmöller，
    并在同一 (u,t)、(v,t) 网格上叠加 PINN 预测场对比（预测场是否有条纹）。
 
-B. 互谱相位法测 c：每条轨迹（泡沫粒子）水平位置近似不动，其 η(t) 是
-   0.79 Hz 单频振荡，相位由沿传播方向的位置决定。对时间重叠充分的
-   轨迹对，在重叠窗口内求 0.79 Hz 处互谱相位差 → 时滞
-   τ_ij = Δx_ij·n/c，多对加权最小二乘解出相速度大小 c 与传播方向 n。
-   与理论值 1976 mm/s 独立互证。
-   周期模糊（τ±kT）用两遍展开：先近距对（|τ|<T/2 无模糊）拟合初值，
-   再对全部对选离预测最近的候选时滞重新拟合。
-   （曾用互相关 argmax 估计 τ：带通后信号接近纯正弦，余弦平台期导致
-   argmax 在不同周期间跳动，c 从 2515 漂到 3706 mm/s，故弃用。）
+B. 单频规则波相速：在各片段的实测时刻连续测频，取主频中位数，
+   拟合速度和轨道运动。用共同频率下的复振幅差相位及两片段重叠中点的
+   轨道中心距离计算慢度。近距基线初始化后展开相位，用多普勒关系
+   把拉格朗日频率换算到欧拉参考系。固定旧快照复现才显式使用旧带通法。
 
 用法：.venv_fs/Scripts/python.exe wave_modeling/diag_hovmoller_xcorr.py
 """
@@ -35,6 +30,7 @@ T_WAVE = 1.0 / F_WAVE  # 周期 s
 MIN_OVERLAP_S = 1.5    # 相位估计最少重叠时长（>1 个周期）
 MIN_SEP = 300.0        # 轨迹对最小空间间距 mm
 NEAR_SEP = 1000.0      # 第一遍无模糊拟合的最大间距 mm
+FREQ_BAND = (0.5, 1.2)  # SJTU 规则波搜索范围，Hz
 
 
 def peak_freq_interp(sp, fq, k):
@@ -185,11 +181,7 @@ def _regrid_uniform(fr, et, max_interp_gap=4):
 
 
 def _frag_series_xy(series):
-    """每条片段 → dict(fr, et, fr_raw, u_raw, v_raw, pos_med)。
-    保留逐帧观测坐标 (fr_raw, u_raw, v_raw)，以便在片段对的重叠窗口内
-    计算平均位置差 Δx（消除全时段中位位置带来的 U·Δt̄ 漂移偏差），
-    并估计沿传播向漂移速度 U 与欧拉频率 f_E。
-    ≥64 帧的片段做 [0.5,1.2] Hz 带通（与旧 _frag_series 一致）。"""
+    """Preserve original samples for continuous-time fits, including gaps."""
     out = []
     for s in series:
         if len(s) < 30:
@@ -201,22 +193,181 @@ def _frag_series_xy(series):
         _, uniq = np.unique(fr_r, return_index=True)
         fr_r, u_r, v_r, et_r = fr_r[uniq], u_r[uniq], v_r[uniq], et_r[uniq]
         fr, et = _regrid_uniform(fr_r, et_r)   # 缺帧 → 均匀帧时间基
-        if len(fr) >= 64:
-            E = np.fft.rfft(et - et.mean())
-            fq = np.fft.rfftfreq(len(et), 1 / FPS)
-            E[(fq < 0.5) | (fq > 1.2)] = 0.0
-            et = np.fft.irfft(E, len(et))
         out.append({
             "fr": fr, "et": et,
-            "fr_raw": fr_r, "u_raw": u_r, "v_raw": v_r,
+            "fr_raw": fr_r, "u_raw": u_r, "v_raw": v_r, "et_raw": et_r,
             "pos_med": (float(np.median(u_r)), float(np.median(v_r))),
         })
     return out
 
 
+def _reference_bandpass(frags):
+    """Keep the reference long-record filter, phase pairs and Hilbert correction together."""
+    for d in frags:
+        et = d["et"]
+        if len(et) >= 64:
+            spectrum = np.fft.rfft(et - et.mean())
+            fq = np.fft.rfftfreq(len(et), 1 / FPS)
+            spectrum[(fq < FREQ_BAND[0]) | (fq > FREQ_BAND[1])] = 0.0
+            d["et"] = np.fft.irfft(spectrum, len(et))
+
+
 def _frag_series(series):
     """兼容旧接口：返回 [(fr, et, pos_med)]。"""
-    return [(d["fr"], d["et"], d["pos_med"]) for d in _frag_series_xy(series)]
+    frags = _frag_series_xy(series)
+    return [(d["fr"], d["et"], d["pos_med"]) for d in frags]
+
+
+def _harmonic_design(t, frequency):
+    phase = 2 * np.pi * frequency * t
+    return np.column_stack((np.ones_like(t), np.cos(phase), np.sin(phase)))
+
+
+def _continuous_peak(d):
+    """Profile one DC offset and two harmonic coefficients on actual sample times.
+
+    A short FFT may have only one bin in band. Bracket the global minimum at
+    1/8-bin spacing, then minimize in continuous frequency without filtering.
+    Search past the passband to detect a peak pinned to either edge.
+    """
+    from scipy.optimize import minimize_scalar
+
+    t = d["fr_raw"] / FPS
+    h = d["et_raw"]
+    duration = t[-1] - t[0]
+    if (len(d["fr"]) < MIN_OVERLAP_S * FPS or len(t)*2 < len(d["fr"])
+            or not np.isfinite(h).all()):
+        return None
+    t = t - t.mean()
+    power = np.sum((h - h.mean())**2)
+    if power <= 0:
+        return None
+
+    def cost(f):
+        design = _harmonic_design(t, f)
+        residual = h - design @ np.linalg.lstsq(design, h, rcond=None)[0]
+        return (residual @ residual) / power
+
+    lo, hi = FREQ_BAND
+    step = 1 / (8 * duration)
+    grid = np.arange(lo - step, hi + 2 * step, step)
+    idx = int(np.argmin([cost(f) for f in grid]))
+    if idx == 0 or idx == len(grid) - 1:
+        return None
+    fit = minimize_scalar(cost, bounds=(grid[idx-1], grid[idx+1]), method="bounded",
+                          options={"xatol": 1e-9})
+    # At least a full observed cycle and a majority of variance at a single frequency.
+    if (not fit.success or fit.fun > .5 or not lo-1e-7 <= fit.x <= hi+1e-7
+            or duration * fit.x < 1.0 - 1e-7):
+        return None
+    return float(np.clip(fit.x, lo, hi))
+
+
+def _orbit_model(d, f):
+    """Fit an observed trajectory at f. Return whether it can carry phase."""
+    d.pop("phasor", None)
+    d.pop("orbit_origin", None)
+    d["harmonic_velocity"] = np.full(2, np.nan)
+    t = d["fr_raw"] / FPS
+    design = _harmonic_design(t, f)
+    h = d["et_raw"]
+    coef = np.linalg.lstsq(design, h, rcond=None)[0]
+    amp = float(np.hypot(coef[1], coef[2]))
+    if amp < 4. or np.var(h - design @ coef) > .5 * np.var(h):
+        return False
+    orbit = np.column_stack((design, t-t.mean()))
+    xy = np.column_stack((d["u_raw"], d["v_raw"]))
+    model, _, rank, sv = np.linalg.lstsq(orbit, xy, rcond=None)
+    if rank != 4 or sv[0] > 30*sv[-1] or not np.isfinite(model).all():
+        return False
+    d["harmonic_velocity"] = model[-1]
+    d["orbit_origin"] = model[0] - t.mean()*model[-1]
+    d["phasor"] = complex(coef[1], -coef[2])
+    return True
+
+
+def _pair_geometry(a, b, min_sep):
+    """Overlap and simultaneous orbit-centre separation independent of phase."""
+    fa, fb = a["fr_raw"], b["fr_raw"]
+    lo, hi = max(fa[0], fb[0]), min(fa[-1], fb[-1])
+    span = hi - lo + 1
+    if span < MIN_OVERLAP_S * FPS:
+        return None
+    mid = (lo + hi) / (2*FPS)
+    du, dv = ((b["orbit_origin"] - a["orbit_origin"])
+              + mid * (b["harmonic_velocity"] - a["harmonic_velocity"]))
+    sep = np.hypot(du, dv)
+    if sep < min_sep:
+        return None
+    count = min(f.searchsorted(hi+1) - f.searchsorted(lo) for f in (fa, fb))
+    if count*2 < span:
+        return None
+    return du, dv, sep, count
+
+
+def _endpoints(frags, indices, min_sep):
+    # Short circuit on the first usable neighbour. Only build the full edge
+    # table once the contributing set and shared frequency are consistent.
+    return tuple(i for i in indices if any(i != j and _pair_geometry(frags[i], frags[j], min_sep)
+                                          is not None for j in indices))
+
+
+def _fit_harmonics(frags, min_sep):
+    """Only actual phase-pair endpoints can set the common carrier and amplitude.
+
+    First qualify each record at its own peak. Re-evaluate the common model
+    and geometry if a record loses its last edge. A membership cycle would
+    leave frequency and phase conditional on different cohorts, so abstain.
+    """
+    peaks = {}
+    for i, d in enumerate(frags):
+        d["harmonic_velocity"] = np.full(2, np.nan)
+        f = _continuous_peak(d)
+        if f is not None and _orbit_model(d, f):
+            peaks[i] = f
+    if not peaks:
+        return [], [], "no resolved narrowband frequency"
+    pool = _endpoints(frags, peaks, min_sep)
+    active = pool
+    seen = set()
+    # Normally a single pass. Bound adversarial iterations on large scenes.
+    while active:
+        if active in seen or len(seen) >= 12:
+            return [], [], "unstable carrier membership"
+        seen.add(active)
+        frequencies = np.array([peaks[i] for i in active])
+        f_L = float(np.median(frequencies))
+        coherent = [i for i in pool if abs(peaks[i]-f_L)*np.ptp(frags[i]["fr_raw"])/FPS <= .125]
+        if len(coherent) < .75 * len(pool):
+            return [], [], "inconsistent carrier frequencies"
+        eligible = [i for i in coherent if _orbit_model(frags[i], f_L)]
+        accepted = _endpoints(frags, eligible, min_sep)
+        if accepted == active:
+            break
+        active = accepted
+    used = set(active)
+    for i, d in enumerate(frags):
+        if i not in used:
+            d.pop("phasor", None)
+            d.pop("orbit_origin", None)
+            d["harmonic_velocity"][:] = np.nan
+    return ([peaks[i] for i in active], [abs(frags[i]["phasor"]) for i in active], None)
+
+
+def _harmonic_pairs(frags, f_L, min_sep):
+    """Use actual overlap, common-time orbit centres and fitted complex phases."""
+    edges = []
+    active = [(i, d) for i, d in enumerate(frags) if "phasor" in d]
+    for index, (i, a) in enumerate(active):
+        for j, b in active[index+1:]:
+            link = _pair_geometry(a, b, min_sep)
+            if link is None:
+                continue
+            du, dv, sep, count = link
+            tau = np.angle(a["phasor"] * b["phasor"].conjugate()) / (2*np.pi*f_L)
+            amp = min(abs(a["phasor"]), abs(b["phasor"]))
+            edges.append((i, j, tau, du, dv, amp*np.sqrt(count), sep, amp))
+    return list(zip(*edges)) if edges else [[] for _ in range(8)]
 
 
 def window_pair_sep(fi_raw, ui_raw, vi_raw, fj_raw, uj_raw, vj_raw, w0, w1):
@@ -234,12 +385,22 @@ def window_pair_sep(fi_raw, ui_raw, vi_raw, fj_raw, uj_raw, vj_raw, w0, w1):
 
 
 def estimate_euler_freq(frags_xy, k_val, nvec, f_L):
-    """基于已知波数 k[rad/mm] 与传播方向 nvec，由长片段估计：
+    """连续谐波路径只使用实际参与相位对的轨道漂移和多普勒修正。
+    旧快照路径基于已知波数 k[rad/mm] 与传播方向 nvec，由长片段估计：
     - U_drift [mm/s]：沿传播方向平均漂移速度中位（Stokes 漂移量级）
     - f_E_doppler [Hz]：f_L + k·U/(2π)（拉格朗日多普勒反推欧拉频率）
     - f_E_hilbert [Hz]：对带通 η(t) 求 Hilbert 解析相位 φ_a(t)，
       加回粒子瞬时位移项 k·ξ_p(t) 后拟合斜率 d(φ_a + k·ξ)/dt / (2π)
     优先返回 f_E_hilbert（直接消去瞬时轨道+漂移）；长片段不足时退回 f_E_doppler。"""
+    if frags_xy and "harmonic_velocity" in frags_xy[0]:
+        drift = np.array([d["harmonic_velocity"] @ nvec for d in frags_xy])
+        drift = drift[np.isfinite(drift)]
+        u = float(np.median(drift))
+        iqr = np.percentile(drift, [25, 75])
+        f_e = float(f_L + k_val*u/(2*np.pi))
+        return dict(U_drift=u, U_iqr=tuple(iqr), n_drift=len(drift),
+                    f_E=f_e, f_E_hilbert=None, f_E_doppler=f_e, n_hilbert=0,
+                    f_E_iqr=tuple(f_L + k_val*iqr/(2*np.pi)))
     from scipy.signal import hilbert
 
     n_u, n_v = float(nvec[0]), float(nvec[1])
@@ -299,20 +460,8 @@ def stokes_deep_water(f_E, amp_mm, g_mm=9810.0):
     }
 
 
-def compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP, *, cluster_ids=None):
-    """统一物理自洽的互谱波速/波长/欧拉频率核心引擎（2026-12-08 参考系修）：
-    1. 重叠窗口内取两片段实测位置均值差 Δx（消除全片段中位位置引入的 U·Δt̄ 偏差）；
-    2. 在带通拉格朗日主频 f_L 处取互谱相位差 Δφ，两遍解缠绕拟合波数向量 k、波长 λ 与拉格朗日相速 c_L；
-    3. 沿传播方向估平均漂移 U 与欧拉频率 f_E（Hilbert 相位修正 + 多普勒双核），
-       导出欧拉相速 c_E = λ·f_E 及欧拉等效时滞 tau_u_E = tau_u_L·(f_L/f_E)。"""
-    # The input labels refer to series before the >=30 observation cut.
-    units = None
-    if cluster_ids is not None:
-        units = np.asarray(cluster_ids)
-        if units.shape != (len(series),) or not np.issubdtype(units.dtype, np.integer) or np.any(units < 0):
-            raise ValueError("Expected one nonnegative cluster ID per input segment")
-        units = units[np.asarray([len(s) >= 30 for s in series], dtype=bool)]
-    frags = _frag_series_xy(series)
+def _reference_spectrum(frags, min_sep):
+    _reference_bandpass(frags)
     pk_bp, pk_a = [], []
     for d in frags:
         fr, et = d["fr"], d["et"]
@@ -326,8 +475,9 @@ def compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP, *, cluste
         k = band[np.argmax(sp[band])]
         pk_bp.append(peak_freq_interp(sp, fq, k))
         pk_a.append(float(2.0 * sp[k] / w.sum()))
-    f_L = float(np.median(pk_bp)) if pk_bp else F_WAVE
-    amp_med = float(np.median(pk_a)) if pk_a else 40.0
+    if not pk_bp:
+        raise ValueError("The archived FFT estimator requires long reference tracks")
+    f_L = float(np.median(pk_bp))
 
     min_ov = int(MIN_OVERLAP_S * FPS)
     I, J, TAU_L, DU, DV, W, SEP, AMP = [], [], [], [], [], [], [], []
@@ -359,6 +509,37 @@ def compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP, *, cluste
             TAU_L.append(tau_l); DU.append(du); DV.append(dv)
             W.append(amp_min * np.sqrt(n_win)); SEP.append(sep); AMP.append(amp_min)
 
+    return pk_bp, pk_a, (I, J, TAU_L, DU, DV, W, SEP, AMP)
+
+
+def compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP, *,
+                           cluster_ids=None, reference_20261209=False):
+    """SJTU regular-wave phase speed. No theoretical speed or frequency fallback.
+
+    Use unfiltered harmonic regression and Doppler correction from drift
+    fitted jointly with orbital displacement. The old FFT + Hilbert method
+    is solely for reproducing the 2026-12-09 snapshot. Both paths require
+    overlap, two-pass phase unwrapping and a leave-cluster-out resolution test.
+    """
+    # The input labels refer to series before the >=30 observation cut.
+    units = None
+    if cluster_ids is not None:
+        units = np.asarray(cluster_ids)
+        if units.shape != (len(series),) or not np.issubdtype(units.dtype, np.integer) or np.any(units < 0):
+            raise ValueError("Expected one nonnegative cluster ID per input segment")
+        units = units[np.asarray([len(s) >= 30 for s in series], dtype=bool)]
+    frags = _frag_series_xy(series)
+    reason = None
+    if reference_20261209:
+        method = "reference_20261209"
+        pk_bp, pk_a, edges = _reference_spectrum(frags, min_sep)
+    else:
+        method = "harmonic_doppler"
+        pk_bp, pk_a, reason = _fit_harmonics(frags, min_sep)
+        edges = _harmonic_pairs(frags, float(np.median(pk_bp)), min_sep) if pk_a else [[] for _ in range(8)]
+    f_L = float(np.median(pk_bp)) if len(pk_bp) else np.nan
+    amp_med = float(np.median(pk_a)) if len(pk_a) else np.nan
+    I, J, TAU_L, DU, DV, W, SEP, AMP = edges
     pairs = {
         "I": np.array(I, dtype=int), "J": np.array(J, dtype=int),
         "TAU_L": np.array(TAU_L, dtype=float),
@@ -373,17 +554,23 @@ def compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP, *, cluste
         "slowness_unit": "cluster" if units is not None else "segment",
         "n_near": int((pairs["SEP"] < near_sep).sum()),
         "n_obs_ge100": sum(len(d["fr_raw"]) >= 100 for d in frags),
-        "n_span_ge100": len(pk_bp),
+        "n_span_ge100": sum(len(d["fr"]) >= 100 for d in frags),
+        "frequency_method": method,
     }
+    if reason:
+        res_dict.update(status="unidentifiable", reason=reason)
+        return res_dict
     if len(I) < 6:
         return res_dict
     try:
         c1_L, n1, c_L, n2, res_L, tau_u_L = unwrap_pairs(
             pairs, pairs["TAU_L"], f_L, near_sep)
-        check = slowness_resolution(pairs, res_L, c_L, units)
+        check = slowness_resolution(pairs, res_L, c_L, units,
+                                    level=.95 if reference_20261209 else .99)
         res_dict["slowness_check"] = check
         if not check["resolved"]:
-            raise ValueError("unresolved phase gradient: jackknife disk includes zero")
+            raise ValueError(f"unresolved phase gradient: {check['reference_level']:.0%} "
+                             "jackknife reference disk includes zero")
     except ValueError as exc:
         res_dict.update(status="unidentifiable", reason=str(exc))
         return res_dict
@@ -456,7 +643,7 @@ def _phase_pair(fr_i, et_i, fr_j, et_j, f0=F_WAVE):
 MAX_GEOMETRY_CONDITION = 30.0
 
 
-def slowness_resolution(pairs, residual, speed, cluster_ids=None):
+def slowness_resolution(pairs, residual, speed, cluster_ids=None, *, level=.99):
     """Delete one contributing trajectory group and all its incident edges.
 
     Conditional on the chosen wraps and frequency, the WLS slowness change
@@ -465,10 +652,12 @@ def slowness_resolution(pairs, residual, speed, cluster_ids=None):
     This avoids treating pair lags sharing an endpoint as independent.
 
     Compare |n/c| to the longest jackknife uncertainty axis times a small-
-    sample reference factor sqrt(2 F_{2,G-3}(.95)). G-3 allows for an
+    sample reference factor sqrt(2 F_{2,G-3}(level)). G-3 allows for an
     unknown common phase and two slopes. This is a conservative resolution
     screen, not a calibrated confidence region for correlated wave data.
     """
+    if level not in (.95, .99):
+        raise ValueError("Use the 95% or 99% slowness reference radius")
     i, j = pairs["I"], pairs["J"]
     if cluster_ids is not None:
         i, j = cluster_ids[i], cluster_ids[j]
@@ -495,10 +684,15 @@ def slowness_resolution(pairs, residual, speed, cluster_ids=None):
     covariance = (centered.T @ centered) * ((g-1)/g)
     major_se = np.sqrt(max(0., np.linalg.eigvalsh(covariance)[-1]))
     df = g - 3
-    # Closed form of 2*F(2,df).ppf(.95).
-    radius = major_se * np.sqrt(df * np.expm1(-2*np.log(.05)/df))
+    # Closed form of 2*F(2,df).ppf(level). Preserve both diagnostic decisions.
+    r95 = major_se * np.sqrt(df * np.expm1(-2*np.log(.05)/df))
+    r99 = major_se * np.sqrt(df * np.expm1(-2*np.log(.01)/df))
+    radius = r99 if level == .99 else r95
     slow = 1.0 / speed
-    return dict(n_contributing_groups=g, slowness_s_mm=float(slow),
+    return dict(n_contributing_groups=g, slowness_s_mm=float(slow), reference_level=level,
+                radius_95_s_mm=float(r95), radius_99_s_mm=float(r99),
+                resolved_95=bool(np.isfinite(r95) and slow > r95),
+                resolved_99=bool(np.isfinite(r99) and slow > r99),
                 jackknife_major_se_s_mm=float(major_se), radius_s_mm=float(radius),
                 resolved=bool(np.isfinite(radius) and slow > radius))
 
@@ -562,11 +756,12 @@ def diag_xcorr(series, *, cluster_ids=None):
     pk_f = cs_out["pk_bp"]
     print(f"[xcorr] 片段 {len(frags)} 条（≥30 帧）")
     if len(pk_f):
-        print(f"[xcorr] 跨度≥100帧 {len(pk_f)} 条，实测≥100帧 {cs_out['n_obs_ge100']} 条 | 拉格朗日主频 f_L 中位 "
+        print(f"[xcorr] 跨度≥100帧 {cs_out['n_span_ge100']} 条，实测≥100帧 {cs_out['n_obs_ge100']} 条 | "
+              f"{cs_out['frequency_method']} 样本 {len(pk_f)} 条，拉格朗日主频 f_L 中位 "
               f"{f_L:.4f} Hz（IQR {np.percentile(pk_f, 25):.4f}–"
               f"{np.percentile(pk_f, 75):.4f}）| 振幅中位 {cs_out['amp_med']:.1f} mm")
     else:
-        print(f"[xcorr] 无跨度≥100帧片段，退回论文值 {F_WAVE} Hz")
+        print("[xcorr] 无可靠实测频率，不报告波速")
 
     n_pairs = len(pairs["I"])
     print(f"[phase] 有效轨迹对 {n_pairs} 个（窗口内位置，f_L={f_L:.4f}Hz 幅值≥4mm, "

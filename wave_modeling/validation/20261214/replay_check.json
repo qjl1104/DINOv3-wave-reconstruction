@@ -1,0 +1,20 @@
+{
+  "encoder_commit": "8349c7fc4825652306b909c5bc8f19edcf21d11b",
+  "models_sha256": {
+    "locked_model_r56.npz": "e7f6699ab0ba337e203fd0ad675669c3be30005a6e2f31f5e044dec13320ebb8",
+    "locked_model_zerodc.npz": "8fd15b39ca0a2290def11a3fd220aa4dca0ec44248c43b4e1af54d4cb8e8ba39",
+    "zerodc_multilag_traces.npz": "8aa6682ec2563daa3b3b9de73c386d3c9113b0e9a7f2505a7c6c76a6bcd279bb"
+  },
+  "absolute_max_change_mm": {
+    "r56_Z_train": 4.1961669921875e-05,
+    "r56_Z_wave": 2.86102294921875e-05,
+    "r56_Z_wave_mask": 2.6702880859375e-05,
+    "r56_Z_still": 1.9073486328125e-05,
+    "r88_Z_train": 1.9073486328125e-05,
+    "r88_Z_wave": 1.33514404296875e-05,
+    "r88_Z_wave_mask": 2.47955322265625e-05,
+    "r88_Z_still": 3.814697265625e-06
+  },
+  "reference_payload_sha256": "2e8e8b1021691057358250318261d248e0bdee8404d3472f80cb8c3bd5691bba",
+  "replay_payload_sha256": "45ea4d0c24ad7953ae9a8b781a00adfd617b5c65c6bcfaed81dd6ab261bde06f"
+}

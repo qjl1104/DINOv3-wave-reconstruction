@@ -1,6 +1,10 @@
 # wave_modeling/diag_c_bias_budget.py
 """
-互谱波速 +1.6% 系统偏差的偏差预算（bias budget）分解。
+2026-08-04 历史脚本。以下结论未区分拉格朗日频率与欧拉频率，已作废。
+保留原算法供查阅，禁止用现行测频接口生成旧版结论或覆盖历史报告。
+当前核验请使用 eval_tracks.py 或 physics_checks.py。
+
+历史说明：互谱波速 +1.6% 系统偏差的偏差预算（bias budget）分解。
 
 背景
 ----
@@ -213,6 +217,13 @@ def gauge_freq(csv_path, col):
 
 # ---------------------------------------------------------------- 主流程
 def main():
+    raise SystemExit(
+        "2026-08-04 历史频率口径已作废，现行相速须区分拉格朗日与欧拉参考系。"
+        "请运行 wave_modeling/eval_tracks.py <轨迹.pkl>。"
+    )
+
+
+def _archived_20260804():
     emit("=" * 74)
     emit("互谱波速 +1.6% 系统偏差 —— 偏差预算分解（全部数字为本脚本实测）")
     emit("=" * 74)

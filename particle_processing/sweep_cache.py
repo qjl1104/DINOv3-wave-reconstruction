@@ -23,6 +23,16 @@ BOOT_FIELDS = ["boot_valid", "boot_requested", "boot_success_rate", "ci_availabl
                "loco_valid", "loco_requested", "loco_min", "loco_max"]
 
 
+def match_products(trajectory, continuity):
+    stem = os.path.splitext(trajectory)[0]
+    return [trajectory, stem + "_ids.pkl"] + ([stem + "_dy.npz"] if continuity else [])
+
+
+def continuity_flags(detections):
+    return ["--stereo-continuity", f"--left-detections={detections['left']}",
+            f"--right-detections={detections['right']}"]
+
+
 def digest(*values):
     return hashlib.sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()
 

@@ -101,9 +101,16 @@ class SparseGeometryTest(unittest.TestCase):
         ds = SJTURegularAdapter.__new__(SJTURegularAdapter)
         ds.pkl_path = Path("selected.pkl")
         ds.provenance = {"trajectory_sha256": "selected", "cohort_sha256": "test",
-                         "calibration_sha256": "calib", "N": 37}
+                         "calibration_sha256": "calib", "N": 37, "temporal_target": "training_median_only"}
         table = pd.DataFrame([ds.provenance, ds.provenance])
         ds.verify_result_rows(table)
+        with self.assertRaisesRegex(ValueError, "temporal_target"):
+            ds.verify_result_rows(table.drop(columns="temporal_target"))
+        with self.assertRaisesRegex(ValueError, "temporal_target"):
+            ds.verify_result_rows(table.assign(temporal_target="legacy_pooled"))
+        ds.provenance["temporal_target"] = "legacy_pooled"
+        ds.verify_result_rows(table.drop(columns="temporal_target"))
+        ds.provenance["temporal_target"] = "training_median_only"
         table.loc[1, "trajectory_sha256"] = "archived"
         with self.assertRaisesRegex(ValueError, "trajectory_sha256"):
             ds.verify_result_rows(table)
@@ -113,7 +120,7 @@ class SparseGeometryTest(unittest.TestCase):
 
         ds = SJTURegularAdapter.__new__(SJTURegularAdapter)
         ds.provenance = {"trajectory_sha256": "source", "calibration_sha256": "calib",
-                         "cohort_sha256": "rows", "N": 1}
+                         "cohort_sha256": "rows", "N": 1, "temporal_target": "training_median_only"}
         ds.df_test = pd.DataFrame({"frame": [4], "u_mm": [0.], "v_mm": [1.], "eta_mm": [2.]})
         with TemporaryDirectory() as directory:
             ckpt_path = Path(directory) / "model.pt"
@@ -124,6 +131,10 @@ class SparseGeometryTest(unittest.TestCase):
                      y_te=[2.], checkpoint_sha256=digest)
             with np.load(cache_path) as cache:
                 self.assertEqual(ds.verify_prediction_cache(cache, cache_path, ckpt_path), digest)
+                archived = dict(cache)
+                del archived["temporal_target"]
+                with self.assertRaisesRegex(ValueError, "temporal_target"):
+                    ds.verify_prediction_cache(archived, cache_path, ckpt_path)
                 with self.assertRaises(AssertionError):
                     ds.verify_prediction_cache(cache, cache_path, ckpt_path, height_sign=-1)
                 ckpt_path.write_bytes(b"other model")

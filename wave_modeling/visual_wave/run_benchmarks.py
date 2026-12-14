@@ -488,7 +488,9 @@ def run_forliu_sparse(ds, extractor, sparse_rows):
             n_keep = df_tr_s.track_id.nunique()
             y_te_b1 = df_te_b1["score_truth"].to_numpy()
             y_tr_s = df_tr_s["eta_dyn"].to_numpy(dtype=np.float64)
-            audit = {"seed": seed, "fraction": frac, "folds": [f.audit() for f in cv[i]], "models": {}}
+            audit = {"seed": seed, "fraction": frac, "folds": [f.audit() for f in cv[i]], "models": {},
+                     "min_center_observations": setting.min_observations,
+                     "train_groups": sorted(set(df_tr_s.group_id)), "test_groups": sorted(set(df_te_b1.group_id))}
             validation.append(audit)
             def fit_predict(kind, mode, temporal, oof=False):
                 args = (dino, pix, ds.sides, kind, mode, ("L6", "L12"), temporal)
@@ -551,6 +553,7 @@ def run_forliu_sparse(ds, extractor, sparse_rows):
                 seed_records.append({
                     "seed": seed,
                     "score_plane": "full_training_pool",
+                    "min_center_observations": setting.min_observations,
                     "score_nx": setting.score_normal[0], "score_ny": setting.score_normal[1],
                     "score_nz": setting.score_normal[2],
                     "sparsity_pct": frac * 100,
@@ -599,6 +602,7 @@ def run_forliu_sparse(ds, extractor, sparse_rows):
             row = {
                 "sparsity_pct": sp,
                 "score_plane": "full_training_pool",
+                "min_center_observations": int(g["min_center_observations"].iloc[0]),
                 "n_seeds": len(seeds),
                 "pool_groups": int(g["pool_groups"].iloc[0]),
                 "selected_groups": int(g["selected_groups"].iloc[0]),
@@ -679,6 +683,8 @@ def _run_sjtu_pinn_temporal_readonly(ds: SJTURegularAdapter, epochs: int = 2500)
     pred_aligned = pred_full[ds.test_pinn_row_idx]
     m_aligned = compute_metrics(pred_aligned, ds.df_test["eta_mm"].to_numpy(dtype=np.float64))
     info = {
+        "target": ds.pinn_meta["target"],
+        "temporal_counts": ds.pinn_meta["temporal_counts"],
         "c_prior": c_prior,
         "dir_prior": None if n_dir is None else [float(n_dir[0]), float(n_dir[1])],
         "full_test_N": int(len(ds.pinn_te_pts)),
@@ -781,6 +787,13 @@ def run_sjtu_benchmark(
     print("=" * 78, flush=True)
 
     ds = SJTURegularAdapter(pkl_path=pkl_path, train_frac=0.8, train_frame_step=5, test_frame_step=2)
+    def release_workspace():
+        # The SJTU designs alternate between 1,536 and 6,144 columns. Keeping
+        # all previous CUDA block sizes resident causes paging on a 16 GB GPU.
+        # Release only unused blocks between fits, never inside a training loop.
+        if torch.device(extractor.device).type == "cuda":
+            torch.cuda.empty_cache()
+
     nh, nw = compute_aligned_size(ds.h0, ds.w0, SJTU_RIGHT_MASK.scale)
     sx, sy = nw / ds.w0, nh / ds.h0
     print(
@@ -895,6 +908,8 @@ def run_sjtu_benchmark(
             dist_audit_preds[label] = pred
         if label == "1_MASK_ONLY L6+12 (3f_diff, leak)":
             cache_sjtu["pred_mask3f"] = pred.astype(np.float32)
+        del Xtr, Xte, Xwt, dec
+        release_workspace()
     del sd_msk
     gc.collect()
 
@@ -949,6 +964,8 @@ def run_sjtu_benchmark(
         elif label == "2_DINO_FixedBG L6+12 (3f_diff)":
             cache_sjtu["pred_dino_l612_3f"] = pred.astype(np.float32)
             cache_sjtu["pred_dino_wt"] = pred_wt.astype(np.float32)
+        del Xtr, Xte, Xwt, dec
+        release_workspace()
 
     # Decoder ablation D0..D4 (fair k_dim=256) + 3-seed stability check on champion PCAResMLP_Huber
     Xtr = assemble_features(sd_fix, sp_fix, ds.sides, "dino", "delta_fixed", ("L6", "L12"), "3f_diff", "tr")
@@ -979,6 +996,7 @@ def run_sjtu_benchmark(
             dec.save_checkpoint(OUT_DIR / "cache_sjtu_mlp.pt")
             cache_sjtu["checkpoint_sha256"] = file_sha256(OUT_DIR / "cache_sjtu_mlp.pt")
             dist_audit_preds["3_DINO_ResMLP_Huber (3f_diff)"] = pred
+        release_workspace()
 
     # 3-seed stability check on D2b_PCAResMLP_Huber
     mlp_seed_rmses = []
@@ -987,6 +1005,8 @@ def run_sjtu_benchmark(
         m_sd.fit(Xtr, y_tr, f_tr)
         p_sd = m_sd.predict(Xte)
         mlp_seed_rmses.append(compute_metrics(p_sd, y_te)["RMSE"])
+        del m_sd
+        release_workspace()
     print(
         f"  [3-Seed Stability] D2b_PCAResMLP_Huber(k=256) RMSE: "
         f"{np.mean(mlp_seed_rmses):.2f} +- {np.std(mlp_seed_rmses):.2f} mm ({[round(x, 2) for x in mlp_seed_rmses]})",
@@ -1036,6 +1056,7 @@ def run_sjtu_benchmark(
     meta["sjtu"] = {
         **ds.provenance,
         "f_split": int(ds.f_split),
+        "temporal_evaluation": ds.pinn_meta,
         "train_fr_range": [int(min(ds.tr_frames_sel)), int(max(ds.tr_frames_sel))],
         "test_fr_range": [int(min(ds.te_frames_sel)), int(max(ds.te_frames_sel))],
         "n_train": int(len(y_tr)),

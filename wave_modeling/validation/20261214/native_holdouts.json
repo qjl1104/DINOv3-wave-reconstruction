@@ -1,0 +1,581 @@
+{
+  "after_segment": {
+    "split": {
+      "mode": "segment",
+      "ids_sha256": "65bbe167e45062fa5e2cb4460c4d8c246bea4faa804e93522b3a44af470e930e",
+      "train_segments": 790,
+      "test_segments": 197,
+      "train_clusters": 747,
+      "test_clusters": 193,
+      "shared_clusters": 17,
+      "shared_test_segments": 20
+    },
+    "training_debias": "median",
+    "trajectory_sha256": "787fd55a043d0ad7b2173ebb5715be2787883df5c1ff12d04788e5a3b1baa3ac",
+    "target_sha256": "11d967bcfefe2aa5e3900a8fd46d573d2866119f5c22a3072c9635eefc524dee",
+    "checkpoint_sha256": "4e58187aa42cb89d679b79bb05459ffc02932626fce2d4bf5547563e38aee6d6",
+    "grid_sha256": "aff59ede28f9c5dc8df8c4aefd46723c621d30225c5f9eaab1603b7955fb621c",
+    "test_label": "segment_median",
+    "training_frequency_hz": 0.7831510155440138,
+    "training_adjustment": {},
+    "c_mm_s": 1992.605712890625,
+    "r2": 0.977059682892033,
+    "coverage": {
+      "radius_mm": 400.0,
+      "training_fraction": 0.7122166666666667,
+      "old_spatial_cells": 8356,
+      "unsupported_fraction_inside_old": 0.1817520344662518,
+      "outside_training_box": 5,
+      "nearby_outside_box": 5,
+      "nearby_unsupported_node": 210,
+      "strict_points": 68465
+    },
+    "scores": {
+      "grid_supported": {
+        "n": 68465,
+        "excluded": 744,
+        "rmse_mm": 4.383072054194807
+      },
+      "direct": {
+        "by_distance": {
+          "all": {
+            "n": 69209,
+            "rmse_mm": 4.350976143605542
+          },
+          "inside": {
+            "n": 68680,
+            "rmse_mm": 4.351847982288767
+          },
+          "outside": {
+            "n": 529,
+            "rmse_mm": 4.236261871013897
+          }
+        },
+        "by_length": {
+          "threshold_observations": 63,
+          "short_segments": 113,
+          "long_segments": 84,
+          "short": {
+            "points": 4140,
+            "rmse_mm": 14.923216898227754,
+            "sse_fraction": 0.7037027775359402
+          },
+          "long": {
+            "points": 65069,
+            "rmse_mm": 2.4425570327655763,
+            "sse_fraction": 0.29629722246406
+          },
+          "mixed": {
+            "points": 0,
+            "rmse_mm": null,
+            "sse_fraction": 0.0
+          }
+        }
+      },
+      "grid_raw": {
+        "by_distance": {
+          "all": {
+            "n": 69209,
+            "rmse_mm": 4.39360637670172
+          },
+          "inside": {
+            "n": 68680,
+            "rmse_mm": 4.394665701365639
+          },
+          "outside": {
+            "n": 529,
+            "rmse_mm": 4.253834567239985
+          }
+        },
+        "by_length": {
+          "threshold_observations": 63,
+          "short_segments": 113,
+          "long_segments": 84,
+          "short": {
+            "points": 4140,
+            "rmse_mm": 14.77897494659624,
+            "sse_fraction": 0.6768370143306279
+          },
+          "long": {
+            "points": 65069,
+            "rmse_mm": 2.575883235960066,
+            "sse_fraction": 0.32316298566937207
+          },
+          "mixed": {
+            "points": 0,
+            "rmse_mm": null,
+            "sse_fraction": 0.0
+          }
+        }
+      },
+      "prediction_median_removed": {
+        "by_distance": {
+          "all": {
+            "n": 69209,
+            "rmse_mm": 1.4755125128714301
+          },
+          "inside": {
+            "n": 68680,
+            "rmse_mm": 1.4748694568457232
+          },
+          "outside": {
+            "n": 529,
+            "rmse_mm": 1.5567460639810131
+          }
+        },
+        "by_length": {
+          "threshold_observations": 63,
+          "short_segments": 113,
+          "long_segments": 84,
+          "short": {
+            "points": 4140,
+            "rmse_mm": 2.687987578610205,
+            "sse_fraction": 0.19852101557911944
+          },
+          "long": {
+            "points": 65069,
+            "rmse_mm": 1.3623327194777772,
+            "sse_fraction": 0.8014789844208806
+          },
+          "mixed": {
+            "points": 0,
+            "rmse_mm": null,
+            "sse_fraction": 0.0
+          }
+        }
+      }
+    },
+    "truncation": [
+      {
+        "observations": 20,
+        "windows": 3119,
+        "tracks": 70,
+        "median_rmse_mm": 27.145510464335768,
+        "harmonic_rmse_mm": 2.228079455463707,
+        "fallback": 0
+      },
+      {
+        "observations": 30,
+        "windows": 2075,
+        "tracks": 70,
+        "median_rmse_mm": 24.395012144835118,
+        "harmonic_rmse_mm": 2.1354735315818667,
+        "fallback": 0
+      },
+      {
+        "observations": 40,
+        "windows": 1543,
+        "tracks": 70,
+        "median_rmse_mm": 18.751110731770794,
+        "harmonic_rmse_mm": 2.050411132346037,
+        "fallback": 0
+      },
+      {
+        "observations": 50,
+        "windows": 1227,
+        "tracks": 70,
+        "median_rmse_mm": 11.605541333247146,
+        "harmonic_rmse_mm": 2.0525359157478045,
+        "fallback": 0
+      },
+      {
+        "observations": 62,
+        "windows": 994,
+        "tracks": 70,
+        "median_rmse_mm": 3.9212874027722804,
+        "harmonic_rmse_mm": 2.0131713187158384,
+        "fallback": 0
+      }
+    ],
+    "pde": {
+      "points": 30000,
+      "relative_rms": 0.004925526473226325
+    }
+  },
+  "after_cluster": {
+    "split": {
+      "mode": "cluster",
+      "ids_sha256": "65bbe167e45062fa5e2cb4460c4d8c246bea4faa804e93522b3a44af470e930e",
+      "train_segments": 792,
+      "test_segments": 195,
+      "train_clusters": 738,
+      "test_clusters": 185,
+      "shared_clusters": 0,
+      "shared_test_segments": 0
+    },
+    "training_debias": "median",
+    "trajectory_sha256": "787fd55a043d0ad7b2173ebb5715be2787883df5c1ff12d04788e5a3b1baa3ac",
+    "target_sha256": "620853d87951ab127f546de4274219b3eaff2c8eb266c86695a4c4e20e99046c",
+    "checkpoint_sha256": "ac0603157abdb46900cc523bd7b63d6ec8ba0d84cba73969c687ced3e448fdbb",
+    "grid_sha256": "2cd2fea374769667acc1cfc22ce83c856d2901d7c804fce11cb2b6335df7d8a2",
+    "test_label": "segment_median",
+    "training_frequency_hz": 0.7831596129822529,
+    "training_adjustment": {},
+    "c_mm_s": 1992.4166259765625,
+    "r2": 0.9735765478066094,
+    "coverage": {
+      "radius_mm": 400.0,
+      "training_fraction": 0.7371885416666667,
+      "old_spatial_cells": 8564,
+      "unsupported_fraction_inside_old": 0.17363264829518915,
+      "outside_training_box": 103,
+      "nearby_outside_box": 39,
+      "nearby_unsupported_node": 187,
+      "strict_points": 65578
+    },
+    "scores": {
+      "grid_supported": {
+        "n": 65578,
+        "excluded": 956,
+        "rmse_mm": 4.6077643616333726
+      },
+      "direct": {
+        "by_distance": {
+          "all": {
+            "n": 66534,
+            "rmse_mm": 4.676099851062055
+          },
+          "inside": {
+            "n": 65804,
+            "rmse_mm": 4.633810961737635
+          },
+          "outside": {
+            "n": 730,
+            "rmse_mm": 7.573342744604872
+          }
+        },
+        "by_length": {
+          "threshold_observations": 63,
+          "short_segments": 112,
+          "long_segments": 83,
+          "short": {
+            "points": 4174,
+            "rmse_mm": 16.242246688865553,
+            "sse_fraction": 0.7568912121495972
+          },
+          "long": {
+            "points": 62360,
+            "rmse_mm": 2.381512519526017,
+            "sse_fraction": 0.2431087878504029
+          },
+          "mixed": {
+            "points": 0,
+            "rmse_mm": null,
+            "sse_fraction": 0.0
+          }
+        }
+      },
+      "grid_raw": {
+        "by_distance": {
+          "all": {
+            "n": 66534,
+            "rmse_mm": 4.722405499155316
+          },
+          "inside": {
+            "n": 65804,
+            "rmse_mm": 4.680366416461639
+          },
+          "outside": {
+            "n": 730,
+            "rmse_mm": 7.611371733655569
+          }
+        },
+        "by_length": {
+          "threshold_observations": 63,
+          "short_segments": 112,
+          "long_segments": 83,
+          "short": {
+            "points": 4174,
+            "rmse_mm": 16.094089746221528,
+            "sse_fraction": 0.7286435024941976
+          },
+          "long": {
+            "points": 62360,
+            "rmse_mm": 2.5409852972302263,
+            "sse_fraction": 0.2713564975058025
+          },
+          "mixed": {
+            "points": 0,
+            "rmse_mm": null,
+            "sse_fraction": 0.0
+          }
+        }
+      },
+      "prediction_median_removed": {
+        "by_distance": {
+          "all": {
+            "n": 66534,
+            "rmse_mm": 1.4157188593223402
+          },
+          "inside": {
+            "n": 65804,
+            "rmse_mm": 1.4139994844523318
+          },
+          "outside": {
+            "n": 730,
+            "rmse_mm": 1.5629568864064083
+          }
+        },
+        "by_length": {
+          "threshold_observations": 63,
+          "short_segments": 112,
+          "long_segments": 83,
+          "short": {
+            "points": 4174,
+            "rmse_mm": 2.410695390513202,
+            "sse_fraction": 0.1819028279258863
+          },
+          "long": {
+            "points": 62360,
+            "rmse_mm": 1.3226600216704125,
+            "sse_fraction": 0.8180971720741136
+          },
+          "mixed": {
+            "points": 0,
+            "rmse_mm": null,
+            "sse_fraction": 0.0
+          }
+        }
+      }
+    },
+    "truncation": [
+      {
+        "observations": 20,
+        "windows": 2980,
+        "tracks": 67,
+        "median_rmse_mm": 27.20567521053487,
+        "harmonic_rmse_mm": 2.46138637731788,
+        "fallback": 0
+      },
+      {
+        "observations": 30,
+        "windows": 1985,
+        "tracks": 67,
+        "median_rmse_mm": 24.404690919476895,
+        "harmonic_rmse_mm": 2.2688174506200474,
+        "fallback": 0
+      },
+      {
+        "observations": 40,
+        "windows": 1472,
+        "tracks": 67,
+        "median_rmse_mm": 18.89474686854864,
+        "harmonic_rmse_mm": 2.2903320831850507,
+        "fallback": 0
+      },
+      {
+        "observations": 50,
+        "windows": 1166,
+        "tracks": 67,
+        "median_rmse_mm": 11.755614589891536,
+        "harmonic_rmse_mm": 2.2765324357828103,
+        "fallback": 0
+      },
+      {
+        "observations": 62,
+        "windows": 950,
+        "tracks": 67,
+        "median_rmse_mm": 3.3729156995422396,
+        "harmonic_rmse_mm": 2.2430849976157643,
+        "fallback": 0
+      }
+    ],
+    "pde": {
+      "points": 30000,
+      "relative_rms": 0.005331269384911353
+    }
+  },
+  "before_cluster": {
+    "split": {
+      "mode": "cluster",
+      "ids_sha256": "2a58b747f0779045fc3afcf341f2554c8d1ba67bc030a92ad1ca4cd5e58a316d",
+      "train_segments": 814,
+      "test_segments": 193,
+      "train_clusters": 750,
+      "test_clusters": 187,
+      "shared_clusters": 0,
+      "shared_test_segments": 0
+    },
+    "training_debias": "median",
+    "trajectory_sha256": "af1b8d2d1f292347cd4a365b393d3a6222c363c748c72e826c28bd23ff5a6225",
+    "target_sha256": "5567a6a6dc7a1e517b493be48a74b8da61bc4714c7967062ffbf86fee4137187",
+    "checkpoint_sha256": "9ece165717b0fa29a858b396ae1b173d45e560b7f37408bf8a7ebcc3504720b4",
+    "grid_sha256": "58228717e53e8b2ff29eb9dfe76097487d8645e4c8fbb7d3b290d323a4a1bf16",
+    "test_label": "segment_median",
+    "training_frequency_hz": 0.7831552744009227,
+    "training_adjustment": {},
+    "c_mm_s": 1992.308349609375,
+    "r2": 0.9761876306682199,
+    "coverage": {
+      "radius_mm": 400.0,
+      "training_fraction": 0.7192479166666667,
+      "old_spatial_cells": 8341,
+      "unsupported_fraction_inside_old": 0.17218798705191224,
+      "outside_training_box": 10,
+      "nearby_outside_box": 10,
+      "nearby_unsupported_node": 217,
+      "strict_points": 71737
+    },
+    "scores": {
+      "grid_supported": {
+        "n": 71737,
+        "excluded": 751,
+        "rmse_mm": 4.495184698132258
+      },
+      "direct": {
+        "by_distance": {
+          "all": {
+            "n": 72488,
+            "rmse_mm": 4.446270608744532
+          },
+          "inside": {
+            "n": 71964,
+            "rmse_mm": 4.442118840296232
+          },
+          "outside": {
+            "n": 524,
+            "rmse_mm": 4.983709898059004
+          }
+        },
+        "by_length": {
+          "threshold_observations": 63,
+          "short_segments": 106,
+          "long_segments": 87,
+          "short": {
+            "points": 4075,
+            "rmse_mm": 15.931980003565108,
+            "sse_fraction": 0.7217872706295726
+          },
+          "long": {
+            "points": 68413,
+            "rmse_mm": 2.4140603928471864,
+            "sse_fraction": 0.27821272937042735
+          },
+          "mixed": {
+            "points": 0,
+            "rmse_mm": null,
+            "sse_fraction": 0.0
+          }
+        }
+      },
+      "grid_raw": {
+        "by_distance": {
+          "all": {
+            "n": 72488,
+            "rmse_mm": 4.50080743120506
+          },
+          "inside": {
+            "n": 71964,
+            "rmse_mm": 4.495879109665676
+          },
+          "outside": {
+            "n": 524,
+            "rmse_mm": 5.132888382916111
+          }
+        },
+        "by_length": {
+          "threshold_observations": 63,
+          "short_segments": 106,
+          "long_segments": 87,
+          "short": {
+            "points": 4075,
+            "rmse_mm": 15.804548368782669,
+            "sse_fraction": 0.6931780656512897
+          },
+          "long": {
+            "points": 68413,
+            "rmse_mm": 2.5662406187883184,
+            "sse_fraction": 0.30682193434871047
+          },
+          "mixed": {
+            "points": 0,
+            "rmse_mm": null,
+            "sse_fraction": 0.0
+          }
+        }
+      },
+      "prediction_median_removed": {
+        "by_distance": {
+          "all": {
+            "n": 72488,
+            "rmse_mm": 1.896933787538076
+          },
+          "inside": {
+            "n": 71964,
+            "rmse_mm": 1.8963157759881526
+          },
+          "outside": {
+            "n": 524,
+            "rmse_mm": 1.9799773870275632
+          }
+        },
+        "by_length": {
+          "threshold_observations": 63,
+          "short_segments": 106,
+          "long_segments": 87,
+          "short": {
+            "points": 4075,
+            "rmse_mm": 5.695773992430382,
+            "sse_fraction": 0.5068303902740983
+          },
+          "long": {
+            "points": 68413,
+            "rmse_mm": 1.3712418723795634,
+            "sse_fraction": 0.4931696097259016
+          },
+          "mixed": {
+            "points": 0,
+            "rmse_mm": null,
+            "sse_fraction": 0.0
+          }
+        }
+      }
+    },
+    "truncation": [
+      {
+        "observations": 20,
+        "windows": 3283,
+        "tracks": 73,
+        "median_rmse_mm": 27.238563631361803,
+        "harmonic_rmse_mm": 2.369541473027776,
+        "fallback": 0
+      },
+      {
+        "observations": 30,
+        "windows": 2187,
+        "tracks": 73,
+        "median_rmse_mm": 24.277185473701017,
+        "harmonic_rmse_mm": 2.1281098199742106,
+        "fallback": 0
+      },
+      {
+        "observations": 40,
+        "windows": 1622,
+        "tracks": 73,
+        "median_rmse_mm": 19.038421885800023,
+        "harmonic_rmse_mm": 2.0773793501157365,
+        "fallback": 0
+      },
+      {
+        "observations": 50,
+        "windows": 1285,
+        "tracks": 73,
+        "median_rmse_mm": 11.86464182438102,
+        "harmonic_rmse_mm": 2.0614529661708456,
+        "fallback": 0
+      },
+      {
+        "observations": 62,
+        "windows": 1047,
+        "tracks": 73,
+        "median_rmse_mm": 3.363254365079364,
+        "harmonic_rmse_mm": 2.0300034406940806,
+        "fallback": 0
+      }
+    ],
+    "pde": {
+      "points": 30000,
+      "relative_rms": 0.005746033828746898
+    }
+  }
+}

@@ -33,7 +33,7 @@ FORBIDDEN_EXTENSIONS = {
     ".pkl", ".pt", ".pth", ".npz", ".npy", ".safetensors", ".onnx",
     ".bmp", ".mp4", ".avi", ".zip", ".tar", ".gz", ".rar", ".7z",
 }
-MIN_EXPECTED_TESTS = {"particle_processing": 25, "wave_modeling": 24, "visual_wave": 33, "DINOv3": 7}
+MIN_EXPECTED_TESTS = {"particle_processing": 34, "wave_modeling": 50, "visual_wave": 37, "DINOv3": 7}
 
 # 已知安全的静态检查豁免项：(相对路径, 规则码, 符号片段)
 # run_benchmarks.py:540 因外层循环末尾 `del dino, pix` 触发 ruff F821 保守假阳性（同步调用发生在 del 之前）
@@ -55,6 +55,8 @@ CORE_RUFF_TARGETS = [
     "particle_processing/rematch_rectified.py",
     "particle_processing/rematch_dino_common.py",
     "particle_processing/rematch_dino_v2.py",
+    "particle_processing/stereo_continuity.py",
+    "particle_processing/audit_stereo_selection.py",
     "particle_processing/archive_pairs.py",
     "particle_processing/detection_output.py",
     "particle_processing/frame_identity.py",
@@ -295,7 +297,10 @@ def check_golden_metrics() -> tuple[str, list[str]]:
     pk_f_arr = np.array(pk_f)
     peak_rate = float(np.mean(np.abs(pk_f_arr - F_WAVE) < 0.1))
 
-    cs = compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP, cluster_ids=groups)
+    # Freeze the published 12-09 estimator as well as its input. Independently
+    # run the production harmonic estimator on the same points below.
+    cs = compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP,
+                                cluster_ids=groups, reference_20261209=True)
     if not cs["ok"]:
         return "相速不可辨识", [f"定稿互谱失败: {cs.get('reason', 'unknown')}"]
     eul = cs["euler"]
@@ -320,9 +325,22 @@ def check_golden_metrics() -> tuple[str, list[str]]:
     ]
     errors = metric_errors(checks)
 
+    current = compute_cross_spectral(series, min_sep=MIN_SEP, near_sep=NEAR_SEP, cluster_ids=groups)
+    if not current["ok"] or current["frequency_method"] != "harmonic_doppler":
+        return "连续谐波测速不可用", errors + [f"生产测速失败: {current.get('reason', current['status'])}"]
+    errors += metric_errors([
+        ("连续谐波有效簇数", current["slowness_check"]["n_contributing_groups"], 435, 0),
+        ("连续谐波有效对数", len(current["pairs"]["I"]), 89436, 0),
+        ("连续谐波相速 (mm/s)", current["c_E"], 1995.11, 0.25),
+        ("连续谐波波长 (mm)", current["lam"], 2527.34, 0.5),
+        ("连续谐波相位残差 RMS (ms)", current["res_rms_E_ms"], 8.12, 0.15),
+        ("连续谐波 f_L (Hz)", current["f_L"], 0.78316, 0.0002),
+        ("连续谐波 f_E (Hz)", current["euler"]["f_E"], 0.78941, 0.0002),
+        ("连续谐波漂移速度 (mm/s)", current["euler"]["U_drift"], 15.81, 0.15),
+    ])
     summary = (
-        f"936段/375148点 | c_E={cs['c_E']:.2f} mm/s | f_E={eul['f_E']:.4f} Hz | "
-        f"残差={cs['res_rms_E_ms']:.1f} ms"
+        f"936段/375148点 | 12-09 c_E={cs['c_E']:.2f} mm/s | f_E={eul['f_E']:.4f} Hz | "
+        f"残差={cs['res_rms_E_ms']:.1f} ms | 连续谐波 c_E={current['c_E']:.2f} mm/s"
     )
     return summary, errors
 

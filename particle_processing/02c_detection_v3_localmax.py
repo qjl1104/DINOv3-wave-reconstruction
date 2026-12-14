@@ -30,7 +30,6 @@ v3 检测器：白顶帽 + 局部极大值 + 分水岭拆分 + 亚像素质心�
 用法：../.venv_fs/Scripts/python.exe 02c_detection_v3_localmax.py [left|right|both] [帧数上限]
 """
 import os
-import sys
 
 try:
     from particle_processing.detection_output import save_detections
@@ -177,7 +176,7 @@ def detect_frame(img):
     return np.array(pts).reshape(-1, 2), np.array(meta).reshape(-1, 4)
 
 
-def run_side(side, max_frames=None, out_tag="v3"):
+def run_side(side, max_frames=None, out_tag="v3", *, output_root=None):
     calib = np.load(CALIB)
     map1, map2 = calib[f"map1_{side}"], calib[f"map2_{side}"]
     files = stereo_frames(ROOT)[side]
@@ -214,16 +213,16 @@ def run_side(side, max_frames=None, out_tag="v3"):
 
     counts = np.array([len(d) for d in dets])
     print(f"{side}: mean={counts.mean():.0f} min={counts.min()} max={counts.max()}")
-    save_detections(ROOT, side, out_tag, max_frames, dets, metas)
+    save_detections(output_root or ROOT, side, out_tag, max_frames, dets, metas)
 
 
 if __name__ == "__main__":
-    pos = [a for a in sys.argv[1:] if not a.startswith("--")]
-    tag = "v3"
-    for a in sys.argv[1:]:
-        if a.startswith("--tag="):
-            tag = a.split("=", 1)[1]
-    sides = pos[0] if len(pos) > 0 else "both"
-    maxf = int(pos[1]) if len(pos) > 1 else None
-    for s in (["left", "right"] if sides == "both" else [sides]):
-        run_side(s, maxf, out_tag=tag)
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("side", nargs="?", choices=("left", "right", "both"), default="both")
+    parser.add_argument("max_frames", nargs="?", type=int)
+    parser.add_argument("--tag", default="v3")
+    parser.add_argument("--output-root", help="Write data/detections under a separate run root")
+    args = parser.parse_args()
+    for s in (["left", "right"] if args.side == "both" else [args.side]):
+        run_side(s, args.max_frames, out_tag=args.tag, output_root=args.output_root)

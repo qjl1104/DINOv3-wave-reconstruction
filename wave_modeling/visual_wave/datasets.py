@@ -436,6 +436,7 @@ class ForLiuSparseSplit:
     train: pd.DataFrame
     test: pd.DataFrame
     score_normal: np.ndarray
+    min_observations: int = 2
 
     @property
     def selected_tracks(self) -> int:
@@ -458,6 +459,14 @@ class ForLiuSparseSplit:
             rows = self.test
         return (predictions * np.dot(self.normal, self.score_normal)
                 + rows["score_tangent"].to_numpy())
+
+
+def eligible_b1_rows(rows: pd.DataFrame, minimum: int) -> pd.DataFrame:
+    """Count distinct sampled, stereo-visible times before plane projection."""
+    if minimum not in (1, 2) or rows.duplicated(["track_id", "frame"]).any():
+        raise ValueError("Invalid B1 observation threshold or duplicate track times")
+    counts = rows.groupby("track_id")["frame"].transform("size")
+    return rows.assign(n_center=counts).loc[counts >= minimum].copy()
 
 
 class ForLiuAdapter:
@@ -584,13 +593,17 @@ class ForLiuAdapter:
                         lookup.setdefault(key, {})[side] = uv
         return lookup
 
-    def sparse_splits(self, seed: int, fractions=(0.05, 0.10, 0.25, 1.0)) -> list[ForLiuSparseSplit]:
+    def sparse_splits(self, seed: int, fractions=(0.05, 0.10, 0.25, 1.0), *,
+                      legacy_singletons: bool = False) -> list[ForLiuSparseSplit]:
         """B1 same-window experiment with independent geometry per retained track set.
 
         Eligibility uses raw camera observations and the fixed sample times, before
         plane fitting. Only available sampled points participate in fitting and
         per-track temporal centering. The entire training pool defines the
         scoring normal even when a run requests only one sparse fraction.
+        Group draws precede the visibility and length checks to preserve the
+        historical sampling pool. Singletons have no within-track variation.
+        Keep them only when auditing the historical v4 archive.
         """
         fractions = tuple(fractions)
         if not fractions or any(not 0 < f <= 1 for f in fractions):
@@ -619,6 +632,8 @@ class ForLiuAdapter:
         xyz_cols = ["x", "y", "z"]
         xyz = raw[xyz_cols].to_numpy()
         raw = raw.loc[in_view(self.project_left(xyz)) & in_view(self.project_right(xyz))].copy()
+        minimum = 1 if legacy_singletons else 2
+        raw = eligible_b1_rows(raw, minimum)
         # Keep original row indices throughout to align held-out samples between settings.
         mean_xyz = raw.groupby("track_id")[xyz_cols].transform("mean")
         raw[["dx", "dy", "dz"]] = raw[xyz_cols].to_numpy() - mean_xyz.to_numpy()
@@ -650,7 +665,7 @@ class ForLiuAdapter:
                 heights = positions @ normal
                 feet = positions + center - np.outer(heights, normal)
                 left, right = self.project_left(feet), self.project_right(feet)
-                out = rows[["track_id", "group_id", "frame"]].copy()
+                out = rows[["track_id", "group_id", "frame", "n_center"]].copy()
                 out["eta_raw"] = heights
                 out["eta_dyn"] = offsets @ normal
                 out["u_mm"], out["v_mm"] = positions @ e1, positions @ e2
@@ -662,7 +677,7 @@ class ForLiuAdapter:
                                         + (offsets @ e2) * (e2 @ score_normal))
                 return out.loc[in_view(left) & in_view(right)]
             splits.append(ForLiuSparseSplit(seed, frac, len(pool), count, center, normal, e1, e2,
-                                            project_rows(train), project_rows(test), score_normal))
+                                            project_rows(train), project_rows(test), score_normal, minimum))
         common = test.index
         for split in splits:
             common = common.intersection(split.test.index, sort=False)
@@ -697,6 +712,7 @@ class SJTURegularAdapter:
         train_frac: float = 0.8,
         train_frame_step: int = 4,
         test_frame_step: int = 2,
+        legacy_temporal_targets: bool = False,
     ) -> None:
         self.calib = np.load(calib_path)
         self.raw_r = raw_r
@@ -709,27 +725,24 @@ class SJTURegularAdapter:
         self.tvec_r = self.calib["T"]
 
         from wave_modeling.run_real_pinn_honest import prepare_temporal_split
-        from wave_modeling.run_real_pinn import file_sha256, load_trajectories, pca_plane_coords
+        from wave_modeling.run_real_pinn import file_sha256
 
         split_dict = prepare_temporal_split(str(pkl_path), train_frac=train_frac, min_len=20, verbose=False)
         self.pinn_tr_pts = split_dict["dedup_tr"]
-        self.pinn_te_pts = split_dict["dedup_te"]
+        self.pinn_te_pts = split_dict["dedup_te_all" if legacy_temporal_targets else "dedup_te"]
+        if not len(self.pinn_te_pts):
+            raise ValueError("No test point with a training-period elevation reference")
         self.pinn_tr_series = split_dict["series_tr"]
         self.pinn_meta = {
             "f_split": float(split_dict["f_split"]),
             "n_fallback": int(split_dict["n_fallback"]),
+            "temporal_counts": split_dict["temporal_counts"],
+            "target": "legacy_pooled" if legacy_temporal_targets else "training_median_only",
         }
 
-        # Reconstruct exact train-fitted PCA basis (c0, e_u, e_v, n) matching prepare_temporal_split
-        trajs = load_trajectories(str(pkl_path), min_len=20)
-        f_split = float(split_dict["f_split"])
-        tr_nonempty = [t[t[:, 0] <= f_split] for t in trajs if (t[:, 0] <= f_split).sum() >= 2]
-        _, c0, n0, vt = pca_plane_coords(tr_nonempty, basis=None)
-        self.c0 = c0
-        self.e1 = vt[0]
-        self.e2 = vt[1]
-        self.n0 = n0
-        self.f_split = int(round(f_split))
+        self.c0 = split_dict["c0"]
+        self.e1, self.e2, self.n0 = split_dict["vt"]
+        self.f_split = int(np.floor(split_dict["f_split"]))
 
         sample_img = cv2.imread(str(raw_r / "right0001.bmp"), 0)
         self.h0, self.w0 = sample_img.shape
@@ -767,13 +780,16 @@ class SJTURegularAdapter:
         self.provenance = {
             "trajectory_path": str(self.pkl_path),
             "trajectory_sha256": file_sha256(self.pkl_path),
+            "temporal_target": self.pinn_meta["target"],
             "calibration_sha256": file_sha256(calib_path),
             "cohort_sha256": hashlib.sha256(cohort.tobytes()).hexdigest(),
             "N": len(self.df_test),
         }
 
     def verify_result_rows(self, rows: pd.DataFrame) -> None:
-        for key in ("trajectory_sha256", "calibration_sha256", "cohort_sha256", "N"):
+        for key in ("trajectory_sha256", "calibration_sha256", "cohort_sha256", "N", "temporal_target"):
+            if key == "temporal_target" and self.provenance[key] == "legacy_pooled" and key not in rows:
+                continue
             if rows.empty or key not in rows or not rows[key].eq(self.provenance[key]).all():
                 raise BenchmarkInputError(f"SJTU result {key} missing or mismatched for {self.pkl_path}.")
 
@@ -781,6 +797,10 @@ class SJTURegularAdapter:
         """Bind figure/control inputs to the evaluated trajectories, rows and model weights."""
         from wave_modeling.run_real_pinn import file_sha256
         checkpoint_hash = file_sha256(checkpoint_path)
+        # Pre-split archives contain pooled targets; replay them only in the explicit legacy mode.
+        target = cache["temporal_target"].item() if "temporal_target" in cache else "legacy_pooled"
+        if target != self.provenance["temporal_target"]:
+            raise BenchmarkInputError("SJTU temporal_target mismatch. Use --legacy-temporal-targets only for archived plots.")
         if "trajectory_sha256" in cache:
             for key in ("trajectory_sha256", "calibration_sha256", "cohort_sha256", "N"):
                 if key not in cache or cache[key].item() != self.provenance[key]:

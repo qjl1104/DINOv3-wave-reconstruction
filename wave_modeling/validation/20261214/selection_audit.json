@@ -1,0 +1,258 @@
+{
+  "source_sha256": "af1b8d2d1f292347cd4a365b393d3a6222c363c748c72e826c28bd23ff5a6225",
+  "selected_ids_sha256": "65bbe167e45062fa5e2cb4460c4d8c246bea4faa804e93522b3a44af470e930e",
+  "selection_sidecar_sha256": "3edc571b125ed028337d7cf43a8f4f47a0dc2d5d230ccb9f127963ab257ac5de",
+  "fingerprints": {
+    "trajectory_sha256": "787fd55a043d0ad7b2173ebb5715be2787883df5c1ff12d04788e5a3b1baa3ac",
+    "left_sha256": "047272c89fa46de03dc3ca13f892bedb6c1e8acc866cd41a3284fb6aea0d1232",
+    "right_sha256": "87322c0583cc1f4f6a0aed7c631778df2ddd988e8cdc1c3b9767cf411a1c57a0",
+    "calibration_sha256": "bca2887ef026f37d64d3f383a2ba328765cbf6b3d90666edc47e74b3a67e0982",
+    "left_detections_sha256": "c9f36bb4e4dd539b3e8cad8a8ae3a8ede6e988e1c076de0f9727c5fd54708e44",
+    "left_meta_sha256": "9097c64ae5c8a8c5503ec07c204efe9342f3178af91569f20e5c47d8deb1845b",
+    "right_detections_sha256": "121bde2426d99be85bc3cfc8da4e6f3bd9e74c1d202bfb68b2bfd15dca47ca23",
+    "right_meta_sha256": "a431c276c72555da60e1ad35661fecc4c7111a1f8c6a44585eb80386f8c1ca41",
+    "rematch_dino_v2_sha256": "ff1848e53375cefe92025818eaf53293a375ec9345a0ab64c54924545851b64e",
+    "rematch_rectified_sha256": "0986edf0a07cf8df36d3c8bf1e6df37d5d6a9713c466ace082acfc57cc4c71f5",
+    "rematch_dino_common_sha256": "82c82bdf2ec2fb9e30fcb5b3737009ea460cc4dab4d033a1143c73247e67ab96",
+    "archive_pairs_sha256": "6b8fecb39aa9316b41ca4e7eabf42e068204d6baa8925063a5763ab354c8cf82",
+    "stereo_continuity_sha256": "cb4e882bdcdcdf40064923fcfd25fb61054a586cf16e2643087e85b4afea5f7a",
+    "detection_output_sha256": "5ccf341b1295a13542d644304e10e00a606532fbcb06115ccb5d97d384ebce16"
+  },
+  "original_segments": 1007,
+  "source_points": 376971,
+  "retained": 373609,
+  "rejected": 3362,
+  "rejected_epipolar": 953,
+  "rejected_path": 2409,
+  "suspect_merge": 825,
+  "rejected_suspect_merge": 413,
+  "empty_segments": 0,
+  "diagnostics": "Selection-conditioned motion consistency, no external truth",
+  "selection_rule": {
+    "step_mm_per_frame": 6.0,
+    "link_padding_mm": 6.0,
+    "vertical_residual_limit_px": 3.0
+  },
+  "minimum_20": {
+    "original": {
+      "segments": 1007,
+      "points": 376971,
+      "frames": 1000,
+      "adjacent": 368150,
+      "over15": 1855,
+      "over30": 413,
+      "step_percentile_50_95_99_max_mm": [
+        4.017444310739114,
+        5.113475922091768,
+        9.748927971486392,
+        76.67344187252816
+      ],
+      "gaps": 7814,
+      "longest_missing_frames": 12,
+      "midpoint_count": 360963,
+      "midpoint_rms_mm": 1.7727896929574316
+    },
+    "common_before": {
+      "segments": 987,
+      "points": 376456,
+      "frames": 1000,
+      "adjacent": 367693,
+      "over15": 1779,
+      "over30": 380,
+      "step_percentile_50_95_99_max_mm": [
+        4.017231330940069,
+        5.105942395043525,
+        9.576092169613931,
+        76.67344187252816
+      ],
+      "gaps": 7776,
+      "longest_missing_frames": 12,
+      "midpoint_count": 360551,
+      "midpoint_rms_mm": 1.7387948129594166
+    },
+    "common_after": {
+      "segments": 987,
+      "points": 373277,
+      "frames": 1000,
+      "adjacent": 363039,
+      "over15": 0,
+      "over30": 0,
+      "step_percentile_50_95_99_max_mm": [
+        4.012151421711069,
+        4.9627127706608976,
+        6.867439565970979,
+        11.999642183792238
+      ],
+      "gaps": 9251,
+      "longest_missing_frames": 67,
+      "midpoint_count": 354777,
+      "midpoint_rms_mm": 0.8463802666542064
+    },
+    "after_on_original_ids": {
+      "segments": 1007,
+      "points": 373609,
+      "frames": 1000,
+      "adjacent": 363292,
+      "over15": 0,
+      "over30": 0,
+      "step_percentile_50_95_99_max_mm": [
+        4.012186020461414,
+        4.963643761954833,
+        6.873257206603732,
+        11.999642183792238
+      ],
+      "gaps": 9310,
+      "longest_missing_frames": 67,
+      "midpoint_count": 354972,
+      "midpoint_rms_mm": 0.8473123760335685
+    }
+  },
+  "minimum_30": {
+    "original": {
+      "segments": 936,
+      "points": 375148,
+      "frames": 1000,
+      "adjacent": 366575,
+      "over15": 1742,
+      "over30": 376,
+      "step_percentile_50_95_99_max_mm": [
+        4.017205687650978,
+        5.096136485037865,
+        9.45975536690111,
+        76.67344187252816
+      ],
+      "gaps": 7637,
+      "longest_missing_frames": 11,
+      "midpoint_count": 359564,
+      "midpoint_rms_mm": 1.7290156403193702
+    },
+    "common_before": {
+      "segments": 876,
+      "points": 373127,
+      "frames": 1000,
+      "adjacent": 364726,
+      "over15": 1516,
+      "over30": 301,
+      "step_percentile_50_95_99_max_mm": [
+        4.016425143347275,
+        5.071092042990209,
+        9.013833629997302,
+        72.0315513137975
+      ],
+      "gaps": 7525,
+      "longest_missing_frames": 11,
+      "midpoint_count": 357850,
+      "midpoint_rms_mm": 1.640988806034767
+    },
+    "common_after": {
+      "segments": 876,
+      "points": 370502,
+      "frames": 1000,
+      "adjacent": 360760,
+      "over15": 0,
+      "over30": 0,
+      "step_percentile_50_95_99_max_mm": [
+        4.011981082492795,
+        4.951021977543153,
+        6.821504267044934,
+        11.999642183792238
+      ],
+      "gaps": 8866,
+      "longest_missing_frames": 67,
+      "midpoint_count": 352830,
+      "midpoint_rms_mm": 0.8388817022343221
+    },
+    "after_on_original_ids": {
+      "segments": 936,
+      "points": 372033,
+      "frames": 1000,
+      "adjacent": 362011,
+      "over15": 0,
+      "over30": 0,
+      "step_percentile_50_95_99_max_mm": [
+        4.0121846614368595,
+        4.9567165223768725,
+        6.84701484883079,
+        11.999642183792238
+      ],
+      "gaps": 9086,
+      "longest_missing_frames": 67,
+      "midpoint_count": 353891,
+      "midpoint_rms_mm": 0.8431198550051516
+    }
+  },
+  "minimum_200": {
+    "original": {
+      "segments": 377,
+      "points": 347606,
+      "frames": 1000,
+      "adjacent": 340925,
+      "over15": 1024,
+      "over30": 163,
+      "step_percentile_50_95_99_max_mm": [
+        4.017242745650952,
+        4.969146950001829,
+        7.983647264475806,
+        69.47692897372862
+      ],
+      "gaps": 6304,
+      "longest_missing_frames": 10,
+      "midpoint_count": 335317,
+      "midpoint_rms_mm": 1.4289861758993434
+    },
+    "common_before": {
+      "segments": 376,
+      "points": 347393,
+      "frames": 1000,
+      "adjacent": 340714,
+      "over15": 970,
+      "over30": 146,
+      "step_percentile_50_95_99_max_mm": [
+        4.017122084848879,
+        4.966026117813115,
+        7.906348074150241,
+        67.0294326877445
+      ],
+      "gaps": 6303,
+      "longest_missing_frames": 10,
+      "midpoint_count": 335108,
+      "midpoint_rms_mm": 1.3937564992780669
+    },
+    "common_after": {
+      "segments": 376,
+      "points": 345925,
+      "frames": 1000,
+      "adjacent": 338227,
+      "over15": 0,
+      "over30": 0,
+      "step_percentile_50_95_99_max_mm": [
+        4.0140159949093155,
+        4.891530067865055,
+        6.595106020240624,
+        11.999642183792238
+      ],
+      "gaps": 7322,
+      "longest_missing_frames": 20,
+      "midpoint_count": 331767,
+      "midpoint_rms_mm": 0.7972677659029088
+    },
+    "after_on_original_ids": {
+      "segments": 377,
+      "points": 346082,
+      "frames": 1000,
+      "adjacent": 338356,
+      "over15": 0,
+      "over30": 0,
+      "step_percentile_50_95_99_max_mm": [
+        4.014054611462077,
+        4.891884378341365,
+        6.593508991529561,
+        11.999642183792238
+      ],
+      "gaps": 7349,
+      "longest_missing_frames": 20,
+      "midpoint_count": 331879,
+      "midpoint_rms_mm": 0.7973179475799133
+    }
+  }
+}

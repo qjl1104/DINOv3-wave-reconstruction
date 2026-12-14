@@ -21,6 +21,52 @@ from run_real_pinn import elevation_sign, pca_plane_coords, prepare_split_tracks
 
 
 class PhysicsReviewTests(unittest.TestCase):
+    def test_temporal_score_uses_observation_mean_and_population_variance(self):
+        from wave_modeling.run_real_pinn_honest import prediction_score
+
+        score = prediction_score([5., 5.], [0., 10.])
+        self.assertEqual(score["r2"], 0.)
+        self.assertEqual(score["rmse"], 5.)
+        self.assertIsNone(score["corr"])
+        self.assertIsNone(prediction_score([], [])["rmse"])
+        self.assertIsNone(prediction_score([1.], [1.])["r2"])
+        with self.assertRaises(ValueError):
+            prediction_score([np.nan, 1.], [1., 2.])
+
+    def test_temporal_primary_score_has_no_test_centered_cells(self):
+        from wave_modeling.run_real_pinn_honest import prepare_temporal_split
+        t = np.arange(100)
+        def track(x, y):
+            return np.c_[t, 0*t+x, 0*t+y, 3000.+10*np.sin(2*np.pi*t/20)]
+        base = [track(x, y) for x in (-200., 200.) for y in (-300., 300.)]
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp) / "tracks.pkl"
+            def evaluate(rows):
+                p.write_bytes(pickle.dumps(rows))
+                return prepare_temporal_split(p, verbose=False)
+            clean = evaluate(base)
+            extra = track(900., 100.)[-20:]
+            extra[:, 3] += 7.
+            r = evaluate(base + [extra])
+            for key in ("dedup_tr", "dedup_te"):
+                np.testing.assert_array_equal(r[key], clean[key])
+            self.assertEqual(r["n_fallback"], 1)
+            self.assertEqual(len(r["dedup_te_relative"]), 20)
+            self.assertEqual(len(r["dedup_te_all"]), 100)
+            np.testing.assert_array_equal(r["dedup_te_all"][r["target_group"] == "training_median"], r["dedup_te"])
+            np.testing.assert_array_equal(r["dedup_te_all"][r["target_group"] == "posthoc_relative"],
+                                          r["dedup_te_relative"])
+            # Shared dedup cells must not inherit a post-hoc target.
+            mixed = evaluate(base + [base[0][-20:].copy()])
+            self.assertEqual(len(mixed["dedup_te"]), 60)
+            self.assertEqual(mixed["temporal_counts"]["mixed_cells"], 20)
+            np.testing.assert_array_equal(mixed["dedup_te_all"][mixed["target_group"] == "mixed"],
+                                          mixed["dedup_te_mixed"])
+            # A training-only track completely removed by MAD has no test baseline.
+            bad = base[0][:20].copy()
+            bad[:, 3] += 1000
+            self.assertEqual(evaluate(base + [bad])["n_fallback"], 0)
+
     def test_sustech_harmonic_rerun_isolated_and_source_bound(self):
         import fit_sustech_wave_field as field
 
@@ -382,6 +428,69 @@ class SpectralReviewTests(unittest.TestCase):
         np.testing.assert_array_equal(valid, (t >= .5) & (t <= t[-1] - .5))
         self.assertAlmostEqual(carrier, .7896, places=4)
         self.assertLess(np.sqrt(np.mean((wave[:, ~valid] - y[:, ~valid]) ** 2)), .01)
+
+    def test_unresolved_spatial_aperture_on_deletion_and_per_window(self):
+        import pandas as pd
+        import fit_sustech_wave_field as field
+        # Translating a line between two windows cannot identify a second
+        # phase gradient. One transverse station cannot survive its own deletion.
+        x = np.tile(np.arange(6) * 80., 2)
+        for offset in (0., 1.e-4, 160.):
+            y = np.repeat([0., 100.], 6) + (x == 400)*offset
+            events = pd.DataFrame(dict(center_frame=np.repeat([0, 1], 6), group=np.tile(np.arange(6), 2),
+                                       u=x, v=y, phase_rad=-.004*x+.001*y))
+            if offset < 1.:
+                with self.assertRaisesRegex(field.UnresolvedPropagation, "geometry"):
+                    field.spatial_fit(events)
+            else:
+                self.assertEqual(field.spatial_geometry(events)["rank"], 2)
+                with self.assertRaisesRegex(field.UnresolvedPropagation, "geometry"):
+                    field.check_deletions(events)
+        events["group"] = 1
+        with self.assertRaisesRegex(field.UnresolvedPropagation, "simultaneous"):
+            field.spatial_fit(events)
+
+    def test_no_sustech_window_is_a_status_not_an_index_error(self):
+        import fit_sustech_wave_field as field
+        raw = ("frame,segment_id,left_track_id,right_track_id,x_mm,y_mm,z_mm\n" +
+               "".join(f"{f},{j},{j},{j},{j%3},{j//3},3000\n"
+                       for j in range(8) for f in range(50))).encode()
+        with TemporaryDirectory() as tmp, patch.object(field, "fit_pinn") as trainer:
+            result = field.fit_field(raw, Path(tmp), 1200)
+            self.assertFalse(result["propagation_supported"])
+            self.assertIsNone(result["phase_speed_mm_s"])
+            self.assertEqual(result["diagnostics"]["usable_windows"], 0)
+            self.assertEqual(result["status"], "insufficient_windows")
+            empty = field.fit_field(b"", Path(tmp), 1200)
+            self.assertEqual(empty["status"], "insufficient_windows")
+            with self.assertRaisesRegex(ValueError, "one finite"):
+                field.fit_field(raw+raw.splitlines()[1], Path(tmp), 1200)
+            with self.assertRaisesRegex(field.UnresolvedPropagation, "reference plane"):
+                field.plane(np.column_stack([np.arange(4), np.zeros((4, 2))]))
+            trainer.assert_not_called()
+
+    def test_quiet_plane_cannot_resolve_a_single_line_of_wave_observations(self):
+        import pandas as pd
+        import fit_sustech_wave_field as field
+
+        # The quiet points span a plane. At every later point y=0, so the
+        # missing transverse gradient leaves no trace in the observations.
+        rows = []
+        for i in range(12):
+            for active in (False, True):
+                sid = i+12*int(active)
+                frame = np.arange(300, 720) if active else np.arange(300)
+                x, y = ((i-5.5)*65, 0.) if active else (90*(i%4)-135, 100*(i//4)-100)
+                eta = 10*np.cos(2*np.pi*(1.5*frame/50-x/1440.7667)) if active else 0.
+                rows.append(pd.DataFrame(dict(segment_id=sid, left_track_id=sid, right_track_id=sid,
+                                              frame=frame, x_mm=x, y_mm=y, z_mm=5000-eta)))
+        with TemporaryDirectory() as tmp, patch.object(field, "fit_pinn") as trainer:
+            result = field.fit_field(pd.concat(rows).to_csv(index=False).encode(), Path(tmp), 1200)
+            self.assertEqual(result["status"], "unresolved_geometry")
+            self.assertEqual(result["diagnostics"]["rank"], 1)
+            self.assertIsNone(result["phase_speed_mm_s"])
+            self.assertFalse(result["propagation_supported"])
+            trainer.assert_not_called()
 
     def test_cardinal_direction_search_moves_on_both_axes(self):
         import pandas as pd
